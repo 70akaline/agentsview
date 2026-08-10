@@ -465,7 +465,10 @@ CREATE INDEX IF NOT EXISTS idx_provider_freshness_updated_at
 // variant suffixes (-exp-b) against the matching effort-qualified executor
 // model. Existing Antigravity rows need re-parsing so stored messages and
 // usage events reflect the intended effort-qualified model.)
-const dataVersion = 99
+// (100: Canonical message timestamps. Existing live sessions are re-parsed and
+// unsupported timestamps in orphaned and trashed sessions are blanked before
+// strict Bun reads or replication can observe them.)
+const dataVersion = 100
 
 const tokenCoverageRepairStatsKey = "token_coverage_repair_v1"
 
