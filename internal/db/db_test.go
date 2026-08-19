@@ -1107,6 +1107,11 @@ func TestCurrentDataVersionAntigravityCLIExperimentalServingVariant(t *testing.T
 		"Antigravity CLI experimental serving variant normalization requires re-parsing usage events")
 }
 
+func TestCurrentDataVersionCanonicalTimestamps(t *testing.T) {
+	assert.Equal(t, 97, CurrentDataVersion(),
+		"canonical timestamp repair requires a sequential backfill")
+}
+
 func TestInsertMessages_PreservesToolResultEvents(t *testing.T) {
 	d := testDB(t)
 	insertSession(t, d, "s-events", "proj")
