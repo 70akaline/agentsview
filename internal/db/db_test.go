@@ -1103,12 +1103,12 @@ func TestCurrentDataVersionPiSkillAttribution(t *testing.T) {
 }
 
 func TestCurrentDataVersionAntigravityCLIExperimentalServingVariant(t *testing.T) {
-	assert.Equal(t, 99, CurrentDataVersion(),
+	assert.GreaterOrEqual(t, CurrentDataVersion(), 99,
 		"Antigravity CLI experimental serving variant normalization requires re-parsing usage events")
 }
 
 func TestCurrentDataVersionCanonicalTimestamps(t *testing.T) {
-	assert.Equal(t, 97, CurrentDataVersion(),
+	assert.GreaterOrEqual(t, CurrentDataVersion(), 100,
 		"canonical timestamp repair requires a sequential backfill")
 }
 
