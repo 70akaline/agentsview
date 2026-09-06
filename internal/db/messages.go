@@ -2424,6 +2424,7 @@ func (db *DB) GetMessageByOrdinal(
 	m.TokenUsage = DecodeStoredTokenUsage(tokenUsage)
 	return &m, nil
 }
+
 // ResolveResultContentLength returns the length to store for a tool-result
 // summary. Non-empty text is measured; a supplied length is kept only when
 // the text is empty, which is the withheld (blocked category) and deduped
