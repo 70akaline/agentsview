@@ -65,6 +65,10 @@ atomically. Preserve sessions even when their source files no longer exist.
 - Write Bun placeholders (`?` or indexed `?0`, `?1`, and so on) in every query
   executed through Bun. Never pass driver-native placeholders such as
   PostgreSQL `$1`; Bun must format values for the active dialect.
+- SQLite handles use the archive dialect's string formatter so internal NUL
+  separators survive SQL literal formatting. Bun's default formatter removes
+  them. Preserve cache identities with a blob-to-text literal; do not change
+  provider-content sanitization to accommodate internal keys.
 - Escape a literal question mark as `\?` so Bun does not consume it as a
   placeholder. Use indexed placeholders when one argument is referenced more
   than once.
@@ -235,14 +239,14 @@ content clears them for a fresh scan.
 the summary equals that event's content, the summary is not stored: the column
 is empty while `result_content_length` still records the summary's size. That
 pair, an empty column with a non-zero length, tells a reader to take the text
-from the single event. Multi-event summaries, single-event summaries that
-differ from their event, calls with no events, and blocked categories store
-exactly what the parser produced. Load tool calls through the message loaders,
-which refill the summary once events are attached; a query that selects the
-column directly must apply the same fallback, and PostgreSQL and DuckDB apply
-the same write rule so their tool-call fingerprints match SQLite. Anyone
-reading the archive or a mirror by hand sees the empty column and must join
-the events table to recover the text.
+from the single event. Multi-event summaries, single-event summaries that differ
+from their event, calls with no events, and blocked categories store exactly
+what the parser produced. Load tool calls through the message loaders, which
+refill the summary once events are attached; a query that selects the column
+directly must apply the same fallback, and PostgreSQL and DuckDB apply the same
+write rule so their tool-call fingerprints match SQLite. Anyone reading the
+archive or a mirror by hand sees the empty column and must join the events table
+to recover the text.
 
 ## DuckDB Mirror
 
