@@ -792,4 +792,77 @@ Batch D (browser/picker/tabs/media-monitor) is done...
 
     unmount(component);
   });
+
+  it("renders formulas for an explicit Codex session while Claude is active", async () => {
+    sessionsState.activeSession = makeSession({
+      id: "active-claude-session",
+      agent: "claude",
+    });
+    const codexSession = makeSession({
+      id: "codex-session",
+      agent: "codex",
+    });
+    const content = String.raw`Codex equation: \(E=mc^2\)`;
+
+    const component = mount(MessageContent, {
+      target: document.body,
+      props: {
+        message: makeMessage({
+          session_id: "codex-session",
+          content,
+          content_length: content.length,
+        }),
+        session: codexSession,
+      },
+    });
+
+    await tick();
+
+    const formula = document.querySelector(
+      ".text-content.markdown .katex",
+    );
+    expect(formula).toBeTruthy();
+    expect(formula?.querySelector("msup")?.textContent).toBe("c2");
+
+    await unmount(component);
+  });
+
+  it("renders math fences as display formulas", async () => {
+    const content = ["Equation:", "", "```math", "E=mc^2", "```"].join("\n");
+
+    const component = mount(MessageContent, {
+      target: document.body,
+      props: {
+        message: makeMessage({ content, content_length: content.length }),
+      },
+    });
+
+    await tick();
+
+    expect(document.querySelector(".text-content.markdown .katex-display")).toBeTruthy();
+    expect(document.querySelector(".code-block")).toBeNull();
+
+    await unmount(component);
+  });
+
+  it("renders math fence source as a code block when search is active", async () => {
+    const content = ["Equation:", "", "```math", "E=mc^2", "```"].join("\n");
+
+    const component = mount(MessageContent, {
+      target: document.body,
+      props: {
+        message: makeMessage({ content, content_length: content.length }),
+        highlightQuery: "mc",
+        isCurrentHighlight: true,
+      },
+    });
+
+    await tick();
+
+    expect(document.querySelector(".text-content.markdown .katex")).toBeNull();
+    expect(document.querySelector(".code-lang")?.textContent).toBe("math");
+    expect(document.querySelector(".code-content")?.textContent).toContain("E=mc^2");
+
+    await unmount(component);
+  });
 });

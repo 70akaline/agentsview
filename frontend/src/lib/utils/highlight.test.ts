@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect } from "vite-plus/test";
 import { applyHighlight, applyMarks, escapeHTML } from "./highlight.js";
+import { renderMath } from "./math.js";
 
 function makeDiv(html: string): HTMLElement {
   const div = document.createElement("div");
@@ -19,6 +20,15 @@ function currentMarks(el: HTMLElement): string[] {
 }
 
 describe("applyHighlight", () => {
+  it("highlights prose without mutating mathematical layout or MathML", () => {
+    const el = makeDiv(`x outside ${renderMath("x_i", false)}`);
+    const formula = el.querySelector(".katex")!;
+    const original = formula.innerHTML;
+    applyHighlight(el, { q: "x", current: false, content: "" });
+    expect(marks(el)).toEqual(["x"]);
+    expect(formula.innerHTML).toBe(original);
+  });
+
   describe("initial application", () => {
     it("wraps a single match in a mark element", () => {
       const el = makeDiv("Hello world");

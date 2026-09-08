@@ -39,6 +39,14 @@ docker run --rm -p 127.0.0.1:8080:8080 \
 
 ## Quick Start
 
+Message text renders inline math delimited by `$...$` or `\(...\)`, and display
+math delimited by `$$...$$`, `\[...\]`, or a fenced `math` block. Claude and
+Codex source text is preserved; ordinary parentheses, inline code, and other
+code fences (including `latex` source) are not reinterpreted as formulas.
+Math fences show their source during search, and invalid expressions remain
+visible with a rendering error rather than hiding the message. Rendering uses
+[KaTeX with untrusted commands disabled](https://katex.org/docs/options.html).
+
 ```bash
 agentsview serve           # start the server in the foreground
 agentsview daemon start    # alternatively, start the same server in the background

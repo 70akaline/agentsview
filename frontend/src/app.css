@@ -223,6 +223,12 @@ pre {
   word-wrap: break-word;
 }
 
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.25em 0;
+}
+
 /* Mark tag (search highlights) */
 mark {
   background: var(--accent-amber);

@@ -3,6 +3,7 @@ import { Marked, type Token, type TokenizerExtension } from "marked";
 // kit-ui-check-ignore: app renderer sanitizes the custom marked output above; migrating to kit-ui createMarkdownRenderer needs a dedicated behavior-preserving pass.
 import DOMPurify from "dompurify";
 import { LRUCache } from "./cache.js";
+import { mathExtensions, renderMath } from "./math.js";
 
 const KNOWN_HTML_TAGS = new Set([
   "a",
@@ -165,7 +166,14 @@ const parser = new Marked({
 });
 
 parser.use({
+  renderer: {
+    code({ text, lang }) {
+      if (lang?.trim() === "math") return renderMath(text, true);
+      return false;
+    },
+  },
   extensions: [
+    ...mathExtensions(),
     bashWrapperExtension("bashInput", "bash-input", "!", "shell"),
     bashWrapperExtension("bashStdout", "bash-stdout", "", ""),
     bashWrapperExtension("bashStderr", "bash-stderr", "", ""),

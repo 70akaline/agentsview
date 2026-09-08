@@ -37,6 +37,7 @@
   import { applyHighlight } from "../../utils/highlight.js";
   import { highlightCodeFences } from "../../utils/highlight-fences.js";
   import { renderMarkdown } from "../../utils/markdown.js";
+  import { renderMath } from "../../utils/math.js";
   import { displayToolName } from "../../utils/toolDisplay.js";
   import { CirclePlayIcon, PinIcon } from "../../icons.js";
   import type { Session } from "../../api/types.js";
@@ -470,7 +471,20 @@
       {:else if segment.type === "code"}
         {#if hasSearchQuery || ui.isBlockVisible("code")}
           {@const codeLabel = segment.label?.trim().toLowerCase()}
-          {#if codeLabel === "mermaid"}
+          {#if codeLabel === "math"}
+            {#if hasSearchQuery}
+              <CodeBlock
+                content={segment.content}
+                language={segment.label}
+                highlightQuery={highlightQuery}
+                isCurrentHighlight={isCurrentHighlight}
+              />
+            {:else}
+              <div class="text-content markdown">
+                {@html renderMath(segment.content, true)}
+              </div>
+            {/if}
+          {:else if codeLabel === "mermaid"}
             {#if hasSearchQuery}
               <CodeBlock
                 content={segment.content}

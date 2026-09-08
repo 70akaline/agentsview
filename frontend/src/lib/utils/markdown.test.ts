@@ -1,6 +1,74 @@
 import { describe, it, expect } from "vite-plus/test";
 import { renderMarkdown } from "./markdown.js";
 
+describe("mathematics in agent messages", () => {
+  it("preserves Claude's escaped delimiters, nested parentheses and subscripts", () => {
+    const dom = parseHTML(renderMarkdown(String.raw`Weight \(\tilde\Theta(\mathbf r)\), potential \(\tilde\Theta V_{xc}\).`));
+    expect(dom.querySelectorAll(".katex")).toHaveLength(2);
+    expect(dom.querySelector(".katex-error")).toBeNull();
+    expect(dom.querySelector("msub")?.textContent).toBe("Vxc");
+    expect(dom.querySelector(".katex-mathml")?.textContent).toContain("r");
+  });
+
+  it.each([
+    [String.raw`Energy $E=mc^2$.`, 0, "msup"],
+    [String.raw`\[\frac{a}{b}\]`, 1, "mfrac"],
+    ["Before\n\n$$\n\\begin{aligned}a&=b\\\\c&=d\\end{aligned}\n$$\n\nAfter", 1, "mtable"],
+  ])("renders Codex-compatible delimiters in %s", (source, displays, mathElement) => {
+    const dom = parseHTML(renderMarkdown(source));
+    expect(dom.querySelectorAll(".katex")).toHaveLength(1);
+    expect(dom.querySelectorAll(".katex-display")).toHaveLength(displays);
+    expect(dom.querySelector(mathElement)).not.toBeNull();
+    expect(dom.querySelector(".katex-error")).toBeNull();
+  });
+
+  it("recognizes math inside Markdown lists and headings", () => {
+    const dom = parseHTML(renderMarkdown("## $E=mc^2$\n\n- \\(x_i\\)"));
+    expect(dom.querySelector("h2 .katex")).not.toBeNull();
+    expect(dom.querySelector("li msub")?.textContent).toBe("xi");
+  });
+
+  it("does not reinterpret money, ordinary parentheses or escaped dollars", () => {
+    const dom = parseHTML(renderMarkdown(String.raw`Prices $5.00 and $10.00; \$20; (x + y); (\tilde\Theta V\_{xc}).`));
+    expect(dom.querySelector(".katex")).toBeNull();
+    expect(dom.textContent).toContain("Prices $5.00 and $10.00; $20");
+  });
+
+  it("keeps literal TeX underscores distinct from subscripts", () => {
+    const dom = parseHTML(renderMarkdown(String.raw`\(a\_b\) and \(a_b\)`));
+    const formulas = dom.querySelectorAll(".katex-mathml");
+    expect(formulas).toHaveLength(2);
+    expect(formulas[0]!.querySelector("msub")).toBeNull();
+    expect(formulas[1]!.querySelector("msub")?.textContent).toBe("ab");
+  });
+
+  it("preserves code spans and ordinary code fences while rendering math fences", () => {
+    const dom = parseHTML(renderMarkdown([
+      "`$x_i$`", "", "```python", "$x_i$", "```", "",
+      "```latex", "\\(x_i\\)", "```", "",
+      "```math", "x_i", "```",
+    ].join("\n")));
+    expect(dom.querySelectorAll(".katex")).toHaveLength(1);
+    expect(dom.querySelector("code.language-python")?.textContent).toContain("$x_i$");
+    expect(dom.querySelector("code.language-latex")?.textContent).toContain("\\(x_i\\)");
+    expect(dom.querySelector("p code")?.textContent).toBe("$x_i$");
+    expect(dom.querySelector(".katex-display msub")?.textContent).toBe("xi");
+  });
+
+  it("shows an invalid expression without losing the surrounding message", () => {
+    const dom = parseHTML(renderMarkdown(String.raw`Before \(\frac{1}\) after.`));
+    expect(dom.querySelector(".katex-error")?.textContent).toBe(String.raw`\frac{1}`);
+    expect(dom.textContent).toContain("Before");
+    expect(dom.textContent).toContain("after.");
+  });
+
+  it("does not enable untrusted HTML or links through math commands", () => {
+    const dom = parseHTML(renderMarkdown(String.raw`\(\href{javascript:alert(1)}{x}\) \(\text{<img src=x onerror=alert(1)>}\)`));
+    expect(dom.querySelectorAll(".katex")).toHaveLength(2);
+    expect(dom.querySelector("a, img, script, [onerror]")).toBeNull();
+  });
+});
+
 /**
  * Parse HTML string into a DOM container for semantic assertions.
  * Avoids brittle exact-string comparisons that break on harmless

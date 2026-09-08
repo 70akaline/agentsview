@@ -54,6 +54,8 @@ export function applyMarks(el: HTMLElement, q: string, isCurrent: boolean): void
   let n: Node | null;
   while ((n = walker.nextNode())) {
     const tn = n as Text;
+    // KaTeX owns both glyph layout and its parallel accessible MathML tree.
+    if (tn.parentElement?.closest(".katex, .katex-error")) continue;
     const txt = tn.textContent ?? "";
     if (txt.length === 0) continue;
     segments.push({ node: tn, start: full.length, end: full.length + txt.length });

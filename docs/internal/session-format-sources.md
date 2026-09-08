@@ -101,6 +101,15 @@ add an archived or maintained mirror without replacing the original identity.
 
 ## Claude Code (`claude`)
 
+- **Math text check (2026-09-08):** Observed Claude Code 2.1.261 assistant
+  JSONL text uses standard `\(...\)` delimiters, TeX commands, nested literal
+  parentheses, and unescaped subscript underscores. JSON decoding preserves
+  those characters in `extractTextContent` and message assembly. This is a
+  local artifact observation, not an authoritative provider-wide syntax
+  guarantee. Formula delimiters must be tokenized before Markdown escapes;
+  apparent bare parentheses in the old rendered UI do not justify rewriting
+  the stored text or guessing that ordinary parentheses are math.
+
 - **Performance fixture check (2026-09-04):** Rechecked the pinned Codeburn
   format notes below for project-scoped JSONL. `cmd/perfsim` uses the shared
   Claude fixture builder to emit user/assistant pairs with message/request
@@ -352,6 +361,13 @@ add an archived or maintained mirror without replacing the original identity.
   `internal/parser/cowork_paths.go`, and `internal/parser/cowork_provider.go`.
 
 ## Codex (`codex`)
+
+- **Math text check (2026-09-08):** A bounded assistant `output_text` sample
+  from Codex 0.153.4 uses standard `\(...\)` delimiters and TeX commands.
+  `extractCodexContent` decodes JSON strings and joins text blocks without
+  Markdown unescaping. As with Claude, this observed text requires no
+  provider-specific TeX normalization; the UI recognizes delimiters before
+  Markdown parsing. This sample does not establish an exclusive Codex syntax.
 
 - **Performance fixture check (2026-09-04):** Rechecked the pinned rollout
   recorder below for session metadata and rollout-item persistence.
