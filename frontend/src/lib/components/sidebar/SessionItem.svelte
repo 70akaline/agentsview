@@ -10,12 +10,14 @@
     readProgress,
   } from "../../stores/read-progress.svelte.js";
   import { starred } from "../../stores/starred.svelte.js";
+  import { copyToClipboard } from "../../utils/clipboard.js";
   import { formatRelativeTime, truncate } from "../../utils/format.js";
   import { agentColor as getAgentColor, agentLabel, entrypointBadge } from "../../utils/agents.js";
   import {
     normalizeMessagePreview,
     previewMessage,
   } from "../../utils/messages.js";
+  import { stripIdPrefix } from "../../utils/resume.js";
   import {
     ChevronDownIcon,
     ChevronRightIcon,
@@ -210,6 +212,11 @@
 
   function closeContextMenu() {
     contextMenu = null;
+  }
+
+  async function handleCopySessionId() {
+    closeContextMenu();
+    await copyToClipboard(stripIdPrefix(session.id, session.agent));
   }
 
   function startRename() {
@@ -503,6 +510,9 @@
   >
     <button class="context-menu-item" onclick={startRename}>
       {m.sidebar_row_rename()}
+    </button>
+    <button class="context-menu-item" onclick={handleCopySessionId}>
+      {m.session_breadcrumb_copy_session_id()}
     </button>
     <button
       class="context-menu-item"
