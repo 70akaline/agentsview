@@ -729,7 +729,9 @@ CREATE INDEX IF NOT EXISTS idx_provider_freshness_updated_at
 // (197: capture repository touches for Claude and Codex sessions.)
 // (198: separate Antigravity planner thinking and tool results from dialogue;
 // reparse IDE and CLI sources in place without changing their identities.)
-const dataVersion = 198
+// (199: remove complete injected request envelopes from Antigravity IDE user
+// messages, preserving source and session identities.)
+const dataVersion = 199
 
 const archiveOnlyVersionBase = 1 << 20
 

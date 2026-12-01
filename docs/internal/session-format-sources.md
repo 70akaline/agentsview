@@ -5505,6 +5505,15 @@ schemas keep their existing ordering behavior.
 
 ## Antigravity IDE (`antigravity`)
 
+- **Prompt envelope (reverified 2026-12-02):** A local IDE conversation and
+  its plaintext brain log retain the same complete `<USER_REQUEST>` plus
+  `<ADDITIONAL_METADATA>` envelope observed in CLI records. IDE user turns
+  now use that existing envelope cleanup after SQLite/brain reconciliation,
+  including standalone brain sources. Assistant quotations, literal tags,
+  incomplete envelopes, and empty requests remain unchanged. Data version
+  199 reparses IDE sources in place; source paths and session IDs do not
+  change. This is local artifact evidence, not a public format guarantee.
+
 - **Format:** Per-session SQLite databases, optionally supplemented by
   trajectory JSON sidecars, plus the agent brain's plaintext
   `brain/<uuid>/.system_generated/logs/transcript.jsonl`, which is the session

@@ -15,6 +15,7 @@ import (
 
 func TestScopedDataVersionProviders(t *testing.T) {
 	assert.ElementsMatch(t, []parser.AgentType{parser.AgentClaude, parser.AgentCodex}, ScopedDataVersionProviders(196, 197))
+	assert.Equal(t, []parser.AgentType{parser.AgentAntigravity}, ScopedDataVersionProviders(198, 199))
 	t.Cleanup(InstallDataVersionScopesForTest(map[int][]parser.AgentType{
 		131: {parser.AgentHermes},
 		132: {parser.AgentAugureDesktop},

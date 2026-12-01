@@ -201,6 +201,8 @@ func (p *antigravityProvider) parseSession(ctx context.Context,
 		return messages[i].Timestamp.Before(messages[j].Timestamp)
 	})
 	for i := range messages {
+		// The IDE injects the same complete request/metadata envelope as CLI.
+		normalizeAntigravityCLIUserMessage(&messages[i], nil)
 		messages[i].Ordinal = i
 	}
 

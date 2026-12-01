@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -185,6 +186,44 @@ func TestAntigravityBrainTranscriptGenericIsToolOutput(t *testing.T) {
 	assert.Equal(t, RoleTool, msgs[1].Role)
 	assert.Equal(t, "Tool returned two files.", msgs[1].Content)
 	assert.Empty(t, msgs[1].ToolCalls, "a result without an ID must not invent a new invocation")
+}
+
+func TestAntigravityIDEUserRequestEnvelope(t *testing.T) {
+	const id = "eeee1111-2222-3333-4444-555555555555"
+	const request = "<USER_REQUEST>\nList files.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nCurrent local time.\n</ADDITIONAL_METADATA>"
+	const quoted = "<USER_REQUEST>Quoted</USER_REQUEST><ADDITIONAL_METADATA>literal</ADDITIONAL_METADATA>"
+	transcript := fmt.Sprintf("{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"content\":%q}\n{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"content\":%q}\n", request, quoted)
+	for _, source := range []string{"sqlite", "sqlite+brain", "brain"} {
+		t.Run(source, func(t *testing.T) {
+			var path string
+			if source == "brain" {
+				path = testjsonl.WriteAntigravityBrainTranscript(t, t.TempDir(), id, transcript)
+			} else {
+				fixture := antigravityCLIBrainFixture{setupDB: func(t *testing.T, db *sql.DB) {
+					t.Helper()
+					text := encodePB([]pbField{{num: 1, wire: pbWireBytes, bytes: []byte(request)}})
+					input := encodePB([]pbField{{num: 3, wire: pbWireBytes, bytes: text}})
+					payload := encodePB([]pbField{{num: 19, wire: pbWireBytes, bytes: input}})
+					mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?)`, payload)
+					mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (1, 15, ?)`, antigravityTestStepPayload(1779000001, quoted))
+				}}
+				if source == "sqlite+brain" {
+					fixture.transcript = transcript
+				}
+				path = fixture.write(t, id)
+			}
+			sess, msgs, _, err := parseAntigravityTestSession(t, path, "", "test")
+			require.NoError(t, err)
+			require.Len(t, msgs, 2)
+			assert.Equal(t, "antigravity:"+id, sess.ID)
+			assert.Equal(t, path, sess.File.Path)
+			assert.Equal(t, "List files.", sess.FirstMessage)
+			assert.Equal(t, 1, sess.UserMessageCount)
+			assert.Equal(t, "List files.", msgs[0].Content)
+			assert.Equal(t, len("List files."), msgs[0].ContentLength)
+			assert.Equal(t, quoted, msgs[1].Content, "assistant quotations are not injected user metadata")
+		})
+	}
 }
 
 func mustDiscoverAntigravity(t *testing.T, provider Provider) []SourceRef {

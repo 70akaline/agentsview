@@ -328,6 +328,7 @@ func parseAntigravityBrainTranscriptSession(
 		return nil, nil, err
 	}
 	for i := range messages {
+		normalizeAntigravityCLIUserMessage(&messages[i], nil)
 		messages[i].Ordinal = i
 	}
 
