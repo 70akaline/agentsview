@@ -1,13 +1,17 @@
-import { SESSION_FILTER_KEYS } from "./sessionRouteParams.js";
+import {
+  SESSION_FILTER_KEYS,
+  routeParamsFromSearch,
+  searchFromRouteParams,
+} from "./sessionRouteParams.js";
 
 export type Route =
   | "sessions"
   | "usage"
   | "token-usage"
   | "activity"
-  | "trends"
   | "recall"
   | "quality"
+  | "friction"
   | "pinned"
   | "trash"
   | "recent-edits"
@@ -19,9 +23,9 @@ const VALID_ROUTES: ReadonlySet<string> = new Set<Route>([
   "usage",
   "token-usage",
   "activity",
-  "trends",
   "recall",
   "quality",
+  "friction",
   "pinned",
   "trash",
   "recent-edits",
@@ -36,6 +40,20 @@ export function getBasePath(): string {
   if (!base) return "";
   const href = base.getAttribute("href") ?? "";
   return href.replace(/\/+$/, "");
+}
+
+function decodePathSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
+function sessionPath(id: string): string {
+  const separator = id.indexOf(":");
+  if (separator === -1) return `/sessions/${encodeURIComponent(id)}`;
+  return `/sessions/${encodeURIComponent(id.slice(0, separator))}/${encodeURIComponent(id.slice(separator + 1))}`;
 }
 
 export function parsePath(): {
@@ -58,14 +76,10 @@ export function parsePath(): {
 
   let sessionId: string | null = null;
   if (route === "sessions" && segments.length >= 2) {
-    try {
-      sessionId = decodeURIComponent(segments[1]!);
-    } catch {
-      sessionId = segments[1]!;
-    }
+    sessionId = segments.slice(1, 3).map(decodePathSegment).join(":");
   }
 
-  const params = Object.fromEntries(new URLSearchParams(window.location.search));
+  const params = routeParamsFromSearch(new URLSearchParams(window.location.search));
 
   return { route, sessionId, params, isRootPath };
 }
@@ -133,7 +147,7 @@ export class RouterStore {
   #buildUrl(path: string, params: Record<string, string> = {}): string {
     const basePath = getBasePath();
     const merged = { ...this.#stickyParams, ...params };
-    const qs = new URLSearchParams(merged).toString();
+    const qs = searchFromRouteParams(merged).toString();
     const full = basePath + path;
     return qs ? `${full}?${qs}` : full;
   }
@@ -159,7 +173,7 @@ export class RouterStore {
     }
     return {
       ...current,
-      ...(params ?? {}),
+      ...params,
     };
   }
 
@@ -170,7 +184,11 @@ export class RouterStore {
 
   /** Build an href for a session link (includes sticky params). */
   buildSessionHref(id: string, params?: Record<string, string>): string {
-    return this.#buildUrl(`/sessions/${encodeURIComponent(id)}`, this.#sessionEntryParams(params));
+    return this.#buildUrl(sessionPath(id), this.#sessionEntryParams(params));
+  }
+
+  buildMessageHref(id: string, ordinal: number): string {
+    return `${getBasePath()}${sessionPath(id)}?msg=${ordinal}`;
   }
 
   navigate(route: Route, params: Record<string, string> = {}): boolean {
@@ -210,7 +228,7 @@ export class RouterStore {
     clearParams: Iterable<string> = [],
   ) {
     const nextParams = this.#sessionEntryParams(params, clearParams);
-    const url = this.#buildUrl(`/sessions/${encodeURIComponent(id)}`, nextParams);
+    const url = this.#buildUrl(sessionPath(id), nextParams);
     this.#updateSticky(nextParams);
     this.route = "sessions";
     this.params = { ...this.#stickyParams, ...nextParams };
@@ -232,7 +250,7 @@ export class RouterStore {
   /** Update query params without creating a history entry. */
   replaceParams(params: Record<string, string>) {
     const path = this.sessionId
-      ? `/sessions/${encodeURIComponent(this.sessionId)}`
+      ? window.location.pathname.slice(getBasePath().length)
       : `/${this.route}`;
     const url = this.#buildUrl(path, params);
     this.#updateSticky(params);

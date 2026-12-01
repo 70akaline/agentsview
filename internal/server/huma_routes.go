@@ -44,30 +44,32 @@ type bytesOutput struct {
 	Body               []byte
 }
 
-type apiErrorResponse struct {
-	Status              int    `json:"-"`
-	Code                string `json:"code,omitempty"`
-	Message             string `json:"error"`
-	CurrentManifestID   string `json:"current_manifest_id,omitempty"`
-	CurrentReceipt      string `json:"current_receipt,omitempty"`
-	CurrentGeneration   int64  `json:"current_generation,omitzero"`
-	CurrentUploadOffset *int64 `json:"upload_offset,omitempty"`
+type apiResponseError struct {
+	Variants            []string `json:"variants,omitempty"`
+	IdentityState       string   `json:"state,omitempty"`
+	Status              int      `json:"-"`
+	Code                string   `json:"code,omitempty"`
+	Message             string   `json:"error"`
+	CurrentManifestID   string   `json:"current_manifest_id,omitempty"`
+	CurrentReceipt      string   `json:"current_receipt,omitempty"`
+	CurrentGeneration   int64    `json:"current_generation,omitzero"`
+	CurrentUploadOffset *int64   `json:"upload_offset,omitempty"`
 }
 
-func (e *apiErrorResponse) Error() string {
+func (e *apiResponseError) Error() string {
 	return e.Message
 }
 
-func (e *apiErrorResponse) GetStatus() int {
+func (e *apiResponseError) GetStatus() int {
 	return e.Status
 }
 
 func apiError(status int, message string) error {
-	return &apiErrorResponse{Status: status, Message: message}
+	return &apiResponseError{Status: status, Message: message}
 }
 
 func apiErrorWithCode(status int, code, message string) error {
-	return &apiErrorResponse{Status: status, Code: code, Message: message}
+	return &apiResponseError{Status: status, Code: code, Message: message}
 }
 
 var configureHumaOnce stdsync.Once
@@ -96,17 +98,23 @@ func configureHuma() {
 			if strings.Contains(message, "(query.type:") {
 				message = "invalid type: " + message
 			}
-			return &apiErrorResponse{
+			return &apiResponseError{
 				Status:  status,
 				Message: message,
 			}
 		}
 		huma.NewErrorWithContext = func(
-			_ huma.Context,
+			ctx huma.Context,
 			status int,
 			message string,
 			errs ...error,
 		) huma.StatusError {
+			for _, err := range errs {
+				if errors.Is(err, db.ErrWriterClosed) {
+					server, ok := ctx.Context().Value(ctxKeyHumaServer).(*Server)
+					return writerClosedResponse(ctx.AppendHeader, ok && server.archiveStale())
+				}
+			}
 			return huma.NewError(status, message, errs...)
 		}
 	})
@@ -117,6 +125,7 @@ type requestInfo struct {
 	Forwarded  bool
 }
 
+//nolint:recvcheck // Huma discovers Schema on values and mutates parameters through pointers.
 type optionalIntParam struct {
 	Value int
 	IsSet bool
@@ -143,6 +152,8 @@ func optionalIntValue(p optionalIntParam) *int {
 
 // optionalBoolParam distinguishes an omitted query param from an explicit
 // false, so a sort key's canonical direction is used unless ?descending is set.
+//
+//nolint:recvcheck // Huma discovers Schema on values and mutates parameters through pointers.
 type optionalBoolParam struct {
 	Value bool
 	IsSet bool
@@ -167,21 +178,25 @@ func optionalBoolValue(p optionalBoolParam) *bool {
 	return &p.Value
 }
 
-const ctxKeyHumaRequestInfo contextKey = 100
+const (
+	ctxKeyHumaRequestInfo contextKey = 100
+	ctxKeyHumaServer      contextKey = 101
+)
 
-func humaRequestInfoMiddleware(ctx huma.Context, next func(huma.Context)) {
+func (s *Server) humaRequestInfoMiddleware(ctx huma.Context, next func(huma.Context)) {
 	info := requestInfo{
 		RemoteAddr: ctx.RemoteAddr(),
 		Forwarded: ctx.Header("X-Forwarded-For") != "" ||
 			ctx.Header("X-Real-IP") != "" ||
 			ctx.Header("Forwarded") != "",
 	}
+	ctx = huma.WithValue(ctx, ctxKeyHumaServer, s)
 	next(huma.WithValue(ctx, ctxKeyHumaRequestInfo, info))
 }
 
 func isLocalhostContext(ctx context.Context) bool {
 	info, _ := ctx.Value(ctxKeyHumaRequestInfo).(requestInfo)
-	if info.Forwarded {
+	if restrictedIngress(ctx) || info.Forwarded {
 		return false
 	}
 	host, _, err := net.SplitHostPort(info.RemoteAddr)
@@ -193,6 +208,10 @@ func isLocalhostContext(ctx context.Context) bool {
 }
 
 func agentsViewSchemaNamer(t reflect.Type, hint string) string {
+	if schemaNamedType(t) == reflect.TypeFor[apiResponseError]() {
+		// Keep the published schema name independent of the Go error type name.
+		return "ApiErrorResponse"
+	}
 	name := huma.DefaultSchemaNamer(t, hint)
 	base := schemaNamedType(t)
 	pkgPath := base.PkgPath()
@@ -227,68 +246,74 @@ func pascalASCII(s string) string {
 }
 
 func (s *Server) get[I, O any](
-	group routeGroup, path, summary string,
+	group *huma.Group, path, summary string,
 	handler func(context.Context, *I) (*O, error),
 ) {
-	group.register(http.MethodGet, path, summary, handler, s.humaTimeout())
+	registerRoute(group, http.MethodGet, path, summary, handler, s.humaTimeout())
 }
 
 func (*Server) getLong[I, O any](
-	group routeGroup, path, summary string,
+	group *huma.Group, path, summary string,
 	handler func(context.Context, *I) (*O, error),
 ) {
-	group.register(http.MethodGet, path, summary, handler)
+	registerRoute(group, http.MethodGet, path, summary, handler)
 }
 
 func (s *Server) post[I, O any](
-	group routeGroup, path, summary string,
+	group *huma.Group, path, summary string,
 	handler func(context.Context, *I) (*O, error),
 ) {
-	group.register(http.MethodPost, path, summary, handler, s.humaTimeout())
+	registerRoute(group, http.MethodPost, path, summary, handler, s.humaTimeout())
 }
 
 func (*Server) postLong[I, O any](
-	group routeGroup, path, summary string,
+	group *huma.Group, path, summary string,
 	handler func(context.Context, *I) (*O, error),
 ) {
-	group.register(http.MethodPost, path, summary, handler)
+	registerRoute(group, http.MethodPost, path, summary, handler)
 }
 
 func (s *Server) put[I, O any](
-	group routeGroup, path, summary string,
+	group *huma.Group, path, summary string,
 	handler func(context.Context, *I) (*O, error),
 ) {
-	group.register(http.MethodPut, path, summary, handler, s.humaTimeout())
+	registerRoute(group, http.MethodPut, path, summary, handler, s.humaTimeout())
 }
 
 func (s *Server) patch[I, O any](
-	group routeGroup, path, summary string,
+	group *huma.Group, path, summary string,
 	handler func(context.Context, *I) (*O, error),
 ) {
-	group.register(http.MethodPatch, path, summary, handler, s.humaTimeout())
+	registerRoute(group, http.MethodPatch, path, summary, handler, s.humaTimeout())
 }
 
 func (s *Server) deleteRoute[I, O any](
-	group routeGroup, path, summary string,
+	group *huma.Group, path, summary string,
 	handler func(context.Context, *I) (*O, error),
 ) {
-	group.register(http.MethodDelete, path, summary, handler, s.humaTimeout())
+	registerRoute(group, http.MethodDelete, path, summary, handler, s.humaTimeout())
 }
 
 func (*Server) stream[I any](
-	group routeGroup, method, path, summary string,
+	group *huma.Group, method, path, summary string,
 	handler func(context.Context, *I) (*huma.StreamResponse, error),
 	options ...func(*huma.Operation),
 ) {
 	routeOptions := append([]func(*huma.Operation){streamResponse()}, options...)
-	group.register(method, path, summary, handler, routeOptions...)
+	registerRoute(group, method, path, summary, handler, routeOptions...)
 }
 
 func (*Server) raw[I any](
-	group routeGroup, method, path, summary string,
+	group *huma.Group, method, path, summary, contentType string,
 	handler func(context.Context, *I) (*bytesOutput, error),
 ) {
-	group.register(method, path, summary, handler)
+	registerRoute(group, method, path, summary, handler, func(op *huma.Operation) {
+		op.Responses = map[string]*huma.Response{
+			"200": {Description: "OK", Content: map[string]*huma.MediaType{
+				contentType: {Schema: &huma.Schema{Type: "string", Format: "binary"}},
+			}},
+		}
+	})
 }
 
 func operationID(method, path string) string {
@@ -313,13 +338,13 @@ func operationID(method, path string) string {
 	return strings.Trim(b.String(), "-")
 }
 
-func (group routeGroup) register[I, O any](
+func registerRoute[I, O any](group *huma.Group,
 	method, path, summary string,
 	handler func(context.Context, *I) (*O, error),
 	options ...func(*huma.Operation),
 ) {
 	op := huma.Operation{
-		OperationID: operationID(method, group.fullPath(path)),
+		OperationID: operationID(method, path),
 		Method:      method,
 		Path:        path,
 		Summary:     summary,
@@ -339,7 +364,7 @@ func (group routeGroup) register[I, O any](
 	for _, option := range options {
 		option(&op)
 	}
-	huma.Register(group.api, op, handler)
+	huma.Register(group, op, handler)
 }
 
 func maxBodyBytes(limit int64) func(*huma.Operation) {
@@ -477,21 +502,29 @@ func handleHumaReadOnly(err error) error {
 		return apiError(http.StatusNotImplemented, "not available in remote mode")
 	}
 	if errors.Is(err, db.ErrWriterClosed) {
-		return writerClosedError()
+		return err
 	}
 	return nil
 }
 
 // writerClosedError is the 503 + Retry-After response for a write rejected while
 // the archive writer is closed for a maintenance pass.
-func writerClosedError() error {
-	return huma.ErrorWithHeaders(
-		apiError(
-			http.StatusServiceUnavailable,
-			"archive is briefly read-only for a maintenance pass; retry shortly",
-		),
-		http.Header{"Retry-After": []string{writerClosedRetryAfterSeconds}},
-	)
+func writerClosedError(stale bool) error {
+	headers := http.Header{}
+	response := writerClosedResponse(headers.Add, stale)
+	return huma.ErrorWithHeaders(response, headers)
+}
+
+func writerClosedResponse(appendHeader func(string, string), stale bool) *apiResponseError {
+	appendHeader("Retry-After", writerClosedRetryAfterSeconds)
+	message := "archive is read-only for a maintenance pass; retry after it finishes"
+	if stale {
+		message = "archive is read-only while it rebuilds"
+	}
+	return &apiResponseError{
+		Status:  http.StatusServiceUnavailable,
+		Message: message,
+	}
 }
 
 // rejectWriterClosedWrite fails a write endpoint before its stream body opens
@@ -500,34 +533,74 @@ func writerClosedError() error {
 // 500 (mirrors the push handlers' pre-stream gate).
 func (s *Server) rejectWriterClosedWrite() error {
 	if local, ok := s.db.(*db.DB); ok && local.WriterClosed() {
-		return writerClosedError()
+		return writerClosedError(s.archiveStale())
 	}
 	return nil
 }
 
-// serializeArchiveWrite runs work under the daemon engine's exclusive lock —
+// SerializeArchiveWrite runs work under the daemon engine's exclusive lock —
 // the same mutex a worker pass holds while the writer is closed — so a write
 // that passed the pre-stream writer gate cannot race a maintenance pass
-// closing the writer mid-operation. Servers without a daemon engine have no
-// worker passes to serialize with, so work runs directly.
-func (s *Server) serializeArchiveWrite(work func() error) error {
+// closing the writer mid-operation. Local servers without a daemon engine
+// share the on-demand sync engine's lock.
+func (s *Server) SerializeArchiveWrite(ctx context.Context, work func() error) error {
 	if s.engine != nil {
 		return s.engine.RunExclusive(work)
+	}
+	if local, ok := s.db.(*db.DB); ok {
+		return s.syncEngineForLocal(ctx, local).RunExclusive(work)
 	}
 	return work()
 }
 
+// tryArchiveWrite runs user-triggered archive maintenance under the daemon
+// engine's exclusive lock without waiting for it, which is the barrier
+// newForegroundCompactRunner puts compaction behind. Background work keeps
+// SerializeArchiveWrite so scheduled obligations are not lost. Local servers
+// without a daemon engine share the on-demand sync engine's lock.
+func (s *Server) tryArchiveWrite(ctx context.Context, work func() error) error {
+	if s.engine != nil {
+		return s.engine.TryRunExclusive(work)
+	}
+	if local, ok := s.db.(*db.DB); ok {
+		return s.syncEngineForLocal(ctx, local).TryRunExclusive(work)
+	}
+	return work()
+}
+
+func machineFilterHTTPError(err error) error {
+	if _, ok := errors.AsType[*db.MachineFilterError](err); ok {
+		return apiErrorWithCode(http.StatusBadRequest, "invalid_machine_filter", err.Error())
+	}
+	return nil
+}
+
 func serverError(err error) error {
+	if handled := machineFilterHTTPError(err); handled != nil {
+		return handled
+	}
+	if handled := hostedIdentityHTTPError(err); handled != nil {
+		return handled
+	}
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}
 	if handled := handleHumaContextError(err); handled != nil {
 		return handled
 	}
+	if errors.Is(err, db.ErrWriterClosed) {
+		return err
+	}
 	return apiError(http.StatusInternalServerError, err.Error())
 }
 
 func internalError(logPrefix string, err error) error {
+	if handled := machineFilterHTTPError(err); handled != nil {
+		return handled
+	}
+	if handled := hostedIdentityHTTPError(err); handled != nil {
+		return handled
+	}
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}
@@ -536,6 +609,9 @@ func internalError(logPrefix string, err error) error {
 	}
 	if err != nil {
 		log.Printf("%s: %v", logPrefix, err)
+	}
+	if errors.Is(err, db.ErrWriterClosed) {
+		return err
 	}
 	return apiError(http.StatusInternalServerError, "internal error")
 }
@@ -597,4 +673,24 @@ func writeHumaJSON(ctx huma.Context, status int, value any) {
 
 func sjson(w io.Writer, value any) error {
 	return json.MarshalEncode(jsontext.NewEncoder(w), value)
+}
+
+// handleHTTP registers handlers that own streaming and response serialization
+// through the same Huma adapter as the typed API operations.
+func (s *Server) handleHTTP(op *huma.Operation, handler http.HandlerFunc) {
+	s.api.Adapter().Handle(op, func(ctx huma.Context) {
+		r, w := humago.Unwrap(ctx)
+		handler(w, r)
+	})
+}
+
+func hostedIdentityHTTPError(err error) error {
+	if identity, ok := errors.AsType[*db.SessionIdentityError](err); ok {
+		status := http.StatusNotFound
+		if identity.State == "ambiguous" {
+			status = http.StatusConflict
+		}
+		return &apiResponseError{Status: status, Message: identity.Error(), IdentityState: identity.State, Variants: identity.Variants}
+	}
+	return nil
 }

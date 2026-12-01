@@ -7,22 +7,34 @@ import (
 	gosync "sync"
 	"sync/atomic"
 
+	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/parser"
 	"golang.org/x/sync/semaphore"
 )
 
 const (
 	defaultParseRetentionBytes = int64(64 << 20)
-	// Keep all eight workers available for the roughly 6 MiB sources that
-	// exposed bulk-sync throttling under the four-times-source-size estimate.
-	// Together with the pending-result limit, the two explicit pipeline bounds
-	// total 768 MiB.
+	// Keep all eight workers available for roughly 6 MiB sources under the
+	// four-times-source-size estimate. Active parses and pending writes have
+	// nominal budgets totaling 384 MiB. An indivisible oversized or unknown
+	// source may exceed the pending budget before its standalone batch is
+	// written; these estimates are not a hard heap limit.
 	defaultBulkParseRetentionBytes   = int64(256 << 20)
-	defaultBulkPendingRetentionBytes = int64(512 << 20)
+	defaultBulkPendingRetentionBytes = int64(128 << 20)
 	parseRetentionFixedBytes         = int64(64 << 10)
 	parseRetentionMultiplier         = int64(4)
+	parsedPayloadRetentionMultiplier = int64(2)
+	defaultBulkWriteBatchBytesLimit  = defaultBulkPendingRetentionBytes / parsedPayloadRetentionMultiplier
 	parseRetentionScavengeThreshold  = int64(16 << 20)
+	// Bound pending daemon writes by source bytes as well as session count.
+	parseBatchBytesLimit = defaultParseRetentionBytes
 )
+
+// bulkPendingRetentionBytes is the pending-result budget each new bulk budget
+// receives. It is a variable only so benchmarks can compare budgets over the
+// same fixture; rebuild contributor engines construct their own budgets, so a
+// per-engine field would not reach them.
+var bulkPendingRetentionBytes = defaultBulkPendingRetentionBytes
 
 type parseRetentionBudget struct {
 	capacity             int64
@@ -56,7 +68,7 @@ func newParseRetentionBudget(capacity int64) *parseRetentionBudget {
 // budget's large-source threshold.
 func newBulkParseRetentionBudget(capacity int64) *parseRetentionBudget {
 	budget := newParseRetentionBudget(capacity)
-	budget.pendingCapacity = defaultBulkPendingRetentionBytes
+	budget.pendingCapacity = bulkPendingRetentionBytes
 	budget.scavengeEveryAcquire = true
 	return budget
 }
@@ -128,6 +140,73 @@ func (budget *parseRetentionBudget) retainedBytes(sourceBytes int64) int64 {
 	return parseRetentionFixedBytes + sourceBytes*parseRetentionMultiplier
 }
 
+func (budget *parseRetentionBudget) payloadRetainedBytes(payloadBytes int64) int64 {
+	if payloadBytes <= 0 {
+		return 0
+	}
+	limit := max(budget.capacity, budget.pendingCapacity)
+	if payloadBytes >= (limit-parseRetentionFixedBytes)/parsedPayloadRetentionMultiplier {
+		return limit
+	}
+	return parseRetentionFixedBytes + payloadBytes*parsedPayloadRetentionMultiplier
+}
+
+func (budget *parseRetentionBudget) writeBatchBytesLimit() int64 {
+	if budget != nil && budget.pendingCapacity > 0 {
+		return max(budget.pendingCapacity/parsedPayloadRetentionMultiplier, 1)
+	}
+	return defaultBulkWriteBatchBytesLimit
+}
+
+func parseResultPayloadBytes(pr parser.ParseResult) int64 {
+	var total int64
+	for i := range pr.Messages {
+		m := &pr.Messages[i]
+		total += int64(len(m.Content) + len(m.ThinkingText) + len(m.TokenUsage))
+		if m.DialogueText != nil {
+			total += int64(len(*m.DialogueText))
+		}
+		for j := range m.ToolCalls {
+			tc := &m.ToolCalls[j]
+			total += int64(len(tc.InputJSON) + len(tc.Rendering))
+			for k := range tc.ResultEvents {
+				total += int64(len(tc.ResultEvents[k].Content))
+			}
+		}
+		for j := range m.ToolResults {
+			total += int64(len(m.ToolResults[j].ContentRaw) + len(m.ToolResults[j].ContentText))
+		}
+	}
+	return total
+}
+
+func parsedResultsPayloadBytes(results []parser.ParseResult) int64 {
+	var total int64
+	for i := range results {
+		total += parseResultPayloadBytes(results[i])
+	}
+	return total
+}
+
+func preparedSessionPayloadBytes(msgs []db.Message) int64 {
+	var total int64
+	for i := range msgs {
+		m := &msgs[i]
+		total += int64(len(m.Content) + len(m.ThinkingText) + len(m.TokenUsage))
+		if m.DialogueText != nil {
+			total += int64(len(*m.DialogueText))
+		}
+		for j := range m.ToolCalls {
+			tc := &m.ToolCalls[j]
+			total += int64(len(tc.InputJSON) + len(tc.ResultContent))
+			for k := range tc.ResultEvents {
+				total += int64(len(tc.ResultEvents[k].Content))
+			}
+		}
+	}
+	return total
+}
+
 type parseRetentionLease struct {
 	budget *parseRetentionBudget
 	weight int64
@@ -154,7 +233,15 @@ func releaseParseRetentionLeases(leases []*parseRetentionLease) {
 	}
 }
 
-func parseRetentionSourceBytes(file parser.DiscoveredFile) int64 {
+// parseRetentionSourceBytes estimates the bytes one discovered source
+// contributes to a parse. A shared SQLite container fans into one virtual
+// source per session row and every member stats back to the same container
+// file, so the raw size would charge each member for rows only its siblings
+// hold. Members partition the container, so the container size divided by the
+// sessions this pass discovered in it sums back to the container across the
+// whole membership. An unknown or partial count returns a larger share and
+// therefore admits fewer parses, never more.
+func (e *Engine) parseRetentionSourceBytes(file parser.DiscoveredFile) int64 {
 	if file.SourceSize > 0 {
 		return file.SourceSize
 	}
@@ -164,10 +251,21 @@ func parseRetentionSourceBytes(file parser.DiscoveredFile) int64 {
 			path = providerPath
 		}
 	}
-	path = validatedProviderSourceStatPath(path)
-	info, err := os.Stat(path)
+	info, err := os.Stat(validatedProviderSourceStatPath(path))
 	if err != nil || !info.Mode().IsRegular() {
 		return 0
+	}
+	// Membership follows the same resolved path as the stat: a virtual member
+	// promoted to its storage JSON shadow stats the shadow, so dividing that
+	// size by the container's membership would undercharge the parse.
+	resolved := parser.DiscoveredFile{Agent: file.Agent, Path: path}
+	if members := e.sqliteContainerDiscoveredMembers(resolved); members > 1 {
+		// Sole-member containers keep the raw size so a zero-byte container
+		// still reports zero, which retainedBytes reads as an unknown source.
+		// Above one member the share floors at a byte instead, because a
+		// non-positive estimate would charge the whole budget: the fault this
+		// fixes.
+		return max(info.Size()/int64(members), 1)
 	}
 	return info.Size()
 }

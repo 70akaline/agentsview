@@ -395,7 +395,7 @@ func TestSharedSyncDirBothProvidersReconciled(t *testing.T) {
 }
 
 // TestUnwatchedPollCooldownIsExactlyOneInterval strengthens the
-// existing cooldown invariant test:
+// existing cooldown invariant test for a pass shorter than the interval:
 //  1. The duration passed to after() must equal unwatchedPollInterval (not just
 //     be positive — a 1ns wait would satisfy the weaker assertion).
 //  2. No second reconcile call must start before the captured timer fires.
@@ -469,16 +469,16 @@ func TestUnwatchedPollCooldownIsExactlyOneInterval(t *testing.T) {
 	select {
 	case <-passStarted:
 	case <-time.After(2 * time.Second):
-		t.Fatal("first pass did not start before timeout")
+		require.FailNow(t, "first pass did not start before timeout")
 	}
 
 	// Second tick arrives while the first pass is running.
 	ticks <- t0.Add(unwatchedPollInterval)
 
-	// Advance "now" so that at completion the full interval has elapsed since
-	// the tick deadline, making the cooldown remainder = unwatchedPollInterval.
+	// The pass takes 30 seconds, less than the interval, so the cooldown
+	// measured from its completion is exactly unwatchedPollInterval.
 	nowMu.Lock()
-	now = t0.Add(unwatchedPollInterval + 500*time.Millisecond)
+	now = t0.Add(30 * time.Second)
 	nowMu.Unlock()
 
 	// Release the first pass.
@@ -488,7 +488,7 @@ func TestUnwatchedPollCooldownIsExactlyOneInterval(t *testing.T) {
 	select {
 	case <-firstCallDone:
 	case <-time.After(2 * time.Second):
-		t.Fatal("first pass did not complete before timeout")
+		require.FailNow(t, "first pass did not complete before timeout")
 	}
 
 	// The worker must call after() with exactly unwatchedPollInterval.
@@ -496,7 +496,7 @@ func TestUnwatchedPollCooldownIsExactlyOneInterval(t *testing.T) {
 	select {
 	case timerCh = <-afterTimers:
 	case <-time.After(2 * time.Second):
-		t.Fatal("after() was not called for the cooldown wait")
+		require.FailNow(t, "after() was not called for the cooldown wait")
 	}
 
 	afterMu.Lock()
@@ -520,7 +520,7 @@ func TestUnwatchedPollCooldownIsExactlyOneInterval(t *testing.T) {
 	select {
 	case <-passStarted:
 	case <-time.After(2 * time.Second):
-		t.Fatal("second reconcile did not start after the cooldown timer fired")
+		require.FailNow(t, "second reconcile did not start after the cooldown timer fired")
 	}
 
 	callMu.Lock()

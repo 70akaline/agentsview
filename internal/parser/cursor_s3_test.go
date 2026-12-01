@@ -1,7 +1,7 @@
 package parser
 
 import (
-	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -60,6 +60,33 @@ func TestCursorS3ScannerRejectsNonTranscriptLayouts(t *testing.T) {
 			name: "subagent child",
 			rel:  "demo-proj/agent-transcripts/sess/subagents/child.jsonl",
 			segs: []string{"demo-proj", "agent-transcripts", "sess", "subagents", "child.jsonl"},
+			want: true,
+		},
+		{
+			name: "subagent legacy text",
+			rel:  "demo-proj/agent-transcripts/sess/subagents/child.txt",
+			segs: []string{"demo-proj", "agent-transcripts", "sess", "subagents", "child.txt"},
+			want: true,
+		},
+		{
+			name: "subagents without parent",
+			rel:  "demo-proj/agent-transcripts/subagents/child.jsonl",
+			segs: []string{"demo-proj", "agent-transcripts", "subagents", "child.jsonl"},
+		},
+		{
+			name: "subagent named after parent",
+			rel:  "demo-proj/agent-transcripts/sess/subagents/sess.jsonl",
+			segs: []string{"demo-proj", "agent-transcripts", "sess", "subagents", "sess.jsonl"},
+		},
+		{
+			name: "subagent invalid stem",
+			rel:  "demo-proj/agent-transcripts/sess/subagents/ch ild.jsonl",
+			segs: []string{"demo-proj", "agent-transcripts", "sess", "subagents", "ch ild.jsonl"},
+		},
+		{
+			name: "grandchild",
+			rel:  "demo-proj/agent-transcripts/sess/subagents/child/subagents/grand.jsonl",
+			segs: []string{"demo-proj", "agent-transcripts", "sess", "subagents", "child", "subagents", "grand.jsonl"},
 		},
 		{
 			name: "random nested txt",
@@ -94,7 +121,7 @@ func TestCursorS3DiscoverPrefersJSONLForSameStem(t *testing.T) {
 		}, nil
 	}
 
-	sources, err := newCursorSourceSet([]string{root}).Discover(context.Background())
+	sources, err := newCursorSourceSet([]string{root}).Discover(t.Context())
 	require.NoError(t, err)
 	require.Len(t, sources, 2)
 	assert.ElementsMatch(t, []string{jsonlURI, otherURI}, []string{
@@ -104,7 +131,7 @@ func TestCursorS3DiscoverPrefersJSONLForSameStem(t *testing.T) {
 
 	var streamed []string
 	err = newCursorSourceSet([]string{root}).DiscoverEach(
-		context.Background(),
+		t.Context(),
 		func(src SourceRef) error {
 			streamed = append(streamed, src.DisplayPath)
 			return nil
@@ -114,25 +141,61 @@ func TestCursorS3DiscoverPrefersJSONLForSameStem(t *testing.T) {
 	assert.ElementsMatch(t, []string{jsonlURI, otherURI}, streamed)
 }
 
-func TestCursorS3DiscoverDeduplicatesSameStemAcrossProjectsDeterministically(t *testing.T) {
-	oldList := listS3Objects
-	t.Cleanup(func() { listS3Objects = oldList })
-
-	root := "s3://bucket/archive/agent-transcripts/laptop/raw/cursor"
-	firstURI := root + "/project-one/11111111-1111-4111-8111-111111111111.jsonl"
-	secondURI := root + "/project-two/11111111-1111-4111-8111-111111111111.jsonl"
-	listS3Objects = func(got string) ([]S3Object, error) {
-		require.Equal(t, root, got)
-		return []S3Object{
-			{URI: secondURI, LastModified: time.Unix(200, 0)},
-			{URI: firstURI, LastModified: time.Unix(100, 0)},
-		}, nil
+func TestCursorS3DiscoverPreservesSameStemAcrossProjects(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		root     string
+		roots    []string
+		projects [2]string
+		harvest  bool
+	}{
+		{name: "archive", root: "s3://bucket/archive", roots: []string{"s3://bucket/archive"}, projects: [2]string{"project-one", "project-two"}},
+		{name: "broad root first", root: "s3://bucket/laptop/raw/cursor", roots: []string{"s3://bucket/laptop/raw/cursor", "s3://bucket/laptop/raw/cursor/project-one/agent-transcripts"}, projects: [2]string{"project-one", "project-two"}},
+		{name: "nested root first", root: "s3://bucket/laptop/raw/cursor", roots: []string{"s3://bucket/laptop/raw/cursor/project-one/agent-transcripts", "s3://bucket/laptop/raw/cursor"}, projects: [2]string{"project-one", "project-two"}},
+		{name: "harvest", root: "s3://bucket/host-a/raw/cursor", roots: []string{"s3://bucket/host-a/raw/cursor"}, projects: [2]string{"agent-transcripts", "cursor"}, harvest: true},
+	} {
+		roots := tt.roots
+		projects := tt.projects
+		root := tt.root
+		t.Run(tt.name, func(t *testing.T) {
+			oldList := listS3Objects
+			t.Cleanup(func() { listS3Objects = oldList })
+			firstURI := root + "/" + projects[0] + "/agent-transcripts/11111111-1111-4111-8111-111111111111/11111111-1111-4111-8111-111111111111.jsonl"
+			secondURI := root + "/" + projects[1] + "/agent-transcripts/11111111-1111-4111-8111-111111111111/11111111-1111-4111-8111-111111111111.jsonl"
+			otherURI := root + "/" + projects[0] + "/other.txt"
+			if tt.harvest {
+				firstURI = root + "/" + projects[0] + "/11111111-1111-4111-8111-111111111111.txt"
+				secondURI = root + "/" + projects[1] + "/11111111-1111-4111-8111-111111111111.txt"
+			}
+			listS3Objects = func(got string) ([]S3Object, error) {
+				require.Contains(t, roots, got)
+				objects := []S3Object{
+					{URI: secondURI, LastModified: time.Unix(200, 0)},
+					{URI: firstURI, LastModified: time.Unix(100, 0)},
+					{URI: otherURI, LastModified: time.Unix(100, 0)},
+				}
+				var listed []S3Object
+				for _, object := range objects {
+					if strings.HasPrefix(object.URI, got+"/") {
+						listed = append(listed, object)
+					}
+				}
+				return listed, nil
+			}
+			sourceSet := newCursorSourceSet(roots)
+			sources, err := sourceSet.Discover(t.Context())
+			require.NoError(t, err)
+			require.Len(t, sources, 3)
+			for _, source := range sources {
+				if source.DisplayPath == firstURI {
+					assert.Equal(t, roots[0], source.ConfiguredRoot)
+				} else {
+					assert.Equal(t, root, source.ConfiguredRoot)
+				}
+			}
+			assert.ElementsMatch(t, []string{firstURI, secondURI, otherURI}, []string{sources[0].DisplayPath, sources[1].DisplayPath, sources[2].DisplayPath})
+		})
 	}
-
-	sources, err := newCursorSourceSet([]string{root}).Discover(context.Background())
-	require.NoError(t, err)
-	require.Len(t, sources, 1)
-	assert.Equal(t, firstURI, sources[0].DisplayPath)
 }
 
 func TestCursorS3DiscoverDeduplicatesSameStemAcrossRootsByMachine(t *testing.T) {
@@ -144,7 +207,7 @@ func TestCursorS3DiscoverDeduplicatesSameStemAcrossRootsByMachine(t *testing.T) 
 	laptopJSONLRoot := "s3://bucket-b/archive/laptop/raw/cursor"
 	desktopRoot := "s3://bucket-c/archive/desktop/raw/cursor"
 	laptopTxtURI := laptopTxtRoot + "/project-a/" + stem + ".txt"
-	laptopJSONLURI := laptopJSONLRoot + "/project-b/" + stem + ".jsonl"
+	laptopJSONLURI := laptopJSONLRoot + "/project-a/" + stem + ".jsonl"
 	desktopURI := desktopRoot + "/project-c/" + stem + ".jsonl"
 	objectsByRoot := map[string][]S3Object{
 		laptopTxtRoot: {
@@ -168,7 +231,7 @@ func TestCursorS3DiscoverDeduplicatesSameStemAcrossRootsByMachine(t *testing.T) 
 		desktopRoot,
 		laptopJSONLRoot,
 	})
-	sources, err := sourceSet.Discover(context.Background())
+	sources, err := sourceSet.Discover(t.Context())
 	require.NoError(t, err)
 	require.Len(t, sources, 2)
 	assert.ElementsMatch(t, []string{laptopJSONLURI, desktopURI}, []string{
@@ -177,7 +240,7 @@ func TestCursorS3DiscoverDeduplicatesSameStemAcrossRootsByMachine(t *testing.T) 
 	})
 
 	var streamed []string
-	err = sourceSet.DiscoverEach(context.Background(), func(source SourceRef) error {
+	err = sourceSet.DiscoverEach(t.Context(), func(source SourceRef) error {
 		streamed = append(streamed, source.DisplayPath)
 		return nil
 	})
@@ -193,26 +256,30 @@ func TestCursorS3DiscoverDecodesAgentTranscriptsProject(t *testing.T) {
 	encoded := "Users-fiona-Documents-demo"
 	harvestURI := root + "/my-cool-project/11111111-1111-4111-8111-111111111111.jsonl"
 	localURI := root + "/" + encoded + "/agent-transcripts/sess.jsonl"
+	subagentURI := root + "/" + encoded + "/agent-transcripts/sess/subagents/child.jsonl"
 	mtime := time.Unix(100, 0)
 	listS3Objects = func(got string) ([]S3Object, error) {
 		require.Equal(t, root, got)
 		return []S3Object{
 			{URI: harvestURI, Size: 11, LastModified: mtime},
 			{URI: localURI, Size: 7, LastModified: mtime},
+			{URI: subagentURI, Size: 5, LastModified: mtime},
 		}, nil
 	}
 
-	sources, err := newCursorSourceSet([]string{root}).Discover(context.Background())
+	sources, err := newCursorSourceSet([]string{root}).Discover(t.Context())
 	require.NoError(t, err)
-	require.Len(t, sources, 2)
+	require.Len(t, sources, 3)
 	byPath := make(map[string]SourceRef, len(sources))
 	for _, src := range sources {
 		byPath[src.DisplayPath] = src
 	}
 	require.Contains(t, byPath, harvestURI)
 	require.Contains(t, byPath, localURI)
+	require.Contains(t, byPath, subagentURI)
 	assert.Equal(t, "my-cool-project", byPath[harvestURI].ProjectHint)
 	assert.Equal(t, "demo", byPath[localURI].ProjectHint)
+	assert.Equal(t, "demo", byPath[subagentURI].ProjectHint)
 }
 
 func TestCursorS3DiscoverPrefersNestedOverFlat(t *testing.T) {
@@ -232,11 +299,80 @@ func TestCursorS3DiscoverPrefersNestedOverFlat(t *testing.T) {
 		}, nil
 	}
 
-	sources, err := newCursorSourceSet([]string{root}).Discover(context.Background())
+	sources, err := newCursorSourceSet([]string{root}).Discover(t.Context())
 	require.NoError(t, err)
 	require.Len(t, sources, 1)
 	assert.Equal(t, nestedURI, sources[0].DisplayPath)
 	assert.Equal(t, "demo", sources[0].ProjectHint)
+}
+
+func TestCursorS3DiscoverPrefersFlatOverSubagentStem(t *testing.T) {
+	oldList := listS3Objects
+	t.Cleanup(func() { listS3Objects = oldList })
+
+	root := "s3://bucket/laptop/raw/cursor"
+	project := "Users-fiona-Documents-demo"
+	// "aaa/subagents/sess.jsonl" sorts before "sess.jsonl", so lexical order
+	// alone would pick the subagent copy.
+	subagentURI := root + "/" + project + "/agent-transcripts/aaa/subagents/sess.jsonl"
+	flatURI := root + "/" + project + "/agent-transcripts/sess.jsonl"
+	mtime := time.Unix(100, 0)
+	listS3Objects = func(got string) ([]S3Object, error) {
+		require.Equal(t, root, got)
+		return []S3Object{
+			{URI: subagentURI, Size: 11, LastModified: mtime},
+			{URI: flatURI, Size: 13, LastModified: mtime},
+		}, nil
+	}
+
+	sources, err := newCursorSourceSet([]string{root}).Discover(t.Context())
+	require.NoError(t, err)
+	require.Len(t, sources, 1)
+	assert.Equal(t, flatURI, sources[0].DisplayPath)
+}
+
+func TestCursorS3LayoutRank(t *testing.T) {
+	root := "s3://bucket/laptop/raw/cursor/"
+	tests := []struct {
+		name string
+		uri  string
+		want int
+	}{
+		{name: "nested", uri: root + "proj/agent-transcripts/sess/sess.jsonl", want: cursorS3LayoutNested},
+		{name: "flat", uri: root + "proj/agent-transcripts/sess.jsonl", want: cursorS3LayoutFlat},
+		{name: "harvest", uri: root + "proj/sess.jsonl", want: cursorS3LayoutFlat},
+		{name: "subagent", uri: root + "proj/agent-transcripts/parent/subagents/sess.jsonl", want: cursorS3LayoutSubagent},
+		{name: "harvest project named subagents", uri: root + "subagents/sess.jsonl", want: cursorS3LayoutFlat},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, cursorS3LayoutRank(tt.uri))
+		})
+	}
+}
+
+func TestCursorS3DiscoverPrefersTopLevelTextOverSubagentJSONL(t *testing.T) {
+	oldList := listS3Objects
+	t.Cleanup(func() { listS3Objects = oldList })
+
+	root := "s3://bucket/laptop/raw/cursor"
+	project := "Users-fiona-Documents-demo"
+	subagentURI := root + "/" + project + "/agent-transcripts/aaa/subagents/sess.jsonl"
+	flatTxtURI := root + "/" + project + "/agent-transcripts/sess.txt"
+	mtime := time.Unix(100, 0)
+	listS3Objects = func(got string) ([]S3Object, error) {
+		require.Equal(t, root, got)
+		return []S3Object{
+			{URI: subagentURI, Size: 11, LastModified: mtime},
+			{URI: flatTxtURI, Size: 13, LastModified: mtime},
+		}, nil
+	}
+
+	sources, err := newCursorSourceSet([]string{root}).Discover(t.Context())
+	require.NoError(t, err)
+	require.Len(t, sources, 1)
+	assert.Equal(t, flatTxtURI, sources[0].DisplayPath,
+		"the session's own object outranks a subagent copy regardless of extension")
 }
 
 func TestCursorS3ProviderRejectsNonTranscriptLayout(t *testing.T) {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { Message } from "../api/types.js";
+import type { DbMessage as Message } from "../api/generated/index.js";
 import { buildDisplayItems } from "./display-items.js";
 import {
   filterDisplayItemsByTranscriptMode,
@@ -10,6 +10,8 @@ let nextId = 1;
 
 function msg(overrides: Partial<Message> & { content: string }): Message {
   return {
+    has_context_tokens: false,
+    has_output_tokens: false,
     id: nextId++,
     session_id: "s1",
     ordinal: 0,
@@ -29,11 +31,23 @@ function msg(overrides: Partial<Message> & { content: string }): Message {
 }
 
 function userMsg(ordinal: number, content = "user") {
-  return msg({ ordinal, role: "user", content });
+  return msg({
+    has_context_tokens: false,
+    has_output_tokens: false,
+    ordinal,
+    role: "user",
+    content,
+  });
 }
 
 function assistantMsg(ordinal: number, content = "assistant") {
-  return msg({ ordinal, role: "assistant", content });
+  return msg({
+    has_context_tokens: false,
+    has_output_tokens: false,
+    ordinal,
+    role: "assistant",
+    content,
+  });
 }
 
 function toolMsg(ordinal: number, tool = "Bash", args = "$ ls") {
@@ -46,6 +60,8 @@ function toolMsg(ordinal: number, tool = "Bash", args = "$ ls") {
 
 function systemMsg(ordinal: number, subtype: string, content: string) {
   return msg({
+    has_context_tokens: false,
+    has_output_tokens: false,
     ordinal,
     role: "user",
     is_system: true,
@@ -65,6 +81,25 @@ describe("filterDisplayItemsByTranscriptMode", () => {
   it("returns items unchanged in normal mode", () => {
     const items = buildDisplayItems([userMsg(0), assistantMsg(1), toolMsg(2)]);
     expect(filterDisplayItemsByTranscriptMode(items, "normal")).toEqual(items);
+  });
+
+  it("treats a run holding an empty prompt as a turn boundary", () => {
+    expect(
+      ordinalsOf([
+        userMsg(0, "draw a bird"),
+        assistantMsg(1, "here is the bird"),
+        assistantMsg(2, ""),
+        userMsg(3, ""),
+        assistantMsg(4, "what should change?"),
+        userMsg(5, "make it smaller"),
+      ]),
+    ).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
+  it("drops a run of empty assistant rows without ending the turn", () => {
+    expect(
+      ordinalsOf([userMsg(0), assistantMsg(1, "answer"), assistantMsg(2, ""), userMsg(3)]),
+    ).toEqual([0, 1, 3]);
   });
 
   it("keeps one turn across task notifications", () => {
@@ -163,6 +198,8 @@ describe("filterDisplayItemsByTranscriptMode", () => {
 
   it("keeps the assistant response that precedes a compact-boundary divider", () => {
     const boundary = msg({
+      has_context_tokens: false,
+      has_output_tokens: false,
       ordinal: 2,
       role: "user",
       content: "[compact summary]",
@@ -170,6 +207,61 @@ describe("filterDisplayItemsByTranscriptMode", () => {
     });
     expect(ordinalsOf([userMsg(0), assistantMsg(1, "answer"), boundary, userMsg(3)])).toEqual([
       0, 1, 2, 3,
+    ]);
+  });
+
+  it("keeps the answer when a reasoning-only response ends the turn", () => {
+    const thinking = (ordinal: number, text: string) =>
+      msg({
+        ordinal,
+        content: `[Thinking]\n${text}\n[/Thinking]`,
+        thinking_text: text,
+        has_thinking: true,
+      });
+    expect(
+      ordinalsOf([
+        userMsg(0),
+        thinking(1, "Plan the fix."),
+        assistantMsg(2, "first answer"),
+        thinking(3, "Nothing left to do."),
+        userMsg(4),
+      ]),
+    ).toEqual([0, 2, 4]);
+    // A turn interrupted after reasoning still shows that reasoning.
+    expect(ordinalsOf([userMsg(0), thinking(1, "Starting."), userMsg(2)])).toEqual([0, 1, 2]);
+    // Without an answer, the newest reasoning stands in, even after tool work.
+    expect(
+      ordinalsOf([userMsg(0), thinking(1, "A"), toolMsg(2), thinking(3, "B"), userMsg(4)]),
+    ).toEqual([0, 3, 4]);
+    expect(
+      ordinalsOf([userMsg(0), thinking(1, "A"), toolMsg(2), thinking(3, "B"), userMsg(4)], true),
+    ).toEqual([0, 3, 4]);
+    // Narration that trailing tool work disqualifies is not an answer.
+    expect(
+      ordinalsOf([
+        userMsg(0),
+        assistantMsg(1, "working"),
+        toolMsg(2),
+        thinking(3, "B"),
+        userMsg(4),
+      ]),
+    ).toEqual([0, 3, 4]);
+    // When the provider keeps answers before tool work, the answer still wins.
+    expect(
+      ordinalsOf(
+        [userMsg(0), assistantMsg(1, "answer"), toolMsg(2), thinking(3, "B"), userMsg(4)],
+        true,
+      ),
+    ).toEqual([0, 1, 4]);
+    // Thinking beside answer text is an answer, not a thinking row.
+    const mixed = msg({
+      ordinal: 3,
+      content: "[Thinking]\nChecked.\n[/Thinking]\nsecond answer",
+      thinking_text: "Checked.",
+      has_thinking: true,
+    });
+    expect(ordinalsOf([userMsg(0), assistantMsg(1, "first"), mixed, userMsg(4)])).toEqual([
+      0, 3, 4,
     ]);
   });
 

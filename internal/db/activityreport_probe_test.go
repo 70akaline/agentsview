@@ -1,7 +1,6 @@
 package db
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -13,7 +12,7 @@ import (
 
 func TestActivityReportSourceProbeChangesWithReportInputs(t *testing.T) {
 	database := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	initial, err := database.ActivityReportSourceProbe(ctx)
 	require.NoError(t, err)
 
@@ -28,7 +27,7 @@ func TestActivityReportSourceProbeChangesWithReportInputs(t *testing.T) {
 	require.NoError(t, err)
 	assert.Greater(t, afterMessage.MaxMessageID, afterSession.MaxMessageID)
 
-	_, err = database.getWriter().Exec(`INSERT INTO usage_events(
+	_, err = database.getWriter().Exec(ctx, `INSERT INTO usage_events(
 		session_id, source, model, output_tokens, occurred_at, dedup_key
 	) VALUES (?, 'test', 'model', 1, ?, 'probe')`,
 		"probe-session", "2026-07-01T00:00:01Z")
@@ -37,7 +36,7 @@ func TestActivityReportSourceProbeChangesWithReportInputs(t *testing.T) {
 	require.NoError(t, err)
 	assert.Greater(t, afterUsage.MaxUsageID, afterMessage.MaxUsageID)
 
-	_, err = database.getWriter().Exec(`INSERT INTO model_pricing(
+	_, err = database.getWriter().Exec(ctx, `INSERT INTO model_pricing(
 		model_pattern, updated_at
 	) VALUES ('probe-model', '2026-07-01T00:00:02Z')`)
 	require.NoError(t, err)
@@ -57,4 +56,35 @@ func TestActivityReportSourceProbeChangesWithReportInputs(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEqual(t, afterPricing, afterIdentity,
 		"identity-only changes must invalidate Activity report generations")
+}
+
+func TestActivityReportSourceProbeIgnoresPricingMeta(t *testing.T) {
+	database := testDB(t)
+	ctx := t.Context()
+	// The OpenRouter ownership list is a JSON array, which sorts above every
+	// ISO timestamp if it reaches the pricing time.
+	require.NoError(t, database.SetPricingMetaContext(
+		ctx, "_openrouter_models", `["or/model-a"]`,
+	))
+	_, err := database.getWriter().Exec(ctx, `INSERT INTO model_pricing(
+		model_pattern, updated_at
+	) VALUES ('probe-model', '2026-07-01T00:00:02.000Z')`)
+	require.NoError(t, err)
+	probe, err := database.ActivityReportSourceProbe(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "2026-07-01T00:00:02.000Z", probe.MaxPricingUpdated)
+}
+
+func TestActivityReportSourceProbeTracksParentChanges(t *testing.T) {
+	database := testDB(t)
+	ctx := t.Context()
+	insertSession(t, database, "child", "project")
+	insertSession(t, database, "parent", "project")
+	before, err := database.ActivityReportSourceProbe(ctx)
+	require.NoError(t, err)
+	_, err = database.SetSessionExternalParent(ctx, "child", "parent")
+	require.NoError(t, err)
+	after, err := database.ActivityReportSourceProbe(ctx)
+	require.NoError(t, err)
+	assert.Greater(t, after.UsageChangeRevision, before.UsageChangeRevision)
 }

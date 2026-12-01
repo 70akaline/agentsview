@@ -7,6 +7,8 @@ import (
 
 	"go.kenn.io/agentsview/internal/parser"
 	"go.kenn.io/agentsview/internal/rawsync"
+
+	"github.com/danielgtaylor/huma/v2"
 )
 
 const (
@@ -16,21 +18,26 @@ const (
 	rawSyncUploadStartMaxBytes  = 4 << 10
 	// Upload PATCH authentication runs before this route-specific extension.
 	rawSyncUploadReadTimeout = 15 * time.Minute
-	// Huma treats a body exactly equal to MaxBodyBytes as oversized, so the
-	// transport read ceiling is one byte above the service's accepted chunk.
-	rawSyncUploadReadMaxBytes = rawsync.DefaultUploadChunkBytes + 1
+	// Huma accepts a body of exactly MaxBodyBytes and rejects anything larger.
+	rawSyncUploadReadMaxBytes = rawsync.DefaultUploadChunkBytes
 )
 
-func (s *Server) registerRawUploadRoutes(group routeGroup) {
-	group.register(
+func (s *Server) registerRawUploadRoutes(group *huma.Group) {
+	registerRoute(group,
 		http.MethodPost, "/uploads", "Create or resume a raw object upload",
 		s.humaRawSyncUploadStart, s.humaTimeout(), maxBodyBytes(rawSyncUploadStartMaxBytes),
 	)
-	group.register(
+	registerRoute(group,
 		http.MethodHead, "/uploads/{upload_id}", "Read a raw upload offset",
 		s.humaRawSyncUploadStatus, s.humaTimeout(),
 	)
-	group.register(
+	// Huma infers RawBody as required before group modifiers run. Finalizing
+	// a full upload (including a zero-byte object) requires an empty PATCH.
+	appendGroup := huma.NewGroup(group)
+	appendGroup.UseSimpleModifier(func(op *huma.Operation) {
+		op.RequestBody.Required = false
+	})
+	registerRoute(appendGroup,
 		http.MethodPatch, "/uploads/{upload_id}", "Append a raw upload chunk",
 		s.humaRawSyncUploadAppend, s.humaReadDeadline(rawSyncUploadReadTimeout),
 		maxBodyBytes(rawSyncUploadReadMaxBytes),
@@ -75,7 +82,11 @@ func (s *Server) humaRawSyncUploadStart(
 	}
 	location := ""
 	if session.ID != "" {
-		location = s.basePath + "/api/v1/raw-sync/uploads/" + session.ID
+		prefix := s.basePath
+		if restrictedIngress(ctx) {
+			prefix = restrictedIngressPrefix(ctx)
+		}
+		location = prefix + "/api/v1/raw-sync/uploads/" + session.ID
 	}
 	return &rawSyncUploadStartOutput{
 		Location: location,

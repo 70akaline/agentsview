@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -39,13 +40,19 @@ type ProgressFunc func(Progress)
 // archive changes may force a harmless refresh, while the canonical artifact
 // digest remains the final consistency check.
 type SourceProbe struct {
-	SessionCount              int64  `json:"session_count"`
-	MaxSessionModified        string `json:"max_session_modified"`
-	MaxDataVersion            int64  `json:"max_data_version"`
-	MaxMessageID              int64  `json:"max_message_id"`
-	MaxUsageID                int64  `json:"max_usage_id"`
-	MaxPricingUpdated         string `json:"max_pricing_updated"`
-	ProjectIdentityGeneration int64  `json:"project_identity_generation"`
+	HostedIdentityRevision          int64  `json:"hosted_identity_revision,omitempty"`
+	HostedSelectionRevision         int64  `json:"hosted_selection_revision,omitempty"`
+	HostedCorpusRevision            int64  `json:"hosted_corpus_revision,omitempty"`
+	SessionCount                    int64  `json:"session_count"`
+	MaxSessionModified              string `json:"max_session_modified"`
+	MaxDataVersion                  int64  `json:"max_data_version"`
+	MaxMessageID                    int64  `json:"max_message_id"`
+	MaxUsageID                      int64  `json:"max_usage_id"`
+	MaxPricingUpdated               string `json:"max_pricing_updated"`
+	ProjectIdentityGeneration       int64  `json:"project_identity_generation"`
+	UsageChangeRevision             int64  `json:"usage_change_revision,omitempty"`
+	PreparedUsageFingerprint        string `json:"prepared_usage_fingerprint,omitempty"`
+	SessionRelationshipsFingerprint string `json:"session_relationships_fingerprint,omitempty"`
 }
 
 type SessionSort string
@@ -56,6 +63,8 @@ const (
 	SessionSortFirstActive  SessionSort = "first_active"
 	SessionSortProject      SessionSort = "project"
 	SessionSortAgent        SessionSort = "agent"
+	SessionSortSession      SessionSort = "session"
+	SessionSortModel        SessionSort = "model"
 )
 
 type SessionPageOptions struct {
@@ -96,14 +105,14 @@ func NormalizeSessionPageOptions(options SessionPageOptions) (SessionPageOptions
 		options.Limit = MaxSessionPageLimit
 	}
 	if options.Offset < 0 {
-		return SessionPageOptions{}, fmt.Errorf("session page offset must be non-negative")
+		return SessionPageOptions{}, errors.New("session page offset must be non-negative")
 	}
 	if options.Sort == "" {
 		options.Sort = SessionSortAgentMinutes
 	}
 	switch options.Sort {
 	case SessionSortAgentMinutes, SessionSortCost, SessionSortFirstActive,
-		SessionSortProject, SessionSortAgent:
+		SessionSortProject, SessionSortAgent, SessionSortSession, SessionSortModel:
 	default:
 		return SessionPageOptions{}, fmt.Errorf("invalid activity session sort %q", options.Sort)
 	}
@@ -117,7 +126,7 @@ func NormalizeSessionPageOptions(options SessionPageOptions) (SessionPageOptions
 	}
 	if options.BucketRange != nil &&
 		(options.BucketRange.Start < 0 || options.BucketRange.End <= options.BucketRange.Start) {
-		return SessionPageOptions{}, fmt.Errorf("invalid activity session bucket range")
+		return SessionPageOptions{}, errors.New("invalid activity session bucket range")
 	}
 	return options, nil
 }
@@ -138,14 +147,14 @@ func ResolveSessionPageOptions(
 		return SessionPageOptions{}, err
 	}
 	if presence.Sort && requested.Sort != normalizedContinuation.Sort {
-		return SessionPageOptions{}, fmt.Errorf("activity session sort does not match cursor")
+		return SessionPageOptions{}, errors.New("activity session sort does not match cursor")
 	}
 	if presence.Direction && requested.Direction != normalizedContinuation.Direction {
-		return SessionPageOptions{}, fmt.Errorf("activity session direction does not match cursor")
+		return SessionPageOptions{}, errors.New("activity session direction does not match cursor")
 	}
 	if presence.BucketRange &&
 		!sameSessionBucketRange(requested.BucketRange, normalizedContinuation.BucketRange) {
-		return SessionPageOptions{}, fmt.Errorf("activity session bucket range does not match cursor")
+		return SessionPageOptions{}, errors.New("activity session bucket range does not match cursor")
 	}
 	requested.Sort = normalizedContinuation.Sort
 	requested.Direction = normalizedContinuation.Direction
@@ -256,7 +265,7 @@ func PageSessionsFromOrder(
 	page.Sessions = make([]SessionRow, 0, end-options.Offset)
 	for _, index := range order[options.Offset:end] {
 		if index < 0 || index >= len(rows) {
-			return SessionPage{}, fmt.Errorf("activity session order index out of range")
+			return SessionPage{}, errors.New("activity session order index out of range")
 		}
 		page.Sessions = append(page.Sessions, rows[index])
 	}
@@ -274,6 +283,27 @@ func compareSessionRows(left, right SessionRow, sortKey SessionSort) int {
 		return compareInt64(left.Cost.Microdollars, right.Cost.Microdollars)
 	case SessionSortFirstActive:
 		return compareOptionalString(left.FirstActive, right.FirstActive)
+	case SessionSortSession:
+		leftTitle, rightTitle := left.Title, right.Title
+		if leftTitle == "" {
+			leftTitle = left.SessionID
+		}
+		if rightTitle == "" {
+			rightTitle = right.SessionID
+		}
+		return strings.Compare(leftTitle, rightTitle)
+	case SessionSortModel:
+		leftMixed, rightMixed := len(left.Models) > 1, len(right.Models) > 1
+		if leftMixed != rightMixed {
+			if leftMixed {
+				return 1
+			}
+			return -1
+		}
+		if leftMixed {
+			return 0
+		}
+		return strings.Compare(left.PrimaryModel, right.PrimaryModel)
 	case SessionSortProject:
 		return strings.Compare(left.Project, right.Project)
 	case SessionSortAgent:

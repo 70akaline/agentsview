@@ -3,6 +3,7 @@ package parser
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
@@ -64,6 +65,35 @@ func (p *geminiProvider) SourcesForChangedPath(
 	return p.sources.SourcesForChangedPath(ctx, req)
 }
 
+func (p *geminiProvider) ChangedPathRelevance(
+	ctx context.Context,
+	req ChangedPathRequest,
+) (ChangedPathRelevance, error) {
+	if err := ctx.Err(); err != nil {
+		return ChangedPathUnclassified, err
+	}
+	// Gemini reads only chat recordings under tmp/ and two root metadata
+	// files. Everything else under a root, such as the nested Antigravity
+	// trees, belongs to other providers or to nobody.
+	outside := false
+	for _, root := range p.sources.roots {
+		path := filepath.Clean(req.Path)
+		rel, ok := relUnder(root, path)
+		if !ok {
+			continue
+		}
+		if rel == "tmp" || strings.HasPrefix(rel, "tmp"+string(filepath.Separator)) ||
+			geminiProjectMetadataPath(root, path) {
+			return ChangedPathUnclassified, nil
+		}
+		outside = true
+	}
+	if outside {
+		return ChangedPathNonData, nil
+	}
+	return ChangedPathUnclassified, nil
+}
+
 func (p *geminiProvider) SourceForReconciliation(
 	ctx context.Context,
 	path, project string,
@@ -95,7 +125,7 @@ func (p *geminiProvider) Parse(
 	}
 	path, ok := p.sources.pathFromSource(req.Source)
 	if !ok {
-		return ParseOutcome{}, fmt.Errorf("gemini source path unavailable")
+		return ParseOutcome{}, errors.New("gemini source path unavailable")
 	}
 	machine := firstNonEmptyJSONLString(req.Machine, p.Config.Machine)
 	sess, msgs, err := p.parseSession(path, req.Source.ProjectHint, machine)
@@ -450,7 +480,7 @@ func (s geminiSourceSet) Fingerprint(
 	}
 	root, path, ok := s.rootPathFromSource(source)
 	if !ok {
-		return SourceFingerprint{}, fmt.Errorf("gemini source path unavailable")
+		return SourceFingerprint{}, errors.New("gemini source path unavailable")
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -465,7 +495,7 @@ func (s geminiSourceSet) Fingerprint(
 		MTimeNS: info.ModTime().UnixNano(),
 	}
 	h := sha256.New()
-	if err := addGeminiFingerprintPart(h, "session", path, info); err != nil {
+	if err := addGeminiFingerprintPart(ctx, h, "session", path, info); err != nil {
 		return SourceFingerprint{}, err
 	}
 	if _, err := fmt.Fprintf(
@@ -474,7 +504,7 @@ func (s geminiSourceSet) Fingerprint(
 	); err != nil {
 		return SourceFingerprint{}, err
 	}
-	fingerprint.Hash = fmt.Sprintf("%x", h.Sum(nil))
+	fingerprint.Hash = hex.EncodeToString(h.Sum(nil))
 	return fingerprint, nil
 }
 
@@ -637,6 +667,7 @@ func geminiProjectMetadataPath(root, path string) bool {
 }
 
 func addGeminiFingerprintPart(
+	ctx context.Context,
 	h hash.Hash,
 	label string,
 	path string,
@@ -657,7 +688,9 @@ func addGeminiFingerprintPart(
 		return fmt.Errorf("open %s: %w", path, err)
 	}
 	defer f.Close()
-	if _, err := io.Copy(h, f); err != nil {
+	n, err := io.Copy(h, f)
+	recordContentRead(ctx, n)
+	if err != nil {
 		return fmt.Errorf("hash %s: %w", path, err)
 	}
 	return nil
@@ -670,6 +703,7 @@ func geminiProviderCapabilities() Capabilities {
 			StreamingDiscovery:   CapabilitySupported,
 			WatchSources:         CapabilitySupported,
 			ClassifyChangedPath:  CapabilitySupported,
+			ChangedPathRelevance: CapabilitySupported,
 			FindSource:           CapabilitySupported,
 			CompositeFingerprint: CapabilitySupported,
 			IncrementalAppend:    CapabilityNotApplicable,
@@ -677,9 +711,11 @@ func geminiProviderCapabilities() Capabilities {
 			PerSessionErrors:     CapabilityNotApplicable,
 			ExcludedSessions:     CapabilityNotApplicable,
 			ForceReplaceOnParse:  CapabilityNotApplicable,
+			SharedSessionIDs:     CapabilitySupported,
 		},
 		Content: ContentCapabilities{
 			FirstMessage:         CapabilitySupported,
+			SessionName:          CapabilitySupported,
 			Thinking:             CapabilitySupported,
 			ToolCalls:            CapabilitySupported,
 			ToolResults:          CapabilitySupported,

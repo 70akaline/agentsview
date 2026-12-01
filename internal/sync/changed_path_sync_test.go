@@ -3,7 +3,10 @@ package sync
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
+	stdsync "sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -12,16 +15,18 @@ import (
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/dbtest"
 	"go.kenn.io/agentsview/internal/parser"
+	"go.kenn.io/agentsview/internal/testjsonl"
 )
 
 func TestSyncChangedPathPlanDoesNotTombstonePendingDeletion(t *testing.T) {
+	t.Parallel()
 	database := dbtest.OpenTestDB(t)
 	deletedPath := filepath.Join(t.TempDir(), "deleted.jsonl")
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID: "remote:retained", Agent: string(parser.AgentCowork),
 		Project: "fixture", Machine: "remote", FilePath: &deletedPath,
 	}))
-	engine := NewEngine(database, EngineConfig{Machine: "remote", Ephemeral: true})
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: "remote", Ephemeral: true})
 	t.Cleanup(engine.Close)
 	plan := ChangedPathPlan{attribution: map[string]changedPathAttribution{
 		deletedPath: {provenIrrelevant: true},
@@ -37,6 +42,7 @@ func TestSyncChangedPathPlanDoesNotTombstonePendingDeletion(t *testing.T) {
 }
 
 func TestSyncChangedPathPlanReportsOnlyMtimeCacheSuppression(t *testing.T) {
+	t.Parallel()
 	database := dbtest.OpenTestDB(t)
 	root := t.TempDir()
 	path := filepath.Join(root, "cached.jsonl")
@@ -47,7 +53,7 @@ func TestSyncChangedPathPlanReportsOnlyMtimeCacheSuppression(t *testing.T) {
 	}
 	provider := newProcessFixtureProvider(source, fingerprint, parser.ParseOutcome{})
 	provider.Caps.Sync.SkipCacheFreshWithoutStoredRow = true
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentCowork: {root}},
 		Machine:   "remote", Ephemeral: true,
 		ProviderFactories: []parser.ProviderFactory{processFixtureFactory{provider: provider}},
@@ -80,6 +86,7 @@ func TestSyncChangedPathPlanReportsOnlyMtimeCacheSuppression(t *testing.T) {
 }
 
 func TestSyncChangedPathPlanFullParseScopeUsesDurableAttemptCache(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name           string
 		plan           func(parser.DiscoveredFile) ChangedPathPlan
@@ -143,6 +150,7 @@ func TestSyncChangedPathPlanFullParseScopeUsesDurableAttemptCache(t *testing.T) 
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			database := dbtest.OpenTestDB(t)
 			root := t.TempDir()
 			path, fingerprint := writeProcessProviderSource(t, root, "armed.jsonl")
@@ -154,7 +162,7 @@ func TestSyncChangedPathPlanFullParseScopeUsesDurableAttemptCache(t *testing.T) 
 			if tc.fallback {
 				provider.discovered = []parser.SourceRef{source}
 			}
-			engine := NewEngine(database, EngineConfig{
+			engine := NewEngine(t.Context(), database, EngineConfig{
 				AgentDirs: map[parser.AgentType][]string{
 					parser.AgentCowork: {root},
 				},
@@ -168,8 +176,7 @@ func TestSyncChangedPathPlanFullParseScopeUsesDurableAttemptCache(t *testing.T) 
 			})
 			t.Cleanup(engine.Close)
 			if tc.cached {
-				engine.skipCache[providerAgentSkipCacheKey(path, parser.AgentCowork)] =
-					fingerprint.MTimeNS
+				engine.skipCache[providerAgentSkipCacheKey(path, parser.AgentCowork)] = fingerprint.MTimeNS
 			}
 			file := parser.DiscoveredFile{
 				Path: path, Agent: parser.AgentCowork,
@@ -195,6 +202,7 @@ func TestSyncChangedPathPlanFullParseScopeUsesDurableAttemptCache(t *testing.T) 
 }
 
 func TestSyncChangedPathPlanFallbackDiscoveryStaysProviderBounded(t *testing.T) {
+	t.Parallel()
 	rootA := t.TempDir()
 	rootB := t.TempDir()
 	var callsA, callsB int
@@ -230,6 +238,7 @@ func TestSyncChangedPathPlanFallbackDiscoveryStaysProviderBounded(t *testing.T) 
 }
 
 func TestSyncChangedPathPlanRemoteForceReplacePreservesMissingOwnedMember(t *testing.T) {
+	t.Parallel()
 	database := dbtest.OpenTestDB(t)
 	root := t.TempDir()
 	path, fingerprint := writeProcessProviderSource(t, root, "container.jsonl")
@@ -240,11 +249,11 @@ func TestSyncChangedPathPlanRemoteForceReplacePreservesMissingOwnedMember(t *tes
 		ForceReplace:      true,
 	})
 	storedPath := "remote:" + path
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID: "cowork:missing", Agent: string(parser.AgentCowork),
 		Project: "fixture-project", Machine: "remote", FilePath: &storedPath,
 	}))
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentCowork: {root}},
 		Machine:   "remote", Ephemeral: true,
 		ProviderFactories: []parser.ProviderFactory{processFixtureFactory{provider: provider}},
@@ -271,6 +280,7 @@ func TestSyncChangedPathPlanRemoteForceReplacePreservesMissingOwnedMember(t *tes
 }
 
 func TestRemoteChangedPathWorkBoundedByPlannedSources(t *testing.T) {
+	t.Parallel()
 	run := func(t *testing.T, unrelatedRoots int) (
 		providerCalls, unrelatedDiscoveries, globalLinkPasses int,
 	) {
@@ -296,7 +306,7 @@ func TestRemoteChangedPathWorkBoundedByPlannedSources(t *testing.T) {
 		for i := range unrelatedRoots {
 			roots = append(roots, filepath.Join(root, "unrelated", fmt.Sprintf("%04d", i)))
 		}
-		engine := NewEngine(database, EngineConfig{
+		engine := NewEngine(t.Context(), database, EngineConfig{
 			AgentDirs: map[parser.AgentType][]string{
 				parser.AgentCowork: {root}, unrelatedAgent: roots,
 			},
@@ -310,8 +320,7 @@ func TestRemoteChangedPathWorkBoundedByPlannedSources(t *testing.T) {
 			},
 		})
 		t.Cleanup(engine.Close)
-		engine.skipCache[providerAgentSkipCacheKey(path, parser.AgentCowork)] =
-			fingerprint.MTimeNS
+		engine.skipCache[providerAgentSkipCacheKey(path, parser.AgentCowork)] = fingerprint.MTimeNS
 		file := parser.DiscoveredFile{
 			Path: path, Agent: parser.AgentCowork,
 			ProviderSource: &source, ProviderProcess: true,
@@ -339,5 +348,158 @@ func TestRemoteChangedPathWorkBoundedByPlannedSources(t *testing.T) {
 		assert.Zero(t, unrelated)
 		assert.Zero(t, globalLinks,
 			"bounded changed-path work must not invoke archive-wide linking")
+	}
+}
+
+type claudeIndexObservingFactory struct {
+	parser.ProviderFactory
+	mu          stdsync.Mutex
+	calls       int
+	probePath   string
+	lateSibling string
+	lateContent string
+	observed    [][]string
+}
+
+func (f *claudeIndexObservingFactory) NewProvider(cfg parser.ProviderConfig) parser.Provider {
+	return &claudeIndexObservingProvider{
+		Provider: f.ProviderFactory.NewProvider(cfg),
+		factory:  f,
+	}
+}
+
+type claudeIndexObservingProvider struct {
+	parser.Provider
+	factory *claudeIndexObservingFactory
+}
+
+func (p *claudeIndexObservingProvider) Parse(
+	ctx context.Context, req parser.ParseRequest,
+) (parser.ParseOutcome, error) {
+	p.factory.mu.Lock()
+	paths, err := parser.ClaudeSubagentMetaPaths(ctx, p.factory.probePath)
+	if err != nil {
+		p.factory.mu.Unlock()
+		return parser.ParseOutcome{}, err
+	}
+	p.factory.observed = append(p.factory.observed, paths)
+	if p.factory.calls == 0 {
+		if err := os.MkdirAll(filepath.Dir(p.factory.lateSibling), 0o755); err != nil {
+			p.factory.mu.Unlock()
+			return parser.ParseOutcome{}, err
+		}
+		if err := os.WriteFile(p.factory.lateSibling, []byte(p.factory.lateContent), 0o644); err != nil {
+			p.factory.mu.Unlock()
+			return parser.ParseOutcome{}, err
+		}
+	}
+	p.factory.calls++
+	p.factory.mu.Unlock()
+	return p.Provider.Parse(ctx, req)
+}
+
+func TestClaudeSubagentIndexAttachedInChangedPathAndParseDiffPasses(t *testing.T) {
+	var baseClaudeFactory parser.ProviderFactory
+	for _, factory := range parser.ProviderFactories() {
+		if factory.Definition().Type == parser.AgentClaude {
+			baseClaudeFactory = factory
+			break
+		}
+	}
+	require.NotNil(t, baseClaudeFactory)
+
+	transcript := testjsonl.JoinJSONL(
+		testjsonl.ClaudeUserJSON("Check status", "2026-08-05T03:47:00.000Z"),
+		testjsonl.ClaudeAssistantJSON("All good.", "2026-08-05T03:47:05.000Z"),
+	)
+
+	cases := []string{
+		"syncChangedPathsLocked",
+		"SyncChangedPathPlanWithOptionsContext",
+		"ParseDiff",
+	}
+
+	for _, name := range cases {
+		t.Run(name, func(t *testing.T) {
+			database := dbtest.OpenTestDB(t)
+			root := t.TempDir()
+			projDir := filepath.Join(root, "-work-proj")
+			p1 := filepath.Join(projDir, "parent-1", "subagents", "agent-a1.jsonl")
+			p2 := filepath.Join(projDir, "parent-2", "subagents", "agent-a1.jsonl")
+			a2 := filepath.Join(projDir, "parent-1", "subagents", "agent-a2.jsonl")
+			p3 := filepath.Join(projDir, "parent-3", "subagents", "agent-a1.jsonl")
+			for _, filePath := range []string{p1, p2, a2} {
+				require.NoError(t, os.MkdirAll(filepath.Dir(filePath), 0o755))
+				require.NoError(t, os.WriteFile(filePath, []byte(transcript), 0o644))
+			}
+
+			observer := &claudeIndexObservingFactory{
+				ProviderFactory: baseClaudeFactory,
+				probePath:       p1,
+				lateSibling:     p3,
+				lateContent:     transcript,
+			}
+			cfg := EngineConfig{
+				AgentDirs: map[parser.AgentType][]string{
+					parser.AgentClaude: {root},
+				},
+				Machine:           "local",
+				ProviderFactories: []parser.ProviderFactory{observer},
+				ProviderMigrationModes: map[parser.AgentType]parser.ProviderMigrationMode{
+					parser.AgentClaude: parser.ProviderMigrationProviderAuthoritative,
+				},
+			}
+
+			switch name {
+			case "syncChangedPathsLocked":
+				engine := NewEngine(t.Context(), database, cfg)
+				t.Cleanup(engine.Close)
+				engine.syncMu.Lock()
+				_, _, err := engine.syncChangedPathsLocked(t.Context(), []string{p1, a2})
+				engine.syncMu.Unlock()
+				require.NoError(t, err)
+			case "SyncChangedPathPlanWithOptionsContext":
+				engine := NewEngine(t.Context(), database, cfg)
+				t.Cleanup(engine.Close)
+				plan := ChangedPathPlan{
+					Files: []parser.DiscoveredFile{
+						{
+							Path: p1, Agent: parser.AgentClaude, ProviderProcess: true,
+							ProviderSource: &parser.SourceRef{
+								Provider: parser.AgentClaude, Key: p1,
+								DisplayPath: p1, FingerprintKey: p1,
+							},
+						},
+						{
+							Path: a2, Agent: parser.AgentClaude, ProviderProcess: true,
+							ProviderSource: &parser.SourceRef{
+								Provider: parser.AgentClaude, Key: a2,
+								DisplayPath: a2, FingerprintKey: a2,
+							},
+						},
+					},
+				}
+				_, err := engine.SyncChangedPathPlanWithOptionsContext(
+					t.Context(), plan, ChangedPathSyncOptions{}, nil,
+				)
+				require.NoError(t, err)
+			case "ParseDiff":
+				diffEngine := NewDiffEngine(t.Context(), database, cfg)
+				t.Cleanup(diffEngine.Close)
+				_, err := diffEngine.ParseDiff(t.Context(), ParseDiffOptions{
+					Agents: []parser.AgentType{parser.AgentClaude},
+				})
+				require.NoError(t, err)
+			}
+
+			wantMeta := []string{
+				strings.TrimSuffix(p1, ".jsonl") + ".meta.json",
+				strings.TrimSuffix(p2, ".jsonl") + ".meta.json",
+			}
+			require.GreaterOrEqual(t, len(observer.observed), 2)
+			assert.Equal(t, wantMeta, observer.observed[0])
+			assert.Equal(t, wantMeta, observer.observed[1],
+				"second file in the same pass must reuse the pass-scoped ClaudeSubagentIndex")
+		})
 	}
 }

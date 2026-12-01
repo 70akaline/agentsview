@@ -196,7 +196,7 @@ func TestRawSyncStatusWithoutCheckpointDoesNotCreateState(t *testing.T) {
 	dataDir := t.TempDir()
 	t.Setenv("AGENTSVIEW_DATA_DIR", dataDir)
 
-	output, err := executeCommand(newRootCommand(), "raw-sync", "status")
+	output, err := executeCommand(newRootCommand(), "source", "raw", "status")
 
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
@@ -242,7 +242,7 @@ func TestRefreshRawSyncRootsKeepsStillMissingRoot(t *testing.T) {
 	require.Len(t, pending, 1)
 	assert.Empty(t, registrar.roots)
 	_, statErr := os.Stat(rootPath)
-	assert.True(t, errors.Is(statErr, os.ErrNotExist))
+	assert.ErrorIs(t, statErr, os.ErrNotExist)
 }
 
 func TestRawSyncProvidersExcludeS3Roots(t *testing.T) {

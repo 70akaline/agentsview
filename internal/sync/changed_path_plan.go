@@ -20,9 +20,10 @@ type ChangedPathPlan struct {
 }
 
 type changedPathAttribution struct {
-	files             []parser.DiscoveredFile
-	fallbackProviders []parser.AgentType
-	provenIrrelevant  bool
+	files               []parser.DiscoveredFile
+	fallbackProviders   []parser.AgentType
+	failedSummaryStores []string
+	provenIrrelevant    bool
 }
 
 // ChangedPathPruneScope is the cache-invalidation projection of a plan.
@@ -64,7 +65,7 @@ func (e *Engine) PlanChangedPathsContext(
 
 func normalizeChangedPhysicalPath(path string) (string, error) {
 	if path == "" || strings.IndexByte(path, 0) >= 0 || !filepath.IsAbs(path) {
-		return "", fmt.Errorf("changed path is not a trusted absolute physical path")
+		return "", errors.New("changed path is not a trusted absolute physical path")
 	}
 	return filepath.Clean(path), nil
 }
@@ -77,11 +78,11 @@ func (e *Engine) planOneChangedPath(
 	claimed := false
 	agents := e.sortedAuthoritativeProviderAgents()
 	for _, agent := range agents {
-		roots := e.agentDirs[agent]
+		roots := e.sources().agentDirs[agent]
 		if len(roots) == 0 {
 			continue
 		}
-		factory := e.providerFactories[agent]
+		factory := e.sources().providerFactories[agent]
 		if factory == nil {
 			continue
 		}
@@ -92,7 +93,7 @@ func (e *Engine) planOneChangedPath(
 		}
 		provider := factory.NewProvider(parser.ProviderConfig{
 			Roots: roots, Machine: e.machine,
-			SourceMachines: e.sourceMachines[agent], PathRewriter: e.pathRewriter,
+			SourceMachines: e.sources().sourceMachines[agent], PathRewriter: e.pathRewriter,
 		})
 		watchRoots, err := e.providerChangedPathWatchRoots(ctx, agent, provider, roots)
 		if err != nil {
@@ -116,8 +117,30 @@ func (e *Engine) planOneChangedPath(
 			// classifier so title-only changes select only changed sessions and
 			// preserve the live/archive copy already tracked by the archive.
 			attribution.files = append(
-				attribution.files, e.classifyCodexIndexPath(path)...,
+				attribution.files, e.classifyCodexIndexPath(ctx, path)...,
 			)
+			continue
+		}
+		if isAntigravitySummariesEventPath(agent, path) {
+			// Titles reconcile after the plan runs, while workspace or parent
+			// changes in conversation_summaries.db select only the sessions
+			// whose stored summary fingerprint digest no longer matches.
+			files, summaryReadErr, fallbackErr, summaryErr := e.classifyAntigravitySummariesPath(
+				ctx, agent, provider, roots, path,
+			)
+			if summaryErr != nil {
+				return changedPathAttribution{}, false, summaryErr
+			}
+			attribution.files = append(attribution.files, files...)
+			if summaryReadErr != nil {
+				store := strings.TrimSuffix(filepath.Clean(path), "-wal")
+				attribution.failedSummaryStores = watchAppendUniqueString(
+					attribution.failedSummaryStores, store,
+				)
+			}
+			if fallbackErr != nil {
+				attribution.addFallback(agent)
+			}
 			continue
 		}
 		matchingWatchRoots := matchingChangedPathRoots(path, watchRoots)
@@ -228,7 +251,7 @@ func (e *Engine) resolveClaudeDuplicateAttribution(
 		return err
 	}
 	expanded = dedupeDiscoveredFiles(expanded)
-	preferredFiles := e.dedupeClaudeDiscoveredFiles(expanded)
+	preferredFiles := e.dedupeClaudeDiscoveredFiles(ctx, expanded)
 	preferredBySession := make(map[string]parser.DiscoveredFile)
 	for _, file := range preferredFiles {
 		if !isClaudeFormatTranscriptFile(file) {
@@ -272,14 +295,14 @@ func (e *Engine) expandAffectedClaudeDuplicateCandidates(
 ) ([]parser.DiscoveredFile, error) {
 	providers := make(map[parser.AgentType]parser.Provider)
 	for _, agent := range []parser.AgentType{parser.AgentClaude, parser.AgentIcodemate} {
-		factory := e.providerFactories[agent]
-		roots := e.agentDirs[agent]
+		factory := e.sources().providerFactories[agent]
+		roots := e.sources().agentDirs[agent]
 		if factory == nil || len(roots) == 0 {
 			continue
 		}
 		providers[agent] = factory.NewProvider(parser.ProviderConfig{
 			Roots: roots, Machine: e.machine,
-			SourceMachines: e.sourceMachines[agent],
+			SourceMachines: e.sources().sourceMachines[agent],
 			PathRewriter:   e.pathRewriter,
 		})
 	}
@@ -320,7 +343,7 @@ func (e *Engine) expandAffectedClaudeDuplicateCandidates(
 		}
 		seenSessions[sessionKey] = struct{}{}
 
-		storedPath := e.db.GetSessionFilePath(fullID)
+		storedPath := e.db.GetSessionFilePath(ctx, fullID)
 		if storedPath == "" {
 			continue
 		}
@@ -365,8 +388,8 @@ func (e *Engine) expandAffectedClaudeDuplicateCandidates(
 }
 
 func (e *Engine) sortedAuthoritativeProviderAgents() []parser.AgentType {
-	agents := make([]parser.AgentType, 0, len(e.providerFactories))
-	for agent := range e.providerFactories {
+	agents := make([]parser.AgentType, 0, len(e.sources().providerFactories))
+	for agent := range e.sources().providerFactories {
 		if e.providerMigrationModes[agent] == parser.ProviderMigrationProviderAuthoritative {
 			agents = append(agents, agent)
 		}
@@ -483,6 +506,18 @@ func (plan *ChangedPathPlan) rebuildAggregates() {
 	plan.FallbackProviders = slices.Compact(providers)
 }
 
+func (plan *ChangedPathPlan) failedSummaryStores() []string {
+	var stores []string
+	for _, attribution := range plan.attribution {
+		stores = append(stores, attribution.failedSummaryStores...)
+	}
+	if len(stores) == 0 {
+		return nil
+	}
+	slices.Sort(stores)
+	return slices.Compact(stores)
+}
+
 func sortAndDedupeChangedPathFiles(files []parser.DiscoveredFile) []parser.DiscoveredFile {
 	merged := make(map[string]parser.DiscoveredFile, len(files))
 	keys := make([]string, 0, len(files))
@@ -508,7 +543,7 @@ func changedPathSourceKey(file parser.DiscoveredFile) string {
 }
 
 // PruneScope projects only armed input attribution into invalidation work.
-func (plan ChangedPathPlan) PruneScope(
+func (plan *ChangedPathPlan) PruneScope(
 	armedPhysicalPaths map[string]struct{},
 ) ChangedPathPruneScope {
 	armedPhysicalPaths = normalizeChangedPathSet(armedPhysicalPaths)
@@ -530,7 +565,7 @@ func (plan ChangedPathPlan) PruneScope(
 
 // CountCachedSuppressedInputs maps cached source results back to distinct
 // disarmed pending inputs without exposing their paths.
-func (plan ChangedPathPlan) CountCachedSuppressedInputs(
+func (plan *ChangedPathPlan) CountCachedSuppressedInputs(
 	armedPhysicalPaths map[string]struct{},
 	cachedSourceKeys map[string]struct{},
 	cachedFallbackProviders map[parser.AgentType]int,
@@ -579,33 +614,51 @@ func normalizeChangedPathSet(paths map[string]struct{}) map[string]struct{} {
 	return normalized
 }
 
+type changedPathFallbackDiscovery struct {
+	files      []parser.DiscoveredFile
+	counts     map[parser.AgentType]int
+	incomplete []error
+}
+
+func (discovery changedPathFallbackDiscovery) applyFailures(stats *SyncStats) {
+	stats.providerFailures += len(discovery.incomplete)
+	for _, err := range discovery.incomplete {
+		stats.RecordFailed()
+		stats.Warnings = append(stats.Warnings, err.Error())
+	}
+}
+
 func (e *Engine) discoverChangedPathFallbackProviders(
 	ctx context.Context,
 	agents []parser.AgentType,
-) ([]parser.DiscoveredFile, map[parser.AgentType]int, error) {
+) (changedPathFallbackDiscovery, error) {
 	selected := append([]parser.AgentType(nil), agents...)
 	slices.SortFunc(selected, func(a, b parser.AgentType) int {
 		return strings.Compare(string(a), string(b))
 	})
 	selected = slices.Compact(selected)
-	var files []parser.DiscoveredFile
-	counts := make(map[parser.AgentType]int, len(selected))
+	discovery := changedPathFallbackDiscovery{counts: make(map[parser.AgentType]int, len(selected))}
 	for _, agent := range selected {
 		if e.providerMigrationModes[agent] != parser.ProviderMigrationProviderAuthoritative {
-			return nil, nil, fmt.Errorf("fallback provider %s is not authoritative", agent)
+			return changedPathFallbackDiscovery{}, fmt.Errorf("fallback provider %s is not authoritative", agent)
 		}
-		factory := e.providerFactories[agent]
-		roots := e.agentDirs[agent]
+		factory := e.sources().providerFactories[agent]
+		roots := e.sources().agentDirs[agent]
 		if factory == nil || len(roots) == 0 {
-			return nil, nil, fmt.Errorf("fallback provider %s is not configured", agent)
+			return changedPathFallbackDiscovery{}, fmt.Errorf("fallback provider %s is not configured", agent)
 		}
 		provider := factory.NewProvider(parser.ProviderConfig{
 			Roots: roots, Machine: e.machine, PathRewriter: e.pathRewriter,
-			SourceMachines: e.sourceMachines[agent],
+			SourceMachines: e.sources().sourceMachines[agent],
 		})
 		sources, err := provider.Discover(ctx)
 		if err != nil {
-			return nil, nil, fmt.Errorf("discover fallback provider %s: %w", agent, err)
+			wrapped := fmt.Errorf("discover fallback provider %s: %w", agent, err)
+			_, incomplete := errors.AsType[parser.DiscoveryIncompleteError](err)
+			if !incomplete || ctx.Err() != nil || !provider.Capabilities().Sync.PartialDiscovery {
+				return changedPathFallbackDiscovery{}, wrapped
+			}
+			discovery.incomplete = append(discovery.incomplete, wrapped)
 		}
 		var providerFiles []parser.DiscoveredFile
 		for _, source := range sources {
@@ -614,10 +667,11 @@ func (e *Engine) discoverChangedPathFallbackProviders(
 			}
 		}
 		providerFiles = sortAndDedupeChangedPathFiles(providerFiles)
-		providerFiles = e.dedupeClaudeDiscoveredFiles(providerFiles)
+		providerFiles = e.dedupeClaudeDiscoveredFiles(ctx, providerFiles)
 		providerFiles = sortAndDedupeChangedPathFiles(providerFiles)
-		counts[agent] = len(providerFiles)
-		files = append(files, providerFiles...)
+		discovery.counts[agent] = len(providerFiles)
+		discovery.files = append(discovery.files, providerFiles...)
 	}
-	return sortAndDedupeChangedPathFiles(files), counts, nil
+	discovery.files = sortAndDedupeChangedPathFiles(discovery.files)
+	return discovery, nil
 }

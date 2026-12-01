@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,13 +25,13 @@ func TestServeDaemonReplacementDecisionAutoReplacesOlderRelease(t *testing.T) {
 	))
 	setTestVersion(t, "1.1.0")
 
-	decision := decideServeDaemonReplacement(
+	decision := decideServeDaemonReplacement(t.Context(),
 		config.Config{DataDir: dir}, serveReplacementOptions{},
 	)
 
 	require.NotNil(t, decision.Runtime)
 	assert.Equal(t, serveReplacementAuto, decision.Action)
-	assert.Contains(t, decision.Reason, "older")
+	assert.Contains(t, decision.Reason, "differs")
 }
 
 func TestPrepareForegroundServeDaemonAutoReplacesOlderDaemon(t *testing.T) {
@@ -40,10 +41,10 @@ func TestPrepareForegroundServeDaemonAutoReplacesOlderDaemon(t *testing.T) {
 	writeRuntimeRecordFixture(t, dir, daemonRuntimeRecord(
 		host, port, withRuntimeVersion("1.0.0"),
 	))
-	setTestVersion(t, "1.1.0")
+	setTestVersion(t, "v1.1.0-3-gabcdef")
 
 	var stoppedPID int
-	stubStopDaemonRuntimeForUpgrade(t, func(
+	stubStopDaemonRuntimeForUpgrade(t, func(ctx context.Context,
 		_ config.Config, rt *DaemonRuntime,
 	) error {
 		stoppedPID = rt.Record.PID
@@ -52,7 +53,7 @@ func TestPrepareForegroundServeDaemonAutoReplacesOlderDaemon(t *testing.T) {
 	})
 
 	out := captureStdout(t, func() {
-		cont, release, err := prepareForegroundServeDaemon(
+		cont, release, err := prepareForegroundServeDaemon(t.Context(),
 			&config.Config{DataDir: dir}, serveReplacementOptions{},
 		)
 		t.Cleanup(release)
@@ -63,7 +64,7 @@ func TestPrepareForegroundServeDaemonAutoReplacesOlderDaemon(t *testing.T) {
 	assert.Equal(t, os.Getpid(), stoppedPID)
 	assert.Contains(t, out, "Replacing agentsview daemon")
 	assert.Contains(t, out, "version 1.0.0")
-	assert.Nil(t, FindDaemonRuntime(dir))
+	assert.Nil(t, FindDaemonRuntime(t.Context(), dir))
 }
 
 func TestPrepareForegroundServeDaemonPreservesNoSyncWhenReplacingOlderDaemon(
@@ -72,14 +73,14 @@ func TestPrepareForegroundServeDaemonPreservesNoSyncWhenReplacingOlderDaemon(
 	dir := runtimeTestDir(t)
 	t.Cleanup(func() { UnmarkDaemonStarting(dir) })
 	host, port := testPingServer(t)
-	_, err := WriteDaemonRuntimeWithAuthAndNoSync(
-		dir, host, port, "1.0.0", false, false, true,
+	_, err := WriteDaemonRuntimeWithAuthAndNoSync(nil,
+		dir, host, port, "1.0.0", "", false, false, true, nil,
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { RemoveDaemonRuntime(dir) })
 	setTestVersion(t, "1.1.0")
 
-	stubStopDaemonRuntimeForUpgrade(t, func(
+	stubStopDaemonRuntimeForUpgrade(t, func(ctx context.Context,
 		_ config.Config, rt *DaemonRuntime,
 	) error {
 		assert.True(t, rt.NoSync)
@@ -88,7 +89,7 @@ func TestPrepareForegroundServeDaemonPreservesNoSyncWhenReplacingOlderDaemon(
 	})
 
 	cfg := config.Config{DataDir: dir}
-	cont, release, err := prepareForegroundServeDaemon(
+	cont, release, err := prepareForegroundServeDaemon(t.Context(),
 		&cfg, serveReplacementOptions{},
 	)
 	t.Cleanup(release)
@@ -104,14 +105,14 @@ func TestPrepareForegroundServeDaemonExplicitNoSyncOverridesRuntime(
 	dir := runtimeTestDir(t)
 	t.Cleanup(func() { UnmarkDaemonStarting(dir) })
 	host, port := testPingServer(t)
-	_, err := WriteDaemonRuntimeWithAuthAndNoSync(
-		dir, host, port, "1.0.0", false, false, true,
+	_, err := WriteDaemonRuntimeWithAuthAndNoSync(nil,
+		dir, host, port, "1.0.0", "", false, false, true, nil,
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { RemoveDaemonRuntime(dir) })
 	setTestVersion(t, "1.1.0")
 
-	stubStopDaemonRuntimeForUpgrade(t, func(
+	stubStopDaemonRuntimeForUpgrade(t, func(ctx context.Context,
 		cfg config.Config, rt *DaemonRuntime,
 	) error {
 		assert.False(t, cfg.NoSync)
@@ -121,7 +122,7 @@ func TestPrepareForegroundServeDaemonExplicitNoSyncOverridesRuntime(
 	})
 
 	cfg := config.Config{DataDir: dir, NoSync: false}
-	cont, release, err := prepareForegroundServeDaemon(
+	cont, release, err := prepareForegroundServeDaemon(t.Context(),
 		&cfg,
 		serveReplacementOptions{NoSyncExplicit: true},
 	)
@@ -141,15 +142,15 @@ func TestPrepareForegroundServeDaemonMarksStartingBeforeStopping(t *testing.T) {
 	setTestVersion(t, "1.1.0")
 
 	var sawStarting bool
-	stubStopDaemonRuntimeForUpgrade(t, func(
+	stubStopDaemonRuntimeForUpgrade(t, func(ctx context.Context,
 		_ config.Config, rt *DaemonRuntime,
 	) error {
-		sawStarting = IsDaemonStarting(dir)
+		sawStarting = IsDaemonStarting(t.Context(), dir)
 		RemoveDaemonRuntime(dir)
 		return nil
 	})
 
-	cont, release, err := prepareForegroundServeDaemon(
+	cont, release, err := prepareForegroundServeDaemon(t.Context(),
 		&config.Config{DataDir: dir}, serveReplacementOptions{},
 	)
 	t.Cleanup(release)
@@ -159,7 +160,7 @@ func TestPrepareForegroundServeDaemonMarksStartingBeforeStopping(t *testing.T) {
 	assert.True(t, cont)
 	assert.True(t, sawStarting,
 		"start marker must be visible before stopping old daemon")
-	assert.True(t, IsDaemonStarting(dir),
+	assert.True(t, IsDaemonStarting(t.Context(), dir),
 		"replacement leaves marker held for runServe startup")
 }
 
@@ -177,7 +178,7 @@ func TestPrepareForegroundServeDaemonRefusesReplacementWhenStartLockHeld(
 	forbidStopDaemonRuntimeForUpgrade(t,
 		"foreground replacement must not stop without owning start lock")
 
-	cont, release, err := prepareForegroundServeDaemon(
+	cont, release, err := prepareForegroundServeDaemon(t.Context(),
 		&config.Config{DataDir: dir}, serveReplacementOptions{},
 	)
 	t.Cleanup(release)
@@ -185,7 +186,7 @@ func TestPrepareForegroundServeDaemonRefusesReplacementWhenStartLockHeld(
 	assert.False(t, cont)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "startup")
-	assert.NotNil(t, FindDaemonRuntime(dir))
+	assert.NotNil(t, FindDaemonRuntime(t.Context(), dir))
 }
 
 func TestPrepareForegroundServeDaemonRefusesReplacementWhenBackgroundLaunchHeld(
@@ -204,7 +205,7 @@ func TestPrepareForegroundServeDaemonRefusesReplacementWhenBackgroundLaunchHeld(
 	forbidStopDaemonRuntimeForUpgrade(t,
 		"foreground replacement must not stop during background launch")
 
-	cont, release, err := prepareForegroundServeDaemon(
+	cont, release, err := prepareForegroundServeDaemon(t.Context(),
 		&config.Config{DataDir: dir}, serveReplacementOptions{},
 	)
 	t.Cleanup(release)
@@ -212,7 +213,7 @@ func TestPrepareForegroundServeDaemonRefusesReplacementWhenBackgroundLaunchHeld(
 	assert.False(t, cont)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "background")
-	assert.NotNil(t, FindDaemonRuntime(dir))
+	assert.NotNil(t, FindDaemonRuntime(t.Context(), dir))
 }
 
 func TestPrepareForegroundServeDaemonRefusesFreshStartWhenBackgroundLaunchHeld(
@@ -223,7 +224,7 @@ func TestPrepareForegroundServeDaemonRefusesFreshStartWhenBackgroundLaunchHeld(
 	require.True(t, ok)
 	t.Cleanup(func() { require.NoError(t, launchLock.Unlock()) })
 
-	cont, release, err := prepareForegroundServeDaemon(
+	cont, release, err := prepareForegroundServeDaemon(t.Context(),
 		&config.Config{DataDir: dir}, serveReplacementOptions{},
 	)
 	t.Cleanup(release)
@@ -231,15 +232,15 @@ func TestPrepareForegroundServeDaemonRefusesFreshStartWhenBackgroundLaunchHeld(
 	assert.False(t, cont)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "background")
-	assert.False(t, IsDaemonStarting(dir))
+	assert.False(t, IsDaemonStarting(t.Context(), dir))
 }
 
-func TestPrepareForegroundServeDaemonKeepsLaunchLockForFreshStart(
+func TestPrepareForegroundServeDaemonKeepsLaunchLockForStartAndRestart(
 	t *testing.T,
 ) {
 	dir := runtimeTestDir(t)
 
-	cont, release, err := prepareForegroundServeDaemon(
+	cont, release, err := prepareForegroundServeDaemon(t.Context(),
 		&config.Config{DataDir: dir}, serveReplacementOptions{},
 	)
 	t.Cleanup(release)
@@ -253,10 +254,112 @@ func TestPrepareForegroundServeDaemonKeepsLaunchLockForFreshStart(
 	assert.False(t, ok,
 		"foreground startup must hold launch lock until startup handoff")
 
-	release()
+	cont, adopted, err := prepareForegroundServeDaemon(t.Context(),
+		&config.Config{DataDir: dir}, serveReplacementOptions{},
+	)
+	require.NoError(t, err)
+	require.True(t, cont)
+	adopted()
 	launchLock, ok = acquireBackgroundLaunchLock(dir)
 	require.True(t, ok)
 	require.NoError(t, launchLock.Unlock())
+	release()
+}
+
+func TestRestartReleasesLaunchLockWhenNextCommandFails(t *testing.T) {
+	dir := runtimeTestDir(t)
+	release, err := acquireForegroundServeLaunchLock(config.Config{DataDir: dir})
+	require.NoError(t, err)
+	t.Cleanup(release)
+	args := os.Args
+	t.Cleanup(func() { os.Args = args })
+	calls := 0
+	err = runServeLoop(t.Context(), config.Config{}, serveOptions{}, 0, func(context.Context, config.Config, serveOptions, int) error {
+		calls++
+		if calls == 1 {
+			return &foregroundRestartError{args: []string{"serve"}, release: release}
+		}
+		return errors.New("replacement failed")
+	})
+	require.Error(t, err)
+	lock, ok := acquireBackgroundLaunchLock(dir)
+	require.True(t, ok, "failed replacement must release launch ownership")
+	require.NoError(t, lock.Unlock())
+}
+
+// The replacement is rebuilt once the old server stops, so it starts with
+// settings saved after the restart was accepted. If that rebuild fails, the
+// plan checked at acceptance still starts the replacement.
+func TestRestartStartsReplacementFromSettingsAtHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		replan   func(context.Context) (*foregroundRestartError, error)
+		wantHost string
+		wantArgs []string
+	}{
+		{
+			name: "rebuilt settings",
+			replan: func(context.Context) (*foregroundRestartError, error) {
+				return &foregroundRestartError{args: []string{"serve", "--require-auth=true"}, cfg: config.Config{Host: "saved-after-accept"}}, nil
+			},
+			wantHost: "saved-after-accept",
+			wantArgs: []string{"serve", "--require-auth=true"},
+		},
+		{
+			name: "rebuild fails",
+			replan: func(context.Context) (*foregroundRestartError, error) {
+				return nil, errors.New("config became unreadable")
+			},
+			wantHost: "checked-at-accept",
+			wantArgs: []string{"serve"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := os.Args
+			t.Cleanup(func() { os.Args = args })
+			released := 0
+			var started config.Config
+			calls := 0
+			err := runServeLoop(t.Context(), config.Config{}, serveOptions{}, 0, func(_ context.Context, cfg config.Config, _ serveOptions, _ int) error {
+				calls++
+				if calls == 1 {
+					return &foregroundRestartError{
+						args: []string{"serve"}, release: func() { released++ },
+						cfg: config.Config{Host: "checked-at-accept"}, replan: tc.replan,
+					}
+				}
+				started = cfg
+				return nil
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantHost, started.Host)
+			assert.Equal(t, tc.wantArgs, os.Args[1:])
+			assert.Equal(t, 1, released, "launch ownership must be released once the replacement exits")
+		})
+	}
+}
+
+func TestRestartReleasesLaunchLockWhenCallerStops(t *testing.T) {
+	dir := runtimeTestDir(t)
+	release, err := acquireForegroundServeLaunchLock(config.Config{DataDir: dir})
+	require.NoError(t, err)
+	t.Cleanup(release)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	calls := 0
+	err = runServeLoop(ctx, config.Config{}, serveOptions{}, 0, func(context.Context, config.Config, serveOptions, int) error {
+		calls++
+		if calls > 1 {
+			return errors.New("replacement started after termination")
+		}
+		cancel()
+		return &foregroundRestartError{args: []string{"serve"}, release: release}
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, calls)
+	lock, ok := acquireBackgroundLaunchLock(dir)
+	require.True(t, ok, "termination must release restart ownership")
+	require.NoError(t, lock.Unlock())
 }
 
 func TestPrepareForegroundServeDaemonBackgroundChildUsesParentLaunchLock(
@@ -268,7 +371,7 @@ func TestPrepareForegroundServeDaemonBackgroundChildUsesParentLaunchLock(
 	t.Cleanup(func() { require.NoError(t, launchLock.Unlock()) })
 	t.Setenv(backgroundChildEnvVar, "1")
 
-	cont, release, err := prepareForegroundServeDaemon(
+	cont, release, err := prepareForegroundServeDaemon(t.Context(),
 		&config.Config{DataDir: dir}, serveReplacementOptions{},
 	)
 	t.Cleanup(release)
@@ -288,7 +391,7 @@ func TestPrepareForegroundServeDaemonStopsUnderBackgroundLaunchLock(
 	))
 	setTestVersion(t, "1.1.0")
 
-	stubStopDaemonRuntimeForUpgrade(t, func(
+	stubStopDaemonRuntimeForUpgrade(t, func(ctx context.Context,
 		_ config.Config, rt *DaemonRuntime,
 	) error {
 		launchLock, ok := acquireBackgroundLaunchLock(dir)
@@ -301,7 +404,7 @@ func TestPrepareForegroundServeDaemonStopsUnderBackgroundLaunchLock(
 		return nil
 	})
 
-	cont, release, err := prepareForegroundServeDaemon(
+	cont, release, err := prepareForegroundServeDaemon(t.Context(),
 		&config.Config{DataDir: dir}, serveReplacementOptions{},
 	)
 	t.Cleanup(release)
@@ -322,14 +425,14 @@ func TestPrepareForegroundServeDaemonKeepsLaunchLockThroughDBOpen(
 	))
 	setTestVersion(t, "1.1.0")
 
-	stubStopDaemonRuntimeForUpgrade(t, func(
+	stubStopDaemonRuntimeForUpgrade(t, func(ctx context.Context,
 		_ config.Config, rt *DaemonRuntime,
 	) error {
 		RemoveDaemonRuntime(dir)
 		return nil
 	})
 
-	cont, release, err := prepareForegroundServeDaemon(
+	cont, release, err := prepareForegroundServeDaemon(t.Context(),
 		&config.Config{DataDir: dir, DBPath: dbPath},
 		serveReplacementOptions{},
 	)
@@ -345,7 +448,7 @@ func TestPrepareForegroundServeDaemonKeepsLaunchLockThroughDBOpen(
 		"foreground replacement must keep launch lock until startup handoff")
 
 	database, writeLock, err := openWriteDB(
-		context.Background(),
+		t.Context(),
 		config.Config{DataDir: dir, DBPath: dbPath},
 	)
 	require.NoError(t, err)
@@ -358,109 +461,60 @@ func TestPrepareForegroundServeDaemonKeepsLaunchLockThroughDBOpen(
 	require.NoError(t, launchLock.Unlock())
 }
 
-func TestPrepareForegroundServeDaemonUsesExistingCompatibleDaemon(t *testing.T) {
+func TestPrepareForegroundServeDaemonFailsWhenCompatibleDaemonRuns(t *testing.T) {
 	dir := runtimeTestDir(t)
 	host, port := testPingServer(t)
 	writeRuntimeRecordFixture(t, dir, daemonRuntimeRecord(
 		host, port, withRuntimeVersion("1.1.0"),
 	))
 	setTestVersion(t, "1.1.0")
-	forbidStopDaemonRuntimeForUpgrade(t, "same-version daemon must be reused")
+	forbidStopDaemonRuntimeForUpgrade(t, "same-version daemon must be left running")
 
-	out := captureStdout(t, func() {
-		cont, release, err := prepareForegroundServeDaemon(
-			&config.Config{DataDir: dir}, serveReplacementOptions{},
-		)
-		t.Cleanup(release)
-		require.NoError(t, err)
-		assert.False(t, cont)
-	})
-
-	assert.Contains(t, out, "agentsview already running")
-	assert.Contains(t, out, "http://")
-}
-
-func TestServeDaemonReplacementDecisionRefusesCompatibleDowngrade(t *testing.T) {
-	dir := runtimeTestDir(t)
-	host, port := testPingServer(t)
-	writeRuntimeRecordFixture(t, dir, daemonRuntimeRecord(
-		host, port, withRuntimeVersion("1.1.0"),
-	))
-	setTestVersion(t, "1.0.0")
-	forbidStopDaemonRuntimeForUpgrade(t, "downgrade needs --replace")
-
-	decision := decideServeDaemonReplacement(
-		config.Config{DataDir: dir}, serveReplacementOptions{},
-	)
-
-	require.NotNil(t, decision.Runtime)
-	assert.Equal(t, serveReplacementRefuse, decision.Action)
-	assert.Contains(t, decision.Reason, "newer")
-	assert.Contains(t, strings.Join(serveDaemonConflictLines(decision), "\n"),
-		"--replace")
-}
-
-func TestServeDaemonReplacementDecisionRefusesGitDescribeDevBuild(
-	t *testing.T,
-) {
-	dir := runtimeTestDir(t)
-	host, port := testPingServer(t)
-	writeRuntimeRecordFixture(t, dir, daemonRuntimeRecord(
-		host, port, withRuntimeVersion("1.0.0"),
-	))
-	setTestVersion(t, "v1.1.0-2-gabcdef")
-	forbidStopDaemonRuntimeForUpgrade(t,
-		"git-describe dev build needs --replace")
-
-	decision := decideServeDaemonReplacement(
-		config.Config{DataDir: dir}, serveReplacementOptions{},
-	)
-
-	require.NotNil(t, decision.Runtime)
-	assert.Equal(t, serveReplacementRefuse, decision.Action)
-	assert.Contains(t, decision.Reason, "dev build")
-	assert.Contains(t, strings.Join(serveDaemonConflictLines(decision), "\n"),
-		"--replace")
-}
-
-func TestServeDaemonReplacementDecisionRefusesCompatibleNonSemver(t *testing.T) {
-	dir := runtimeTestDir(t)
-	host, port := testPingServer(t)
-	writeRuntimeRecordFixture(t, dir, daemonRuntimeRecord(
-		host, port, withRuntimeVersion("local-build"),
-	))
-	setTestVersion(t, "1.1.0")
-	forbidStopDaemonRuntimeForUpgrade(t, "non-semver daemon needs --replace")
-
-	decision := decideServeDaemonReplacement(
-		config.Config{DataDir: dir}, serveReplacementOptions{},
-	)
-
-	require.NotNil(t, decision.Runtime)
-	assert.Equal(t, serveReplacementRefuse, decision.Action)
-	assert.Contains(t, decision.Reason, "not newer")
-	assert.Contains(t, strings.Join(serveDaemonConflictLines(decision), "\n"),
-		"--replace")
-}
-
-func TestPrepareForegroundServeDaemonRefusesDevWithoutReplace(t *testing.T) {
-	dir := runtimeTestDir(t)
-	host, port := testPingServer(t)
-	writeRuntimeRecordFixture(t, dir, daemonRuntimeRecord(
-		host, port, withRuntimeVersion("1.0.0"),
-	))
-	setTestVersion(t, "dev")
-	forbidStopDaemonRuntimeForUpgrade(t, "dev build needs --replace")
-
-	cont, release, err := prepareForegroundServeDaemon(
+	cont, release, err := prepareForegroundServeDaemon(t.Context(),
 		&config.Config{DataDir: dir}, serveReplacementOptions{},
 	)
 	t.Cleanup(release)
 
 	assert.False(t, cont)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "dev builds")
-	assert.Contains(t, err.Error(), "--replace")
+	assert.Contains(t, err.Error(), "agentsview already running at")
+	assert.Contains(t, err.Error(), fmt.Sprintf("http://%s:%d", host, port))
+}
+
+func TestServeDaemonReplacementDecisionReplacesDifferentVersions(t *testing.T) {
+	for _, tt := range []struct{ name, client, daemon string }{
+		{"git describe", "v1.1.0-3-gabcdef", "v1.1.0-2-g123456"},
+		{"non semver daemon", "1.1.0", "local-build"},
+		{"development CLI", "dev", "1.0.0"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := runtimeTestDir(t)
+			host, port := testPingServer(t)
+			writeRuntimeRecordFixture(t, dir, daemonRuntimeRecord(
+				host, port, withRuntimeVersion(tt.daemon),
+			))
+			setTestVersion(t, tt.client)
+			decision := decideServeDaemonReplacement(t.Context(),
+				config.Config{DataDir: dir}, serveReplacementOptions{},
+			)
+			require.NotNil(t, decision.Runtime)
+			assert.Equal(t, serveReplacementAuto, decision.Action)
+			assert.Contains(t, decision.Reason, "differs")
+		})
+	}
+}
+
+func TestServeDaemonReplacementDoesNotDowngradeRelease(t *testing.T) {
+	dir := runtimeTestDir(t)
+	host, port := testPingServer(t)
+	writeRuntimeRecordFixture(t, dir, daemonRuntimeRecord(
+		host, port, withRuntimeVersion("1.1.0"),
+	))
+	setTestVersion(t, "1.0.0")
+	decision := decideServeDaemonReplacement(t.Context(), config.Config{DataDir: dir}, serveReplacementOptions{})
+	assert.Equal(t, serveReplacementUseExisting, decision.Action)
+	decision = decideServeDaemonReplacement(t.Context(), config.Config{DataDir: dir}, serveReplacementOptions{Replace: true})
+	assert.Equal(t, serveReplacementExplicit, decision.Action)
 }
 
 func TestPrepareForegroundServeDaemonReplaceStopsWritableDevConflict(t *testing.T) {
@@ -473,7 +527,7 @@ func TestPrepareForegroundServeDaemonReplaceStopsWritableDevConflict(t *testing.
 	setTestVersion(t, "dev")
 
 	var stopped bool
-	stubStopDaemonRuntimeForUpgrade(t, func(
+	stubStopDaemonRuntimeForUpgrade(t, func(ctx context.Context,
 		_ config.Config, rt *DaemonRuntime,
 	) error {
 		stopped = true
@@ -482,7 +536,7 @@ func TestPrepareForegroundServeDaemonReplaceStopsWritableDevConflict(t *testing.
 	})
 
 	out := captureStdout(t, func() {
-		cont, release, err := prepareForegroundServeDaemon(
+		cont, release, err := prepareForegroundServeDaemon(t.Context(),
 			&config.Config{DataDir: dir},
 			serveReplacementOptions{Replace: true},
 		)
@@ -493,7 +547,7 @@ func TestPrepareForegroundServeDaemonReplaceStopsWritableDevConflict(t *testing.
 
 	assert.True(t, stopped)
 	assert.Contains(t, out, "Replacing agentsview daemon")
-	assert.Nil(t, FindDaemonRuntime(dir))
+	assert.Nil(t, FindDaemonRuntime(t.Context(), dir))
 }
 
 func TestPrepareForegroundServeDaemonReplaceStopsConfirmedUnreachableDaemon(
@@ -506,11 +560,11 @@ func TestPrepareForegroundServeDaemonReplaceStopsConfirmedUnreachableDaemon(
 	_, err := WriteDaemonRuntime(dir, "127.0.0.1", port, "1.0.0", false)
 	require.NoError(t, err)
 	t.Cleanup(func() { RemoveDaemonRuntime(dir) })
-	require.Nil(t, FindDaemonRuntime(dir),
+	require.Nil(t, FindDaemonRuntime(t.Context(), dir),
 		"precondition: runtime record must be live but unprobeable")
 
 	var stopped bool
-	stubStopDaemonRuntimeForUpgrade(t, func(
+	stubStopDaemonRuntimeForUpgrade(t, func(ctx context.Context,
 		_ config.Config, rt *DaemonRuntime,
 	) error {
 		stopped = true
@@ -520,7 +574,7 @@ func TestPrepareForegroundServeDaemonReplaceStopsConfirmedUnreachableDaemon(
 		return nil
 	})
 
-	cont, release, err := prepareForegroundServeDaemon(
+	cont, release, err := prepareForegroundServeDaemon(t.Context(),
 		&config.Config{DataDir: dir},
 		serveReplacementOptions{Replace: true},
 	)
@@ -549,7 +603,7 @@ func TestPrepareForegroundServeDaemonBackstopRefusesSecondWritableDaemon(t *test
 	require.NoError(t, err)
 	setTestVersion(t, "1.1.0")
 
-	stubStopDaemonRuntimeForUpgrade(t, func(
+	stubStopDaemonRuntimeForUpgrade(t, func(ctx context.Context,
 		_ config.Config, rt *DaemonRuntime,
 	) error {
 		assert.Equal(t, os.Getpid(), rt.Record.PID)
@@ -559,7 +613,7 @@ func TestPrepareForegroundServeDaemonBackstopRefusesSecondWritableDaemon(t *test
 		return nil
 	})
 
-	cont, release, err := prepareForegroundServeDaemon(
+	cont, release, err := prepareForegroundServeDaemon(t.Context(),
 		&config.Config{DataDir: dir, DBPath: dbPath},
 		serveReplacementOptions{},
 	)
@@ -569,7 +623,7 @@ func TestPrepareForegroundServeDaemonBackstopRefusesSecondWritableDaemon(t *test
 	require.NoError(t, err)
 	assert.True(t, cont)
 	database, lock, err := openWriteDB(
-		context.Background(),
+		t.Context(),
 		config.Config{DataDir: dir, DBPath: dbPath},
 	)
 	require.Error(t, err)
@@ -581,14 +635,14 @@ func TestPrepareForegroundServeDaemonBackstopRefusesSecondWritableDaemon(t *test
 func TestPrepareForegroundServeDaemonReplaceChecksTooNewDatabaseBeforeStop(t *testing.T) {
 	dir := runtimeTestDir(t)
 	dbPath := filepath.Join(dir, "sessions.db")
-	database, err := db.Open(dbPath)
+	database, err := db.Open(t.Context(), dbPath)
 	require.NoError(t, err)
 	require.NoError(t, database.Close())
 
 	futureVersion := db.CurrentDataVersion() + 10
 	conn, err := sql.Open("sqlite3", dbPath)
 	require.NoError(t, err)
-	_, err = conn.Exec(fmt.Sprintf("PRAGMA user_version = %d", futureVersion))
+	_, err = conn.ExecContext(t.Context(), fmt.Sprintf("PRAGMA user_version = %d", futureVersion))
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 
@@ -602,7 +656,7 @@ func TestPrepareForegroundServeDaemonReplaceChecksTooNewDatabaseBeforeStop(t *te
 	forbidStopDaemonRuntimeForUpgrade(t,
 		"too-new database must be rejected before stop")
 
-	cont, release, err := prepareForegroundServeDaemon(
+	cont, release, err := prepareForegroundServeDaemon(t.Context(),
 		&config.Config{DataDir: dir, DBPath: dbPath},
 		serveReplacementOptions{Replace: true},
 	)
@@ -611,24 +665,24 @@ func TestPrepareForegroundServeDaemonReplaceChecksTooNewDatabaseBeforeStop(t *te
 	assert.False(t, cont)
 	require.Error(t, err)
 	assert.True(t, db.IsDataVersionTooNew(err))
-	rt, compatErr := FindIncompatibleDaemonRuntime(dir)
+	rt, compatErr := FindIncompatibleDaemonRuntime(t.Context(), dir)
 	require.NotNil(t, rt)
 	require.Error(t, compatErr)
-	assert.False(t, IsDaemonStarting(dir),
+	assert.False(t, IsDaemonStarting(t.Context(), dir),
 		"failed precheck must not leave start marker held")
 }
 
 func TestPrepareForegroundServeDaemonReplaceChecksDatabaseEvenWithCurrentRuntimeData(t *testing.T) {
 	dir := runtimeTestDir(t)
 	dbPath := filepath.Join(dir, "sessions.db")
-	database, err := db.Open(dbPath)
+	database, err := db.Open(t.Context(), dbPath)
 	require.NoError(t, err)
 	require.NoError(t, database.Close())
 
 	futureVersion := db.CurrentDataVersion() + 10
 	conn, err := sql.Open("sqlite3", dbPath)
 	require.NoError(t, err)
-	_, err = conn.Exec(fmt.Sprintf("PRAGMA user_version = %d", futureVersion))
+	_, err = conn.ExecContext(t.Context(), fmt.Sprintf("PRAGMA user_version = %d", futureVersion))
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 
@@ -641,7 +695,7 @@ func TestPrepareForegroundServeDaemonReplaceChecksDatabaseEvenWithCurrentRuntime
 	forbidStopDaemonRuntimeForUpgrade(t,
 		"too-new database must be rejected before stop")
 
-	cont, release, err := prepareForegroundServeDaemon(
+	cont, release, err := prepareForegroundServeDaemon(t.Context(),
 		&config.Config{DataDir: dir, DBPath: dbPath},
 		serveReplacementOptions{Replace: true},
 	)
@@ -650,21 +704,21 @@ func TestPrepareForegroundServeDaemonReplaceChecksDatabaseEvenWithCurrentRuntime
 	assert.False(t, cont)
 	require.Error(t, err)
 	assert.True(t, db.IsDataVersionTooNew(err))
-	assert.NotNil(t, FindDaemonRuntime(dir))
-	assert.False(t, IsDaemonStarting(dir))
+	assert.NotNil(t, FindDaemonRuntime(t.Context(), dir))
+	assert.False(t, IsDaemonStarting(t.Context(), dir))
 }
 
 func TestPrepareForegroundServeDaemonAutoReplaceChecksTooNewDatabaseBeforeStop(t *testing.T) {
 	dir := runtimeTestDir(t)
 	dbPath := filepath.Join(dir, "sessions.db")
-	database, err := db.Open(dbPath)
+	database, err := db.Open(t.Context(), dbPath)
 	require.NoError(t, err)
 	require.NoError(t, database.Close())
 
 	futureVersion := db.CurrentDataVersion() + 10
 	conn, err := sql.Open("sqlite3", dbPath)
 	require.NoError(t, err)
-	_, err = conn.Exec(fmt.Sprintf("PRAGMA user_version = %d", futureVersion))
+	_, err = conn.ExecContext(t.Context(), fmt.Sprintf("PRAGMA user_version = %d", futureVersion))
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 
@@ -677,7 +731,7 @@ func TestPrepareForegroundServeDaemonAutoReplaceChecksTooNewDatabaseBeforeStop(t
 	forbidStopDaemonRuntimeForUpgrade(t,
 		"too-new database must be rejected before auto replacement stop")
 
-	cont, release, err := prepareForegroundServeDaemon(
+	cont, release, err := prepareForegroundServeDaemon(t.Context(),
 		&config.Config{DataDir: dir, DBPath: dbPath},
 		serveReplacementOptions{},
 	)
@@ -686,8 +740,8 @@ func TestPrepareForegroundServeDaemonAutoReplaceChecksTooNewDatabaseBeforeStop(t
 	assert.False(t, cont)
 	require.Error(t, err)
 	assert.True(t, db.IsDataVersionTooNew(err))
-	assert.NotNil(t, FindDaemonRuntime(dir))
-	assert.False(t, IsDaemonStarting(dir))
+	assert.NotNil(t, FindDaemonRuntime(t.Context(), dir))
+	assert.False(t, IsDaemonStarting(t.Context(), dir))
 }
 
 func TestPrepareForegroundServeDaemonReplaceLeavesReadOnlyDaemon(t *testing.T) {
@@ -700,7 +754,7 @@ func TestPrepareForegroundServeDaemonReplaceLeavesReadOnlyDaemon(t *testing.T) {
 	))
 	forbidStopDaemonRuntimeForUpgrade(t, "read-only daemon must not be stopped")
 
-	cont, release, err := prepareForegroundServeDaemon(
+	cont, release, err := prepareForegroundServeDaemon(t.Context(),
 		&config.Config{DataDir: dir},
 		serveReplacementOptions{Replace: true},
 	)
@@ -708,28 +762,9 @@ func TestPrepareForegroundServeDaemonReplaceLeavesReadOnlyDaemon(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.True(t, cont)
-	rt, compatErr := FindIncompatibleDaemonRuntime(dir)
+	rt, compatErr := FindIncompatibleDaemonRuntime(t.Context(), dir)
 	require.NotNil(t, rt)
 	require.Error(t, compatErr)
-}
-
-func TestServeDaemonReplacementDecisionRefusesDevBuild(t *testing.T) {
-	dir := runtimeTestDir(t)
-	host, port := testPingServer(t)
-	writeRuntimeRecordFixture(t, dir, daemonRuntimeRecord(
-		host, port, withRuntimeVersion("1.0.0"),
-	))
-	setTestVersion(t, "dev")
-
-	decision := decideServeDaemonReplacement(
-		config.Config{DataDir: dir}, serveReplacementOptions{},
-	)
-
-	require.NotNil(t, decision.Runtime)
-	assert.Equal(t, serveReplacementRefuse, decision.Action)
-	assert.Contains(t, decision.Reason, "dev builds")
-	assert.Contains(t, strings.Join(serveDaemonConflictLines(decision), "\n"),
-		"--replace")
 }
 
 func TestServeDaemonReplacementDecisionReplaceOverridesForwardData(t *testing.T) {
@@ -743,7 +778,7 @@ func TestServeDaemonReplacementDecisionReplaceOverridesForwardData(t *testing.T)
 	))
 	setTestVersion(t, "dev")
 
-	decision := decideServeDaemonReplacement(
+	decision := decideServeDaemonReplacement(t.Context(),
 		config.Config{DataDir: dir},
 		serveReplacementOptions{Replace: true},
 	)
@@ -761,7 +796,7 @@ func TestServeDaemonReplacementDecisionIgnoresReadOnlyDaemon(t *testing.T) {
 		withRuntimeAPIVersion(0),
 	))
 
-	decision := decideServeDaemonReplacement(
+	decision := decideServeDaemonReplacement(t.Context(),
 		config.Config{DataDir: dir},
 		serveReplacementOptions{Replace: true},
 	)
@@ -778,7 +813,7 @@ func TestServeDaemonReplacementLinesIncludeRuntimeDetails(t *testing.T) {
 	))
 	setTestVersion(t, "1.1.0")
 
-	decision := decideServeDaemonReplacement(
+	decision := decideServeDaemonReplacement(t.Context(),
 		config.Config{DataDir: dir},
 		serveReplacementOptions{Replace: true},
 	)
@@ -792,16 +827,4 @@ func TestServeDaemonReplacementLinesIncludeRuntimeDetails(t *testing.T) {
 	assert.Contains(t, lines, "API version")
 	assert.Contains(t, lines, "data version")
 	assert.Contains(t, lines, "agentsview daemon stop")
-}
-
-func TestServeCommandHasReplaceFlag(t *testing.T) {
-	cmd := newServeCommand()
-
-	flag := cmd.Flags().Lookup("replace")
-
-	require.NotNil(t, flag)
-	assert.Equal(t,
-		"Replace a running local daemon before starting",
-		flag.Usage,
-	)
 }

@@ -5,6 +5,7 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"go.kenn.io/agentsview/internal/storage"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -17,7 +18,7 @@ func pushAdminGeneration(
 	t *testing.T, sync *Sync, fake *fakeVectorSource, fingerprint string,
 ) int64 {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	_, err := sync.Push(ctx, false, nil)
 	require.NoError(t, err, "push "+fingerprint)
 	id, _, ok, err := LookupVectorGeneration(ctx, sync.pg, fingerprint)
@@ -33,19 +34,18 @@ func pushAdminGeneration(
 // generation rows, keeps the shared doc (genB still references it), prunes the
 // genA-only doc, and that dropping a nonexistent id errors clearly.
 func TestListAndDropVectorGenerations(t *testing.T) {
-	pgURL := testPGURL(t)
-	sync, localDB, pg := newVectorPushTestSync(
-		t, pgURL, "agentsview_vector_admin_test")
-	ctx := context.Background()
+	t.Parallel()
+	sync, localDB, pg := newVectorPushTestSync(t)
+	ctx := t.Context()
 
 	seedVectorSession(t, localDB, "X")
 	seedVectorSession(t, localDB, "Y")
 
 	fake := &fakeVectorSource{
-		gen:    VectorGenerationInfo{Fingerprint: "fp-a", Model: "model-a", Dimension: 4},
+		gen:    storage.VectorGenerationInfo{Fingerprint: "fp-a", Model: "model-a", Dimension: 4},
 		hasGen: true,
 		hashes: map[string]string{"X": "hx", "Y": "hy"},
-		docs: map[string][]VectorPushDoc{
+		docs: map[string][]storage.VectorPushDoc{
 			"X": {vdoc("X", "X#0", 0, "cx", "hx1", []float32{1, 0, 0, 0})},
 			"Y": {vdoc("Y", "Y#0", 0, "cy", "hy1", []float32{0, 1, 0, 0})},
 		},
@@ -57,7 +57,7 @@ func TestListAndDropVectorGenerations(t *testing.T) {
 	fake.gen.Fingerprint = "fp-b"
 	fake.gen.Model = "model-b"
 	fake.hashes = map[string]string{"X": "hx"}
-	fake.docs = map[string][]VectorPushDoc{
+	fake.docs = map[string][]storage.VectorPushDoc{
 		"X": {vdoc("X", "X#0", 0, "cx", "hx1", []float32{1, 0, 0, 0})},
 	}
 	genB := pushAdminGeneration(t, sync, fake, "fp-b")
@@ -117,7 +117,7 @@ func TestListAndDropVectorGenerations(t *testing.T) {
 
 	// A subsequent push against genB must not abort after genA was dropped.
 	fake.hashes["X"] = "hx2"
-	fake.docs["X"] = []VectorPushDoc{
+	fake.docs["X"] = []storage.VectorPushDoc{
 		vdoc("X", "X#0", 0, "cx-updated", "hx2", []float32{0, 0, 1, 0}),
 	}
 	res, err := sync.Push(ctx, false, nil)
@@ -129,19 +129,20 @@ func TestListAndDropVectorGenerations(t *testing.T) {
 // where the vector_generations table never existed (pgvector never installed,
 // SQLSTATE 42P01): the list is empty and no error surfaces.
 func TestListVectorGenerationsMissingTable(t *testing.T) {
+	t.Parallel()
 	pgURL := testPGURL(t)
 	schema := "agentsview_vector_admin_missing_test"
-	pg, err := Open(pgURL, schema, true)
+	pg, err := Open(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "Open")
 	t.Cleanup(func() { _ = pg.Close() })
 
-	ctx := context.Background()
+	ctx := t.Context()
 	_, err = pg.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
 	require.NoError(t, err, "drop schema")
 	_, err = pg.ExecContext(ctx, `CREATE SCHEMA `+schema)
 	require.NoError(t, err, "create schema")
 	t.Cleanup(func() {
-		_, _ = pg.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`)
+		_, _ = pg.ExecContext(context.WithoutCancel(t.Context()), `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
 	})
 
 	gens, err := ListVectorGenerations(ctx, pg)
@@ -155,18 +156,17 @@ func TestListVectorGenerationsMissingTable(t *testing.T) {
 // different generation. deleteOrphanVectorDocs must reference only chunk tables
 // that still exist.
 func TestVectorPushToleratesMissingChunkTable(t *testing.T) {
-	pgURL := testPGURL(t)
-	sync, localDB, pg := newVectorPushTestSync(
-		t, pgURL, "agentsview_vector_admin_dangling_test")
-	ctx := context.Background()
+	t.Parallel()
+	sync, localDB, pg := newVectorPushTestSync(t)
+	ctx := t.Context()
 
 	seedVectorSession(t, localDB, "S")
 
 	fake := &fakeVectorSource{
-		gen:    VectorGenerationInfo{Fingerprint: "fp-x", Model: "m", Dimension: 4},
+		gen:    storage.VectorGenerationInfo{Fingerprint: "fp-x", Model: "m", Dimension: 4},
 		hasGen: true,
 		hashes: map[string]string{"S": "h1"},
-		docs: map[string][]VectorPushDoc{
+		docs: map[string][]storage.VectorPushDoc{
 			"S": {
 				vdoc("S", "S#0", 0, "c0", "hc0", []float32{1, 0, 0, 0}),
 				vdoc("S", "S#1", 1, "c1", "hc1", []float32{0, 1, 0, 0}),
@@ -189,7 +189,7 @@ func TestVectorPushToleratesMissingChunkTable(t *testing.T) {
 	// Shrink genY's session so the prune path runs; it must reference only the
 	// surviving chunk table and not abort on genX's missing one.
 	fake.hashes["S"] = "h2"
-	fake.docs["S"] = []VectorPushDoc{
+	fake.docs["S"] = []storage.VectorPushDoc{
 		vdoc("S", "S#0", 0, "c0", "hc0", []float32{1, 0, 0, 0}),
 	}
 	res, err := sync.pushVectors(ctx, false, nil, 0, nil, nil)

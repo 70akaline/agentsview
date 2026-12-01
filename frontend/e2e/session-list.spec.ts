@@ -1,13 +1,26 @@
+import { createRequire } from "node:module";
 import { test, expect } from "@playwright/test";
 import { SessionsPage } from "./pages/sessions-page";
 import { clickNavTab } from "./helpers/nav";
+import {
+  createMockSessions,
+  handleSessionsRoute,
+  sessionsRoutePattern,
+} from "./helpers/mock-sessions";
 
-// Test-fixture assumptions: project-alpha has 2 sessions,
-// project-beta has 3, project-duration has 1 (the duration UX
-// showcase), project-edits has 1 (the recent-edits fixture), and the
-// project-reclassification fixture has 2, totalling 12 sessions.
-const TOTAL_SESSIONS = 12;
-const ALPHA_SESSIONS = 2;
+type RenderLintModule = {
+  renderLintSnippet: (scopeSelector: string, options?: Record<string, unknown>) => string;
+};
+
+const require = createRequire(import.meta.url);
+const renderLintPath = process.env.PR_RENDER_LINT_PATH;
+const renderLint = renderLintPath ? (require(renderLintPath) as RenderLintModule) : undefined;
+
+// Test-fixture assumptions: project-alpha has 3 sessions (including the
+// tool-sequences fixture), project-beta has 3, project-duration has 1,
+// project-edits has 1, and project-reclassification has 2, totalling 13.
+const TOTAL_SESSIONS = 13;
+const ALPHA_SESSIONS = 3;
 const BETA_SESSIONS = 3;
 const SLOW_SESSION_RESPONSE_MS = 5_500;
 
@@ -29,21 +42,73 @@ test("CI session startup tolerates a slow initial response", async ({ browserNam
   await expect(sp.sessionItems.first()).toBeVisible();
 });
 
+test("session previews hide a leading system-reminder envelope", async ({ page }) => {
+  const session = {
+    ...createMockSessions(1, "preview", () => "project-preview")[0]!,
+    first_message:
+      '<system-reminder data-role="user-context">ctx</system-reminder>\nrefactor the auth guard',
+  };
+  await page.route(
+    sessionsRoutePattern,
+    handleSessionsRoute([{ sessions: [session], project: null }]),
+  );
+  await page.route("**/api/v1/projects*", (route) =>
+    route.fulfill({ json: { projects: [{ name: "project-preview", session_count: 1 }] } }),
+  );
+
+  const sp = new SessionsPage(page);
+  for (const width of [1280, 768, 400]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/sessions");
+    if (width === 400) {
+      const drawer = page.locator("#session-sidebar");
+      if (!(await drawer.evaluate((sidebar) => sidebar.classList.contains("open")))) {
+        await page.locator("button.hamburger").click();
+      }
+      await expect(drawer).toHaveClass(/open/);
+    }
+    await expect(sp.sessionItems.first()).toBeVisible();
+    const name = sp.sessionItems.first().locator(".session-name");
+    await expect(name).toHaveText("refactor the auth guard");
+    await expect(name).toHaveAttribute("title", "refactor the auth guard");
+    if (renderLint) {
+      const violations = await page.evaluate(renderLint.renderLintSnippet("#session-sidebar"));
+      console.log(`render-lint width=${width}px violations=${JSON.stringify(violations)}`);
+      expect(violations).toEqual([]);
+    }
+  }
+});
+
+for (const showYear of [false, true]) {
+  test(`double-clicking a session title starts a rename (year in dates: ${showYear})`, async ({
+    page,
+  }) => {
+    // With the year shown, the title row uses display: contents; the title
+    // must still sit above the row's stretched session link.
+    await page.addInitScript(
+      (value) => localStorage.setItem("agentsview-always-show-year", value),
+      String(showYear),
+    );
+    const sp = new SessionsPage(page);
+    await sp.goto();
+    await sp.sessionItems.first().locator(".session-name").dblclick();
+    await expect(sp.sessionItems.first().locator(".rename-input")).toBeFocused();
+  });
+}
+
 test.describe("Session list", () => {
   let sp: SessionsPage;
 
   test.beforeEach(async ({ page }) => {
+    // Rolling ranges refresh on entry. Keep today stable when comparing
+    // selected and restored dates across navigation, even across midnight.
+    await page.clock.setFixedTime(new Date());
     sp = new SessionsPage(page);
     await sp.goto();
   });
 
   test("sessions load and display", async () => {
     await expect(sp.sessionItems).toHaveCount(TOTAL_SESSIONS);
-  });
-
-  test("session count header is visible", async () => {
-    await expect(sp.sessionListHeader).toBeVisible();
-    await expect(sp.sessionListHeader).toContainText("sessions");
   });
 
   test("clicking a session marks it active", async () => {
@@ -64,10 +129,11 @@ test.describe("Session list", () => {
       .toBeVisible({ timeout: 5_000 })
       .then(() => true)
       .catch(() => false);
-    expect(hasMessages || process.env.AGENTSVIEW_E2E_BACKEND === "duckdb").toBe(true);
+    expect(hasMessages).toBe(true);
     await expect(sessionWithMessages).toHaveClass(/active/);
+    await expect(sp.sessionItems).toHaveCount(TOTAL_SESSIONS);
 
-    await sessionWithMessages.focus();
+    await sessionWithMessages.locator(".session-info-link").focus();
     const activeSessionBefore = await sessionWithMessages.getAttribute("data-session-id");
     await page.keyboard.press("ArrowDown");
     await expect(page.locator('.session-item[aria-current="page"]')).not.toHaveAttribute(
@@ -165,6 +231,7 @@ test.describe("Session list", () => {
       .click();
     await page.getByRole("switch", { name: "Link date ranges across pages" }).check();
 
+    await page.goto("about:blank");
     const requestPromise = page.waitForRequest((request) =>
       new URL(request.url()).pathname.endsWith("/api/v1/sessions/sidebar-index"),
     );
@@ -182,6 +249,8 @@ test.describe("Session list", () => {
     expect(sessionId).toBeTruthy();
     await page.clock.setFixedTime(new Date("2026-07-10T12:00:00"));
 
+    // Unload the previous page so its live refresh cannot satisfy this listener.
+    await page.goto("about:blank");
     const requestPromise = page.waitForRequest((request) =>
       new URL(request.url()).pathname.endsWith("/api/v1/sessions/sidebar-index"),
     );

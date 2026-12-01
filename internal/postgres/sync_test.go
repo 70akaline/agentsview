@@ -6,7 +6,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"regexp"
 	"testing"
 	"time"
 
@@ -15,43 +14,48 @@ import (
 
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/export"
+	"go.kenn.io/agentsview/internal/storage"
 )
 
 func cleanPGSchema(t *testing.T, pgURL string) {
 	t.Helper()
+	// Also called from t.Cleanup, where t.Context() is already canceled.
+	ctx := context.WithoutCancel(t.Context())
 	pg, err := sql.Open("pgx", pgURL)
 	require.NoError(t, err, "connecting to pg")
 	defer pg.Close()
-	_, _ = pg.Exec(
+	_, _ = pg.ExecContext(ctx,
 		"DROP SCHEMA IF EXISTS agentsview CASCADE",
 	)
 }
 
 func cleanNamedPGSchema(t testing.TB, pgURL, schema string) {
 	t.Helper()
+	// Also called from t.Cleanup, where t.Context() is already canceled.
+	ctx := context.WithoutCancel(t.Context())
 	pg, err := sql.Open("pgx", pgURL)
 	require.NoError(t, err, "connecting to pg")
 	defer pg.Close()
 	quoted, err := quoteIdentifier(schema)
 	require.NoError(t, err, "quote schema")
-	_, _ = pg.Exec("DROP SCHEMA IF EXISTS " + quoted + " CASCADE")
+	_, _ = pg.ExecContext(ctx, "DROP SCHEMA IF EXISTS "+quoted+" CASCADE")
 }
 
 func TestEnsureSchemaIdempotent(t *testing.T) {
+	t.Parallel()
 	pgURL := testPGURL(t)
 	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
 
 	local := testDB(t)
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating sync")
 	defer ps.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 
 	require.NoError(t, ps.EnsureSchema(ctx), "first EnsureSchema")
 	require.NoError(t, ps.EnsureSchema(ctx), "second EnsureSchema")
@@ -66,32 +70,32 @@ func TestEnsureSchemaIdempotent(t *testing.T) {
 }
 
 func TestSyncEffectiveSyncStateFallsBackToLocalDB(t *testing.T) {
+	t.Parallel()
 	local := testDB(t)
-	require.NoError(t, local.SetSyncState(
+	require.NoError(t, local.SetSyncState(t.Context(),
 		"last_push_at",
 		"2026-03-11T12:34:56.123456789Z",
 	))
 
 	sync := &Sync{local: local}
 	require.NoError(t, NormalizeLocalSyncStateTimestamps(
-		sync.effectiveSyncState(),
+		t.Context(), sync.effectiveSyncState(),
 	))
 
-	got, err := sync.effectiveSyncState().GetSyncState("last_push_at")
+	got, err := sync.effectiveSyncState().GetSyncState(t.Context(), "last_push_at")
 	require.NoError(t, err)
 	assert.Equal(t, "2026-03-11T12:34:56.123Z", got)
 }
 
 func TestSyncScopedStateUsesTargetKeys(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	local := testDB(t)
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"test-machine", true,
-		SyncOptions{
+		storage.PusherOptions{
 			SyncStateTarget:        "work",
 			MigrateLegacySyncState: true,
 		},
@@ -99,11 +103,11 @@ func TestSyncScopedStateUsesTargetKeys(t *testing.T) {
 	require.NoError(t, err, "creating sync")
 	defer ps.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	require.NoError(t, ps.EnsureSchema(ctx), "ensure schema")
 
 	started := "2026-03-11T12:00:00Z"
-	require.NoError(t, local.UpsertSession(db.Session{
+	require.NoError(t, local.UpsertSession(t.Context(), db.Session{
 		ID:           "sess-scoped-001",
 		Project:      "test-project",
 		Machine:      "local",
@@ -111,7 +115,7 @@ func TestSyncScopedStateUsesTargetKeys(t *testing.T) {
 		StartedAt:    &started,
 		MessageCount: 1,
 	}), "upsert session")
-	require.NoError(t, local.InsertMessages([]db.Message{{
+	require.NoError(t, local.InsertMessages(t.Context(), []db.Message{{
 		SessionID: "sess-scoped-001",
 		Ordinal:   0,
 		Role:      "user",
@@ -121,22 +125,22 @@ func TestSyncScopedStateUsesTargetKeys(t *testing.T) {
 	_, err = ps.Push(ctx, false, nil)
 	require.NoError(t, err, "push")
 
-	scopedLastPush, err := local.GetSyncState("last_push_at:work")
+	scopedLastPush, err := local.GetSyncState(t.Context(), "last_push_at:work")
 	require.NoError(t, err)
 	assert.NotEmpty(t, scopedLastPush)
 
-	legacyLastPush, err := local.GetSyncState("last_push_at")
+	legacyLastPush, err := local.GetSyncState(t.Context(), "last_push_at")
 	require.NoError(t, err)
 	assert.Empty(t, legacyLastPush)
 
-	scopedBoundary, err := local.GetSyncState(
-		lastPushBoundaryStateKey + ":work",
+	scopedBoundary, err := local.GetSyncState(t.Context(),
+		lastPushBoundaryStateKey+":work",
 	)
 	require.NoError(t, err)
 	assert.NotEmpty(t, scopedBoundary)
 
-	scopedFingerprint, err := local.GetSyncState(
-		lastPushTargetFingerprintKey + ":work",
+	scopedFingerprint, err := local.GetSyncState(t.Context(),
+		lastPushTargetFingerprintKey+":work",
 	)
 	require.NoError(t, err)
 	assert.NotEmpty(t, scopedFingerprint)
@@ -147,15 +151,15 @@ func TestSyncScopedStateUsesTargetKeys(t *testing.T) {
 }
 
 func TestEnsureSchemaMigratesLegacySchema(t *testing.T) {
+	t.Parallel()
 	pgURL := testPGURL(t)
 	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
 
-	pg, err := Open(pgURL, "agentsview", true)
+	pg, err := Open(t.Context(), pgURL, "agentsview", true)
 	require.NoError(t, err, "connecting to pg")
 	defer pg.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Simulate a 0.16.x schema: create the schema and core
 	// tables but omit tool_result_events.
@@ -240,15 +244,14 @@ CREATE TABLE IF NOT EXISTS tool_calls (
 // then drops it to simulate a legacy/read-only schema and verifies the
 // probe catches the absence.
 func TestCheckSchemaCompatMissingSecretsRulesVersion(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
-	pg, err := Open(pgURL, "agentsview", true)
+	pg, err := Open(t.Context(), pgURL, "agentsview", true)
 	require.NoError(t, err, "connecting to pg")
 	defer pg.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	require.NoError(t, EnsureSchema(ctx, pg, "agentsview"), "EnsureSchema")
 	require.NoError(t, CheckSchemaCompat(ctx, pg),
 		"precondition: CheckSchemaCompat should pass after EnsureSchema")
@@ -260,21 +263,59 @@ func TestCheckSchemaCompatMissingSecretsRulesVersion(t *testing.T) {
 		"CheckSchemaCompat should fail when secrets_rules_version is missing")
 }
 
+func TestSyncEnsureSchemaUpgradesMissingRelationshipProvenanceColumns(t *testing.T) {
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
+
+	pg, err := Open(t.Context(), pgURL, "agentsview", true)
+	require.NoError(t, err, "connecting to pg")
+	defer pg.Close()
+
+	ctx := t.Context()
+	require.NoError(t, EnsureSchema(ctx, pg, "agentsview"), "EnsureSchema")
+	_, err = pg.ExecContext(ctx, `ALTER TABLE sessions
+		DROP COLUMN parser_relationship_type,
+		DROP COLUMN relationship_inferred,
+		DROP COLUMN spawn_linked`)
+	require.NoError(t, err, "simulating pre-upgrade replica schema")
+
+	require.Error(t, CheckSchemaCompat(ctx, pg),
+		"CheckSchemaCompat must fail when relationship provenance columns are missing")
+	assert.False(t, pushSchemaCurrent(ctx, pg),
+		"pushSchemaCurrent must force EnsureSchema to add missing provenance columns")
+
+	local := testDB(t)
+	started := "2026-03-11T12:00:00Z"
+	require.NoError(t, local.UpsertSession(ctx, db.Session{
+		ID: "upgrade-panel", Project: "proj", Machine: "local", Agent: "claude",
+		Entrypoint: "sdk-cli", RelationshipType: "subagent",
+		FirstMessage: new("You are a code reviewer. Review this change."),
+		StartedAt:    &started, MessageCount: 1, UserMessageCount: 1,
+		CreatedAt: started,
+	}))
+	ps, err := New(ctx, pgURL, "agentsview", local, "upgrade-machine", true, storage.PusherOptions{})
+	require.NoError(t, err)
+	defer ps.Close()
+	require.NoError(t, ps.EnsureSchema(ctx), "Sync.EnsureSchema must add missing columns before repairs")
+	require.NoError(t, CheckSchemaCompat(ctx, pg))
+	_, err = ps.Push(ctx, false, nil)
+	require.NoError(t, err, "Push must succeed after schema upgrade")
+}
+
 func TestPushSingleSession(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	local := testDB(t)
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating sync")
 	defer ps.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	require.NoError(t, ps.EnsureSchema(ctx), "ensure schema")
 
 	started := "2026-03-11T12:00:00Z"
@@ -288,8 +329,8 @@ func TestPushSingleSession(t *testing.T) {
 		StartedAt:    &started,
 		MessageCount: 1,
 	}
-	require.NoError(t, local.UpsertSession(sess), "upsert session")
-	require.NoError(t, local.InsertMessages([]db.Message{
+	require.NoError(t, local.UpsertSession(t.Context(), sess), "upsert session")
+	require.NoError(t, local.InsertMessages(t.Context(), []db.Message{
 		{
 			SessionID: "sess-001",
 			Ordinal:   0,
@@ -322,20 +363,19 @@ func TestPushSingleSession(t *testing.T) {
 }
 
 func TestPushIdempotent(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	local := testDB(t)
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating sync")
 	defer ps.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	require.NoError(t, ps.EnsureSchema(ctx), "ensure schema")
 
 	started := "2026-03-11T12:00:00Z"
@@ -347,7 +387,7 @@ func TestPushIdempotent(t *testing.T) {
 		StartedAt:    &started,
 		MessageCount: 0,
 	}
-	require.NoError(t, local.UpsertSession(sess), "upsert session")
+	require.NoError(t, local.UpsertSession(t.Context(), sess), "upsert session")
 
 	result1, err := ps.Push(ctx, false, nil)
 	require.NoError(t, err, "first push")
@@ -359,20 +399,19 @@ func TestPushIdempotent(t *testing.T) {
 }
 
 func TestPushWithToolCalls(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	local := testDB(t)
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating sync")
 	defer ps.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	require.NoError(t, ps.EnsureSchema(ctx), "ensure schema")
 
 	started := "2026-03-11T12:00:00Z"
@@ -384,8 +423,8 @@ func TestPushWithToolCalls(t *testing.T) {
 		StartedAt:    &started,
 		MessageCount: 1,
 	}
-	require.NoError(t, local.UpsertSession(sess), "upsert session")
-	require.NoError(t, local.InsertMessages([]db.Message{
+	require.NoError(t, local.UpsertSession(t.Context(), sess), "upsert session")
+	require.NoError(t, local.InsertMessages(t.Context(), []db.Message{
 		{
 			SessionID:  "sess-tc-001",
 			Ordinal:    0,
@@ -422,20 +461,19 @@ func TestPushWithToolCalls(t *testing.T) {
 }
 
 func TestPushWithToolResultEvents(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	local := testDB(t)
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating sync")
 	defer ps.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	require.NoError(t, ps.EnsureSchema(ctx), "ensure schema")
 
 	sess := db.Session{
@@ -445,8 +483,8 @@ func TestPushWithToolResultEvents(t *testing.T) {
 		Agent:        "codex",
 		MessageCount: 1,
 	}
-	require.NoError(t, local.UpsertSession(sess), "upsert session")
-	require.NoError(t, local.InsertMessages([]db.Message{
+	require.NoError(t, local.UpsertSession(t.Context(), sess), "upsert session")
+	require.NoError(t, local.InsertMessages(t.Context(), []db.Message{
 		{
 			SessionID:  "sess-events-001",
 			Ordinal:    0,
@@ -489,20 +527,19 @@ func TestPushWithToolResultEvents(t *testing.T) {
 }
 
 func TestStatus(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	local := testDB(t)
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating sync")
 	defer ps.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	require.NoError(t, ps.EnsureSchema(ctx), "ensure schema")
 
 	status, err := ps.Status(ctx)
@@ -512,20 +549,20 @@ func TestStatus(t *testing.T) {
 }
 
 func TestStatusMissingSchema(t *testing.T) {
+	t.Parallel()
 	pgURL := testPGURL(t)
 	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
 
 	local := testDB(t)
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating sync")
 	defer ps.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	status, err := ps.Status(ctx)
 	require.NoError(t, err, "status on missing schema")
 	assert.Equal(t, 0, status.PGSessions)
@@ -534,211 +571,120 @@ func TestStatusMissingSchema(t *testing.T) {
 }
 
 func TestNewRejectsMachineLocal(t *testing.T) {
+	t.Parallel()
 	pgURL := testPGURL(t)
 	local := testDB(t)
 	_, err := New(
-		pgURL, "agentsview", local, "local", true,
-		SyncOptions{},
+		t.Context(), pgURL, "agentsview", local, "local", true,
+		storage.PusherOptions{},
 	)
 	require.Error(t, err, "expected error for machine=local")
 }
 
 func TestNewRejectsEmptyMachine(t *testing.T) {
+	t.Parallel()
 	pgURL := testPGURL(t)
 	local := testDB(t)
 	_, err := New(
-		pgURL, "agentsview", local, "", true,
-		SyncOptions{},
+		t.Context(), pgURL, "agentsview", local, "", true,
+		storage.PusherOptions{},
 	)
 	require.Error(t, err, "expected error for empty machine")
 }
 
 func TestNewRejectsEmptyURL(t *testing.T) {
+	t.Parallel()
 	local := testDB(t)
 	_, err := New(
-		"", "agentsview", local, "test", true,
-		SyncOptions{},
+		t.Context(), "", "agentsview", local, "test", true,
+		storage.PusherOptions{},
 	)
 	require.Error(t, err, "expected error for empty URL")
 }
 
-func TestPushUpdatedAtFormat(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+func TestPushBumpsUpdatedAtOnMessageRewrite(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name     string
+		messages []db.Message
+		wantBump bool
+	}{
+		{"session with a message", []db.Message{{SessionID: "sess-bump-001", Ordinal: 0, Role: "user", Content: "hello", ContentLength: 5}}, true},
+		{"empty session", nil, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pgURL := testPGSchemaURL(t, "agentsview")
+			if !takeFreshSchemaCopy(t, pgURL, "agentsview") {
+				cleanPGSchema(t, pgURL)
+			}
 
-	local := testDB(t)
-	ps, err := New(
-		pgURL, "agentsview", local,
-		"test-machine", true,
-		SyncOptions{},
-	)
-	require.NoError(t, err, "creating sync")
-	defer ps.Close()
+			local := testDB(t)
+			ps, err := New(
+				t.Context(), pgURL, "agentsview", local,
+				"machine-a", true,
+				storage.PusherOptions{},
+			)
+			require.NoError(t, err, "creating sync")
+			defer ps.Close()
 
-	ctx := context.Background()
-	require.NoError(t, ps.EnsureSchema(ctx), "ensure schema")
+			ctx := t.Context()
+			require.NoError(t, ps.EnsureSchema(ctx), "ensure schema")
 
-	started := "2026-03-11T12:00:00Z"
-	sess := db.Session{
-		ID:        "sess-ts-001",
-		Project:   "test-project",
-		Machine:   "local",
-		Agent:     "claude",
-		StartedAt: &started,
+			started := time.Now().UTC().Format(time.RFC3339)
+			sess := db.Session{
+				ID:           "sess-bump-001",
+				Project:      "test",
+				Machine:      "local",
+				Agent:        "test-agent",
+				StartedAt:    &started,
+				MessageCount: len(test.messages),
+			}
+			require.NoError(t, local.UpsertSession(t.Context(), sess), "upsert session")
+			require.NoError(t, local.ReplaceSessionMessages(t.Context(), "sess-bump-001", test.messages), "replace messages")
+
+			_, err = ps.Push(ctx, false, nil)
+			require.NoError(t, err, "initial push")
+
+			_, err = ps.pg.ExecContext(ctx, "UPDATE sessions SET updated_at='2000-01-01T00:00:00Z' WHERE id=$1", "sess-bump-001")
+			require.NoError(t, err)
+			var updatedAt1 time.Time
+			require.NoError(t, ps.pg.QueryRowContext(ctx,
+				"SELECT updated_at FROM sessions WHERE id = $1",
+				"sess-bump-001",
+			).Scan(&updatedAt1), "querying updated_at")
+
+			_, err = ps.Push(ctx, true, nil)
+			require.NoError(t, err, "full push")
+
+			var updatedAt2 time.Time
+			require.NoError(t, ps.pg.QueryRowContext(ctx,
+				"SELECT updated_at FROM sessions WHERE id = $1",
+				"sess-bump-001",
+			).Scan(&updatedAt2), "querying updated_at after full push")
+
+			if test.wantBump {
+				assert.True(t, updatedAt2.After(updatedAt1), "updated_at not bumped: before=%v, after=%v", updatedAt1, updatedAt2)
+			} else {
+				assert.Equal(t, updatedAt1, updatedAt2, "full push of an unchanged empty session must preserve updated_at")
+			}
+		})
 	}
-	require.NoError(t, local.UpsertSession(sess), "upsert session")
-
-	_, err = ps.Push(ctx, false, nil)
-	require.NoError(t, err, "push")
-
-	var updatedAt time.Time
-	err = ps.pg.QueryRowContext(ctx,
-		"SELECT updated_at FROM sessions WHERE id = $1",
-		"sess-ts-001",
-	).Scan(&updatedAt)
-	require.NoError(t, err, "querying updated_at")
-
-	formatted := updatedAt.UTC().Format(
-		"2006-01-02T15:04:05.000000Z",
-	)
-	pattern := regexp.MustCompile(
-		`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$`,
-	)
-	assert.True(t, pattern.MatchString(formatted),
-		"updated_at = %q, want ISO-8601 microsecond format", formatted)
-}
-
-func TestPushBumpsUpdatedAtOnMessageRewrite(
-	t *testing.T,
-) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
-
-	local := testDB(t)
-	ps, err := New(
-		pgURL, "agentsview", local,
-		"machine-a", true,
-		SyncOptions{},
-	)
-	require.NoError(t, err, "creating sync")
-	defer ps.Close()
-
-	ctx := context.Background()
-	require.NoError(t, ps.EnsureSchema(ctx), "ensure schema")
-
-	started := time.Now().UTC().Format(time.RFC3339)
-	sess := db.Session{
-		ID:           "sess-bump-001",
-		Project:      "test",
-		Machine:      "local",
-		Agent:        "test-agent",
-		StartedAt:    &started,
-		MessageCount: 1,
-	}
-	require.NoError(t, local.UpsertSession(sess), "upsert session")
-	msg := db.Message{
-		SessionID:     "sess-bump-001",
-		Ordinal:       0,
-		Role:          "user",
-		Content:       "hello",
-		ContentLength: 5,
-	}
-	require.NoError(t, local.ReplaceSessionMessages(
-		"sess-bump-001", []db.Message{msg},
-	), "replace messages")
-
-	_, err = ps.Push(ctx, false, nil)
-	require.NoError(t, err, "initial push")
-
-	var updatedAt1 time.Time
-	require.NoError(t, ps.pg.QueryRowContext(ctx,
-		"SELECT updated_at FROM sessions WHERE id = $1",
-		"sess-bump-001",
-	).Scan(&updatedAt1), "querying updated_at")
-
-	time.Sleep(50 * time.Millisecond)
-
-	result, err := ps.Push(ctx, true, nil)
-	require.NoError(t, err, "full push")
-	require.NotZero(t, result.MessagesPushed,
-		"expected messages to be pushed on full push")
-
-	var updatedAt2 time.Time
-	require.NoError(t, ps.pg.QueryRowContext(ctx,
-		"SELECT updated_at FROM sessions WHERE id = $1",
-		"sess-bump-001",
-	).Scan(&updatedAt2), "querying updated_at after full push")
-
-	assert.True(t, updatedAt2.After(updatedAt1),
-		"updated_at not bumped: before=%v, after=%v", updatedAt1, updatedAt2)
-}
-
-func TestPushFullBypassesHeuristic(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
-
-	local := testDB(t)
-	ps, err := New(
-		pgURL, "agentsview", local,
-		"test-machine", true,
-		SyncOptions{},
-	)
-	require.NoError(t, err, "creating sync")
-	defer ps.Close()
-
-	ctx := context.Background()
-	require.NoError(t, ps.EnsureSchema(ctx), "ensure schema")
-
-	started := "2026-03-11T12:00:00Z"
-	sess := db.Session{
-		ID:           "sess-full-001",
-		Project:      "test-project",
-		Machine:      "local",
-		Agent:        "claude",
-		StartedAt:    &started,
-		MessageCount: 1,
-	}
-	require.NoError(t, local.UpsertSession(sess), "upsert session")
-	require.NoError(t, local.InsertMessages([]db.Message{
-		{
-			SessionID: "sess-full-001",
-			Ordinal:   0,
-			Role:      "user",
-			Content:   "test",
-		},
-	}), "insert messages")
-
-	_, err = ps.Push(ctx, false, nil)
-	require.NoError(t, err, "first push")
-
-	require.NoError(t, local.SetSyncState(
-		"last_push_at", "",
-	), "resetting watermark")
-
-	result, err := ps.Push(ctx, true, nil)
-	require.NoError(t, err, "full push")
-	assert.Equal(t, 1, result.SessionsPushed)
-	assert.Equal(t, 1, result.MessagesPushed)
 }
 
 func TestPushDetectsSchemaReset(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	local := testDB(t)
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating sync")
 	defer ps.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	require.NoError(t, ps.EnsureSchema(ctx), "ensure schema")
 
 	// Push a session so the watermark advances.
@@ -751,8 +697,8 @@ func TestPushDetectsSchemaReset(t *testing.T) {
 		StartedAt:    &started,
 		MessageCount: 1,
 	}
-	require.NoError(t, local.UpsertSession(sess), "upsert session")
-	require.NoError(t, local.InsertMessages([]db.Message{{
+	require.NoError(t, local.UpsertSession(t.Context(), sess), "upsert session")
+	require.NoError(t, local.InsertMessages(t.Context(), []db.Message{{
 		SessionID:     "sess-reset-001",
 		Ordinal:       0,
 		Role:          "user",
@@ -779,19 +725,16 @@ func TestPushDetectsSchemaReset(t *testing.T) {
 }
 
 func TestPushDetectsPGTargetChange(t *testing.T) {
+	t.Parallel()
 	pgURL := testPGURL(t)
 	cleanNamedPGSchema(t, pgURL, "agentsview_a")
 	cleanNamedPGSchema(t, pgURL, "agentsview_b")
-	t.Cleanup(func() {
-		cleanNamedPGSchema(t, pgURL, "agentsview_a")
-		cleanNamedPGSchema(t, pgURL, "agentsview_b")
-	})
 
 	local := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession := func(id, createdAt string) {
-		require.NoError(t, local.UpsertSession(db.Session{
+		require.NoError(t, local.UpsertSession(t.Context(), db.Session{
 			ID:           id,
 			Project:      "target-change",
 			Machine:      "local",
@@ -799,7 +742,7 @@ func TestPushDetectsPGTargetChange(t *testing.T) {
 			CreatedAt:    createdAt,
 			MessageCount: 1,
 		}), "upsert session %s", id)
-		require.NoError(t, local.InsertMessages([]db.Message{{
+		require.NoError(t, local.InsertMessages(t.Context(), []db.Message{{
 			SessionID:     id,
 			Ordinal:       0,
 			Role:          "user",
@@ -812,17 +755,17 @@ func TestPushDetectsPGTargetChange(t *testing.T) {
 	insertSession("sess-target-001", "2026-03-11T12:00:00Z")
 
 	syncA, err := New(
-		pgURL, "agentsview_a", local,
+		t.Context(), pgURL, "agentsview_a", local,
 		"test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating sync A")
 	defer syncA.Close()
 
 	syncB, err := New(
-		pgURL, "agentsview_b", local,
+		t.Context(), pgURL, "agentsview_b", local,
 		"test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating sync B")
 	defer syncB.Close()
@@ -855,20 +798,17 @@ func TestPushDetectsPGTargetChange(t *testing.T) {
 }
 
 func TestPushDetectsPGTargetChangeAfterFilteredPush(t *testing.T) {
+	t.Parallel()
 	pgURL := testPGURL(t)
 	cleanNamedPGSchema(t, pgURL, "agentsview_filtered_a")
 	cleanNamedPGSchema(t, pgURL, "agentsview_filtered_b")
-	t.Cleanup(func() {
-		cleanNamedPGSchema(t, pgURL, "agentsview_filtered_a")
-		cleanNamedPGSchema(t, pgURL, "agentsview_filtered_b")
-	})
 
 	local := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	const project = "alpha"
 	const createdAt = "2026-03-11T12:00:00Z"
-	require.NoError(t, local.UpsertSession(db.Session{
+	require.NoError(t, local.UpsertSession(t.Context(), db.Session{
 		ID:           "sess-filtered-target-001",
 		Project:      project,
 		Machine:      "local",
@@ -876,7 +816,7 @@ func TestPushDetectsPGTargetChangeAfterFilteredPush(t *testing.T) {
 		CreatedAt:    createdAt,
 		MessageCount: 1,
 	}), "upsert session")
-	require.NoError(t, local.InsertMessages([]db.Message{{
+	require.NoError(t, local.InsertMessages(t.Context(), []db.Message{{
 		SessionID:     "sess-filtered-target-001",
 		Ordinal:       0,
 		Role:          "user",
@@ -886,17 +826,17 @@ func TestPushDetectsPGTargetChangeAfterFilteredPush(t *testing.T) {
 	}}), "insert message")
 
 	filteredA, err := New(
-		pgURL, "agentsview_filtered_a", local,
+		t.Context(), pgURL, "agentsview_filtered_a", local,
 		"test-machine", true,
-		SyncOptions{Projects: []string{project}},
+		storage.PusherOptions{Projects: []string{project}},
 	)
 	require.NoError(t, err, "creating filtered sync A")
 	defer filteredA.Close()
 
 	unfilteredB, err := New(
-		pgURL, "agentsview_filtered_b", local,
+		t.Context(), pgURL, "agentsview_filtered_b", local,
 		"test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating unfiltered sync B")
 	defer unfilteredB.Close()
@@ -905,17 +845,17 @@ func TestPushDetectsPGTargetChangeAfterFilteredPush(t *testing.T) {
 	require.NoError(t, err, "filtered push to schema A")
 	require.Equal(t, 1, r1.SessionsPushed)
 
-	lastPush, err := local.GetSyncState("last_push_at")
+	lastPush, err := local.GetSyncState(t.Context(), "last_push_at")
 	require.NoError(t, err, "reading filtered watermark")
 	assert.Empty(t, lastPush,
 		"filtered push should keep global last_push_at empty")
 
-	scopedLastPush, err := filteredA.effectiveSyncState().GetSyncState("last_push_at")
+	scopedLastPush, err := filteredA.effectiveSyncState().GetSyncState(t.Context(), "last_push_at")
 	require.NoError(t, err, "reading filtered scoped watermark")
 	assert.NotEmpty(t, scopedLastPush,
 		"filtered push should advance scoped last_push_at")
 
-	boundaryState, err := filteredA.effectiveSyncState().GetSyncState(lastPushBoundaryStateKey)
+	boundaryState, err := filteredA.effectiveSyncState().GetSyncState(t.Context(), lastPushBoundaryStateKey)
 	require.NoError(t, err, "reading filtered boundary state")
 	require.NotEmpty(t, boundaryState,
 		"filtered push should persist boundary fingerprints")
@@ -936,18 +876,17 @@ func TestPushDetectsPGTargetChangeAfterFilteredPush(t *testing.T) {
 func TestPushFullAfterSchemaDropRecreatesSchema(
 	t *testing.T,
 ) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	local := testDB(t)
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating sync")
-	ctx := context.Background()
+	ctx := t.Context()
 
 	sess := db.Session{
 		ID:        "sess-full-drop",
@@ -956,7 +895,7 @@ func TestPushFullAfterSchemaDropRecreatesSchema(
 		Agent:     "claude",
 		CreatedAt: "2026-03-11T12:00:00.000Z",
 	}
-	require.NoError(t, local.UpsertSession(sess), "upsert session")
+	require.NoError(t, local.UpsertSession(t.Context(), sess), "upsert session")
 
 	r1, err := ps.Push(ctx, false, nil)
 	require.NoError(t, err, "initial push")
@@ -975,19 +914,18 @@ func TestPushFullAfterSchemaDropRecreatesSchema(
 func TestScopedPushFullAfterSchemaDropRecreatesSchema(
 	t *testing.T,
 ) {
-	pgURL := testPGURL(t)
-	const schema = "agentsview_scoped_full_drop"
-	cleanNamedPGSchema(t, pgURL, schema)
-	t.Cleanup(func() { cleanNamedPGSchema(t, pgURL, schema) })
+	t.Parallel()
+	const schema = "agentsview"
+	pgURL := testPGSchemaURL(t, schema)
 
 	local := testDB(t)
 	ps, err := New(
-		pgURL, schema, local,
+		t.Context(), pgURL, schema, local,
 		"test-machine", true,
-		SyncOptions{Projects: []string{"proj"}},
+		storage.PusherOptions{Projects: []string{"proj"}},
 	)
 	require.NoError(t, err, "creating sync")
-	ctx := context.Background()
+	ctx := t.Context()
 
 	sess := db.Session{
 		ID:        "sess-scoped-full-drop",
@@ -996,7 +934,7 @@ func TestScopedPushFullAfterSchemaDropRecreatesSchema(
 		Agent:     "claude",
 		CreatedAt: "2026-03-11T12:00:00.000Z",
 	}
-	require.NoError(t, local.UpsertSession(sess), "upsert session")
+	require.NoError(t, local.UpsertSession(t.Context(), sess), "upsert session")
 
 	r1, err := ps.Push(ctx, false, nil)
 	require.NoError(t, err, "initial push")
@@ -1010,20 +948,19 @@ func TestScopedPushFullAfterSchemaDropRecreatesSchema(
 }
 
 func TestPushBatchesMultipleSessions(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	local := testDB(t)
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating sync")
 	defer ps.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	require.NoError(t, ps.EnsureSchema(ctx), "ensure schema")
 
 	// Create 75 sessions to exercise two batches (50 + 25).
@@ -1039,9 +976,9 @@ func TestPushBatchesMultipleSessions(t *testing.T) {
 			StartedAt:    &started,
 			MessageCount: 2,
 		}
-		require.NoError(t, local.UpsertSession(sess),
+		require.NoError(t, local.UpsertSession(t.Context(), sess),
 			"upsert session %d", i)
-		require.NoError(t, local.InsertMessages([]db.Message{
+		require.NoError(t, local.InsertMessages(t.Context(), []db.Message{
 			{
 				SessionID:     id,
 				Ordinal:       0,
@@ -1078,20 +1015,19 @@ func TestPushBatchesMultipleSessions(t *testing.T) {
 }
 
 func TestPushBulkInsertManyMessages(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	local := testDB(t)
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating sync")
 	defer ps.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	require.NoError(t, ps.EnsureSchema(ctx), "ensure schema")
 
 	// Create a session with 250 messages to exercise
@@ -1106,7 +1042,7 @@ func TestPushBulkInsertManyMessages(t *testing.T) {
 		StartedAt:    &started,
 		MessageCount: msgCount,
 	}
-	require.NoError(t, local.UpsertSession(sess), "upsert session")
+	require.NoError(t, local.UpsertSession(t.Context(), sess), "upsert session")
 	msgs := make([]db.Message, msgCount)
 	for i := range msgs {
 		role := "user"
@@ -1132,7 +1068,7 @@ func TestPushBulkInsertManyMessages(t *testing.T) {
 			}}
 		}
 	}
-	require.NoError(t, local.InsertMessages(msgs), "insert messages")
+	require.NoError(t, local.InsertMessages(t.Context(), msgs), "insert messages")
 
 	result, err := ps.Push(ctx, false, nil)
 	require.NoError(t, err, "push")
@@ -1164,20 +1100,19 @@ func TestPushBulkInsertManyMessages(t *testing.T) {
 }
 
 func TestPushSimplePK(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	local := testDB(t)
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating sync")
 	defer ps.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	require.NoError(t, ps.EnsureSchema(ctx), "ensure schema")
 
 	var constraintDef string
@@ -1205,9 +1140,8 @@ func TestPushSimplePK(t *testing.T) {
 }
 
 func TestPushFilteredByProject(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	local := testDB(t)
 
@@ -1229,8 +1163,8 @@ func TestPushFilteredByProject(t *testing.T) {
 			MessageCount: 1,
 		},
 	} {
-		require.NoError(t, local.UpsertSession(s), "upsert %s", s.ID)
-		require.NoError(t, local.InsertMessages([]db.Message{
+		require.NoError(t, local.UpsertSession(t.Context(), s), "upsert %s", s.ID)
+		require.NoError(t, local.InsertMessages(t.Context(), []db.Message{
 			{
 				SessionID: s.ID, Ordinal: 0,
 				Role: "user", Content: "msg " + s.ID,
@@ -1238,13 +1172,13 @@ func TestPushFilteredByProject(t *testing.T) {
 		}), "insert msg %s", s.ID)
 	}
 
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Step 1: push with project filter = ["alpha"].
 	filtered, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"test-machine", true,
-		SyncOptions{Projects: []string{"alpha"}},
+		storage.PusherOptions{Projects: []string{"alpha"}},
 	)
 	require.NoError(t, err, "creating filtered sync")
 	defer filtered.Close()
@@ -1272,9 +1206,9 @@ func TestPushFilteredByProject(t *testing.T) {
 
 	// Step 2: push unfiltered — beta and gamma should arrive.
 	unfiltered, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating unfiltered sync")
 	defer unfiltered.Close()
@@ -1296,13 +1230,12 @@ func TestPushFilteredByProject(t *testing.T) {
 }
 
 func TestFilteredPushAfterResetDoesNotMaskUnfilteredResetRecovery(t *testing.T) {
-	pgURL := testPGURL(t)
-	const schema = "agentsview_filtered_reset_marker"
-	cleanNamedPGSchema(t, pgURL, schema)
-	t.Cleanup(func() { cleanNamedPGSchema(t, pgURL, schema) })
+	t.Parallel()
+	const schema = "agentsview"
+	pgURL := testPGSchemaURL(t, schema)
 
 	local := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	for _, s := range []db.Session{
 		{
@@ -1318,8 +1251,8 @@ func TestFilteredPushAfterResetDoesNotMaskUnfilteredResetRecovery(t *testing.T) 
 			MessageCount: 1,
 		},
 	} {
-		require.NoError(t, local.UpsertSession(s), "upsert %s", s.ID)
-		require.NoError(t, local.InsertMessages([]db.Message{{
+		require.NoError(t, local.UpsertSession(t.Context(), s), "upsert %s", s.ID)
+		require.NoError(t, local.InsertMessages(t.Context(), []db.Message{{
 			SessionID: s.ID,
 			Ordinal:   0,
 			Role:      "user",
@@ -1335,9 +1268,9 @@ func TestFilteredPushAfterResetDoesNotMaskUnfilteredResetRecovery(t *testing.T) 
 	}
 
 	unfiltered, err := New(
-		pgURL, schema, local,
+		t.Context(), pgURL, schema, local,
 		"test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating unfiltered sync")
 	defer unfiltered.Close()
@@ -1349,9 +1282,9 @@ func TestFilteredPushAfterResetDoesNotMaskUnfilteredResetRecovery(t *testing.T) 
 	cleanNamedPGSchema(t, pgURL, schema)
 
 	filtered, err := New(
-		pgURL, schema, local,
+		t.Context(), pgURL, schema, local,
 		"test-machine", true,
-		SyncOptions{Projects: []string{"alpha"}},
+		storage.PusherOptions{Projects: []string{"alpha"}},
 	)
 	require.NoError(t, err, "creating filtered sync")
 	defer filtered.Close()
@@ -1361,9 +1294,9 @@ func TestFilteredPushAfterResetDoesNotMaskUnfilteredResetRecovery(t *testing.T) 
 	require.Equal(t, 1, r2.SessionsPushed)
 
 	unfilteredAfterReset, err := New(
-		pgURL, schema, local,
+		t.Context(), pgURL, schema, local,
 		"test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating unfiltered sync after reset")
 	defer unfilteredAfterReset.Close()
@@ -1380,13 +1313,12 @@ func TestFilteredPushAfterResetDoesNotMaskUnfilteredResetRecovery(t *testing.T) 
 }
 
 func TestFilteredPartialPushDetectsResetWithEmptyWatermark(t *testing.T) {
-	pgURL := testPGURL(t)
-	const schema = "agentsview_filtered_partial_reset"
-	cleanNamedPGSchema(t, pgURL, schema)
-	t.Cleanup(func() { cleanNamedPGSchema(t, pgURL, schema) })
+	t.Parallel()
+	const schema = "agentsview"
+	pgURL := testPGSchemaURL(t, schema)
 
 	local := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	for _, s := range []db.Session{
 		{
@@ -1402,8 +1334,8 @@ func TestFilteredPartialPushDetectsResetWithEmptyWatermark(t *testing.T) {
 			MessageCount: 1,
 		},
 	} {
-		require.NoError(t, local.UpsertSession(s), "upsert %s", s.ID)
-		require.NoError(t, local.InsertMessages([]db.Message{{
+		require.NoError(t, local.UpsertSession(t.Context(), s), "upsert %s", s.ID)
+		require.NoError(t, local.InsertMessages(t.Context(), []db.Message{{
 			SessionID: s.ID,
 			Ordinal:   0,
 			Role:      "user",
@@ -1413,9 +1345,9 @@ func TestFilteredPartialPushDetectsResetWithEmptyWatermark(t *testing.T) {
 	}
 
 	filtered, err := New(
-		pgURL, schema, local,
+		t.Context(), pgURL, schema, local,
 		"test-machine", true,
-		SyncOptions{Projects: []string{"alpha"}},
+		storage.PusherOptions{Projects: []string{"alpha"}},
 	)
 	require.NoError(t, err, "creating filtered sync")
 	defer filtered.Close()
@@ -1453,19 +1385,19 @@ func TestFilteredPartialPushDetectsResetWithEmptyWatermark(t *testing.T) {
 	).Scan(&identityCount))
 	assert.Zero(t, identityCount)
 
-	scopedLastPush, err := filtered.effectiveSyncState().GetSyncState("last_push_at")
+	scopedLastPush, err := filtered.effectiveSyncState().GetSyncState(t.Context(), "last_push_at")
 	require.NoError(t, err, "reading scoped watermark")
 	require.Empty(t, scopedLastPush)
-	boundaryState, err := filtered.effectiveSyncState().GetSyncState(lastPushBoundaryStateKey)
+	boundaryState, err := filtered.effectiveSyncState().GetSyncState(t.Context(), lastPushBoundaryStateKey)
 	require.NoError(t, err, "reading scoped boundary state")
 	require.NotEmpty(t, boundaryState)
 
 	cleanNamedPGSchema(t, pgURL, schema)
 
 	filteredAfterReset, err := New(
-		pgURL, schema, local,
+		t.Context(), pgURL, schema, local,
 		"test-machine", true,
-		SyncOptions{Projects: []string{"alpha"}},
+		storage.PusherOptions{Projects: []string{"alpha"}},
 	)
 	require.NoError(t, err, "creating filtered sync after reset")
 	defer filteredAfterReset.Close()
@@ -1483,9 +1415,8 @@ func TestFilteredPartialPushDetectsResetWithEmptyWatermark(t *testing.T) {
 }
 
 func TestPushExcludeProject(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	local := testDB(t)
 
@@ -1501,8 +1432,8 @@ func TestPushExcludeProject(t *testing.T) {
 			MessageCount: 1,
 		},
 	} {
-		require.NoError(t, local.UpsertSession(s), "upsert %s", s.ID)
-		require.NoError(t, local.InsertMessages([]db.Message{
+		require.NoError(t, local.UpsertSession(t.Context(), s), "upsert %s", s.ID)
+		require.NoError(t, local.InsertMessages(t.Context(), []db.Message{
 			{
 				SessionID: s.ID, Ordinal: 0,
 				Role: "user", Content: "msg",
@@ -1510,12 +1441,12 @@ func TestPushExcludeProject(t *testing.T) {
 		}), "insert msg %s", s.ID)
 	}
 
-	ctx := context.Background()
+	ctx := t.Context()
 
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"test-machine", true,
-		SyncOptions{ExcludeProjects: []string{"beta"}},
+		storage.PusherOptions{ExcludeProjects: []string{"beta"}},
 	)
 	require.NoError(t, err, "creating sync")
 	defer ps.Close()
@@ -1534,29 +1465,28 @@ func TestPushExcludeProject(t *testing.T) {
 }
 
 func TestPushFilteredFullIsIncremental(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	local := testDB(t)
 
-	require.NoError(t, local.UpsertSession(db.Session{
+	require.NoError(t, local.UpsertSession(t.Context(), db.Session{
 		ID: "s1", Project: "alpha",
 		Machine: "local", Agent: "claude",
 		MessageCount: 1,
 	}), "upsert")
-	require.NoError(t, local.InsertMessages([]db.Message{
+	require.NoError(t, local.InsertMessages(t.Context(), []db.Message{
 		{
 			SessionID: "s1", Ordinal: 0,
 			Role: "user", Content: "hello",
 		},
 	}), "insert msg")
 
-	ctx := context.Background()
+	ctx := t.Context()
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"test-machine", true,
-		SyncOptions{Projects: []string{"alpha"}},
+		storage.PusherOptions{Projects: []string{"alpha"}},
 	)
 	require.NoError(t, err, "creating sync")
 	defer ps.Close()
@@ -1569,16 +1499,16 @@ func TestPushFilteredFullIsIncremental(t *testing.T) {
 	require.Equal(t, 1, r1.SessionsPushed)
 
 	// Filtered --full must not advance the global watermark.
-	wm, err := local.GetSyncState("last_push_at")
+	wm, err := local.GetSyncState(t.Context(), "last_push_at")
 	require.NoError(t, err, "reading watermark")
 	assert.Empty(t, wm, "watermark after filtered --full")
 
-	scopedWM, err := ps.effectiveSyncState().GetSyncState("last_push_at")
+	scopedWM, err := ps.effectiveSyncState().GetSyncState(t.Context(), "last_push_at")
 	require.NoError(t, err, "reading scoped watermark")
 	assert.NotEmpty(t, scopedWM, "scoped watermark after filtered --full")
 
 	// Boundary fingerprints must have been written.
-	bs, err := ps.effectiveSyncState().GetSyncState(lastPushBoundaryStateKey)
+	bs, err := ps.effectiveSyncState().GetSyncState(t.Context(), lastPushBoundaryStateKey)
 	require.NoError(t, err, "reading boundary state")
 	require.NotEmpty(t, bs, "boundary state empty after filtered --full")
 

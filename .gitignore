@@ -10,6 +10,7 @@
 node_modules/
 frontend/dist/
 frontend/src/lib/paraglide/
+frontend/.paraglide/
 frontend/test-results/
 test-results/
 frontend/playwright-report/
@@ -27,6 +28,9 @@ coverage.out
 
 # Air (live-reload dev server)
 /tmp/
+
+# Frontend scratch directory
+frontend/tmp/
 
 # OS files
 .DS_Store
@@ -63,9 +67,6 @@ docs/.env*.local
 .vercel
 .env*.local
 
-# SSH test key (extracted from Docker container)
-testdata/ssh/test_key
-
 # Local data
 /data/
 /sessions/
@@ -86,3 +87,7 @@ graphify-out/
 .kata.local.toml
 # roborev snapshots
 /.roborev/
+.env*
+
+# gotestsum JSON events and rerun reports written by CI test targets
+/gotestsum/

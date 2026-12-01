@@ -8,22 +8,31 @@ import (
 	"io"
 	"log"
 	"maps"
+	"net/http"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
-	"syscall"
+	stdsync "sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	_ "time/tzdata"
 
+	"github.com/cenkalti/backoff/v7"
+	"github.com/gofrs/flock"
 	"github.com/spf13/cobra"
+	"go.kenn.io/agentsview/internal/archivesource"
+	"go.kenn.io/agentsview/internal/codexcloud"
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
+	"go.kenn.io/agentsview/internal/insight"
 	"go.kenn.io/agentsview/internal/parser"
+	"go.kenn.io/agentsview/internal/poller"
+	"go.kenn.io/agentsview/internal/power"
+	"go.kenn.io/agentsview/internal/rawderive"
 	"go.kenn.io/agentsview/internal/recall/extract"
 	"go.kenn.io/agentsview/internal/remotesync"
 	"go.kenn.io/agentsview/internal/secrets"
@@ -31,22 +40,25 @@ import (
 	"go.kenn.io/agentsview/internal/signals"
 	"go.kenn.io/agentsview/internal/sync"
 	"go.kenn.io/agentsview/internal/telemetry"
+	"go.kenn.io/kit/atomicfile"
 )
 
 var (
 	version   = "dev"
 	commit    = "unknown"
 	buildDate = ""
+	// distribution names who ships this binary, set at link time: a package
+	// manager such as "homebrew", or "kenn" for official direct downloads.
+	// Empty for source builds.
+	distribution = ""
 )
 
 const (
 	periodicSyncInterval           = 15 * time.Minute
-	telemetryPingInterval          = 24 * time.Hour
+	telemetryDailyCheckInterval    = time.Hour
 	unwatchedPollInterval          = 2 * time.Minute
 	watcherBatchDelay              = 500 * time.Millisecond
-	watcherSyncMinInterval         = 5 * time.Second
 	deferredStartupSyncGracePeriod = 30 * time.Second
-	recursiveWatchBudget           = 8192
 )
 
 const (
@@ -60,20 +72,44 @@ const (
 )
 
 func main() {
+	// Hooks must leave application data untouched, including temp-dir fallback.
+	if len(os.Args) > 1 && os.Args[1] == "git-trailer" {
+		cmd := newGitTrailerCommand()
+		cmd.SetArgs(os.Args[2:])
+		_ = cmd.Execute()
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "git-trailer-prepare" {
+		cmd := newGitTrailerPrepareCommand()
+		cmd.SetArgs(os.Args[2:])
+		if err := cmd.Execute(); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if handled, code := rawderive.RunParserChild(os.Args[1:]); handled {
+		os.Exit(code)
+	}
 	// Turn on the agentsview-test-fixture deny-list before any scan
 	// runs. The secrets package keeps the filter off by default so unit
 	// tests in this repo (which use the same random-looking fixtures
 	// production scans would suppress) can assert positive rule paths;
 	// the binary always wants the filter on.
 	secrets.EnableFixtureDeny()
+	ensureUsableTempDir(os.Stderr)
 
 	if err := executeCLI(); err != nil {
-		code := exitCodeFromError(err)
-		if !isSilentExitError(err) {
-			fmt.Fprintf(os.Stderr, "fatal: %v\n", err)
-		}
-		os.Exit(code)
+		os.Exit(reportCLIError(err, os.Stderr))
 	}
+}
+
+// reportCLIError prints a failed command's error unless the command already
+// reported it, and returns the process exit code.
+func reportCLIError(err error, stderr io.Writer) int {
+	if !isSilentExitError(err) {
+		writeCLIDiagnostic(stderr, err)
+	}
+	return exitCodeFromError(err)
 }
 
 // warnMissingDirs prints a warning to stderr for each
@@ -106,18 +142,21 @@ type serveOptions struct {
 	ReplaceDaemon   bool
 	NoSyncExplicit  bool
 	SkipInitialSync bool
+	BasePath        string
 	Pprof           bool
+	RestartArgs     []string
+	// ReloadConfig rebuilds the configuration with the same layers and flags
+	// as startup so saved provider settings apply without a restart.
+	ReloadConfig func() (config.Config, error)
 }
 
 // serveMemoryLimitBytes is the default Go soft memory limit for the
-// long-running serve daemon. Full parses of multi-megabyte transcripts
-// otherwise balloon the heap to several hundred megabytes; the pages
-// are freed afterwards but macOS keeps them in the process RSS
-// indefinitely, so the daemon's reported memory ratchets to the
-// largest transient since startup. A soft limit makes the GC hold the
-// heap near the cap during those bursts instead. CGO memory (SQLite)
-// is outside the limit, so total RSS settles somewhat above it.
-const serveMemoryLimitBytes = 256 << 20
+// long-running serve daemon. It provides a backstop well above
+// the live heap of concurrent large analytics requests, about 350 MB each
+// on a 30k-session archive, so normal GC pacing runs during them. A lower
+// limit made those requests collect back to back. SQLite memory allocated
+// through cgo sits outside the limit.
+const serveMemoryLimitBytes = 4 << 30
 
 // applyServeMemoryLimit installs the default soft memory limit unless
 // the operator already set one via GOMEMLIMIT. Only the serve daemon
@@ -131,9 +170,21 @@ func applyServeMemoryLimit() {
 	debug.SetMemoryLimit(serveMemoryLimitBytes)
 }
 
-func runServe(cfg config.Config, opts serveOptions) {
+func runServe(ctx context.Context, cfg config.Config, opts serveOptions, restartPort int) error {
+	parser.SetAllowProtectedPathProbes(cfg.ScanProtectedPaths)
+	cfg.PersistentDaemon = !runningAsBackgroundChild() || os.Getenv(persistentDaemonEnvVar) == "true"
+	previousLog := log.Writer()
+	if writer := setupDebugLogWriter(cfg.DataDir); writer != nil {
+		defer func() { log.SetOutput(previousLog); _ = writer.Close() }()
+	}
+	archiveOnly, err := archiveModeAfterRecovery(ctx, cfg)
+	if err != nil {
+		fatal("reading archive mode: %v", err)
+	}
+	if archiveOnly {
+		cfg.NoSync = true
+	}
 	start := time.Now()
-	setupLogFile(cfg.DataDir)
 	applyServeMemoryLimit()
 
 	if err := validateServeConfig(cfg); err != nil {
@@ -144,7 +195,7 @@ func runServe(cfg config.Config, opts serveOptions) {
 	// general API auth is disabled. Ensure a token exists before publishing
 	// startup state so daemon probes and remote collectors share one token.
 	if err := ensureServeAuthToken(&cfg); err != nil {
-		log.Fatalf("Failed to generate auth token: %v", err)
+		fatal("Failed to generate auth token: %v", withCLIHint(err, "check write permissions for AGENTSVIEW_DATA_DIR and the configured auth token file; run `agentsview serve --help`"))
 	}
 	if cfg.RequireAuth {
 		// Startup output may be captured by service managers or log files,
@@ -154,7 +205,7 @@ func runServe(cfg config.Config, opts serveOptions) {
 		}
 	}
 
-	cont, releaseForegroundServeLaunch, err := prepareForegroundServeDaemon(
+	cont, releaseForegroundServeLaunch, err := prepareForegroundServeDaemon(ctx,
 		&cfg,
 		serveReplacementOptions{
 			Replace:        opts.ReplaceDaemon,
@@ -165,25 +216,22 @@ func runServe(cfg config.Config, opts serveOptions) {
 		fatal("%v", err)
 	}
 	if !cont {
-		return
+		return nil
 	}
 	defer releaseForegroundServeLaunch()
+	rotateLogFile(filepath.Join(cfg.DataDir, "debug.log"), maxLogSize)
 
 	// Acquire the daemon start lock immediately after config setup,
 	// before opening the DB, so token-use never sees a window
 	// with no lock and no runtime record during startup.
-	MarkDaemonStarting(cfg.DataDir)
+	MarkDaemonStarting(ctx, cfg.DataDir)
 	defer UnmarkDaemonStarting(cfg.DataDir)
 	startupProgress := newStartupStateWriter(cfg.DataDir, time.Now)
+	startupProgress.state.Persistent = cfg.PersistentDaemon
+	startupProgress.state.IdleTimeout = effectiveDaemonIdleTimeout(cfg).String()
 
-	// The signal context is created before the startup worker so SIGTERM can
-	// interrupt the worker pass. The server is fully drained by
-	// waitForServerRuntime before defers unwind, so registering stop here
-	// (rather than after the DB defer) does not affect shutdown ordering.
-	ctx, stop := signal.NotifyContext(
-		context.Background(), os.Interrupt, syscall.SIGTERM,
-	)
-	defer stop()
+	ctx, requestRestart := context.WithCancelCause(ctx)
+	defer requestRestart(nil)
 
 	// Run the archive-scale startup sync in a short-lived worker process before
 	// taking the write lock, so its allocation high-water returns to the OS
@@ -193,8 +241,33 @@ func runServe(cfg config.Config, opts serveOptions) {
 	// daemon falls back to its in-process initial sync.
 	var workerStartupResult workerResult
 	workerSyncDone := false
-	if !opts.SkipInitialSync && !cfg.NoSync && !testing.Testing() {
-		startupProgress.SetPhase("initial sync")
+	startupRebuild := false
+	skipInitialSync := opts.SkipInitialSync
+	workerAfterListen := false
+	firstImport := false
+	if !cfg.NoSync || archiveOnly {
+		needsResync, fullRebuild, schemaRepair, err := db.ArchiveResyncState(ctx, cfg.DBPath)
+		if err != nil && skipInitialSync {
+			fatal("checking archive before startup: %v", err)
+		}
+		// Schema repairs and full rebuilds retain their existing startup order.
+		startupRebuild = err == nil && fullRebuild
+		if err == nil && !needsResync && !cfg.NoSync && !archiveOnly {
+			firstImport, err = isFirstImport(ctx, cfg)
+			if err != nil {
+				log.Printf("checking first import: %v", err)
+			}
+			if firstImport {
+				skipInitialSync = true
+			}
+		}
+		if skipInitialSync {
+			skipInitialSync = !needsResync
+		}
+		workerAfterListen = !skipInitialSync && !cfg.NoSync && !archiveOnly && err == nil && !schemaRepair && !fullRebuild
+	}
+	if !startupRebuild && !skipInitialSync && !cfg.NoSync && !testing.Testing() && !workerAfterListen {
+		startupProgress.SetPhase("opening database")
 		result, syncErr := runStartupSyncViaWorker(ctx, cfg, startupProgress)
 		workerStartupResult, workerSyncDone = startupWorkerOutcome(result, syncErr)
 		switch {
@@ -210,16 +283,26 @@ func runServe(cfg config.Config, opts serveOptions) {
 			// aborted result forward so the bounded gap reconciliation and
 			// RecordStartupReconciled still open watcher dispatch with the
 			// incomplete stats.
-			log.Printf(
-				"ERROR: startup sync worker ran but did not complete: %v "+
-					"(surfacing incomplete pass; not re-syncing in process)",
-				syncErr,
-			)
+			log.Print(formatStartupWorkerIncompleteMessage(syncErr, startupRebuild))
 		}
 	}
 
 	startupProgress.SetPhase("opening database")
-	database, writeLock := mustOpenWriteDB(context.Background(), cfg)
+	databaseProgress := newResyncProgressPrinter(os.Stdout, time.Now)
+	database, writeLock, err := openWriteDBWith(ctx, cfg, func(ctx context.Context, cfg config.Config) (*db.DB, error) {
+		return openDBWithOpener(ctx, cfg, db.OpenDaemonWithProgress, func(p db.OpenProgress) {
+			if p.ResyncRequired {
+				fmt.Println(p.Detail)
+			} else {
+				databaseProgress.Print(sync.Progress{Phase: sync.PhaseOpeningDatabase, Detail: p.Detail})
+			}
+			startupProgress.SetPhaseDetail("opening database", p.Detail)
+		})
+	})
+	if err != nil {
+		fatal("opening writable database: %v", err)
+	}
+	databaseProgress.Finish()
 	runtimeRecordDataDir := ""
 	defer func() {
 		closeWriteDB(database, writeLock)
@@ -228,12 +311,31 @@ func runServe(cfg config.Config, opts serveOptions) {
 		}
 	}()
 
+	if archiveOnly && database.NeedsResync() && !startupRebuild {
+		// The engine disables every provider for an archive-only database and
+		// carries stored sessions forward without accessing receiving-host roots.
+		preserve := sync.NewEngine(ctx, database, sync.EngineConfig{Ephemeral: true, ArchiveContent: cfg.ArchiveContent})
+		stats, err := preserve.ResyncAllWithOptions(ctx, nil, sync.RebuildOptions{})
+		preserve.Close()
+		if err != nil {
+			fatal("preserving archive after parser upgrade: %v", err)
+		}
+		if !stats.ArchiveRebuilt {
+			fatal("preserving archive after parser upgrade: rebuild aborted")
+		}
+	}
+
+	if notice := noSyncRebuildNotice(cfg.NoSync, archiveOnly, database.NeedsResync()); notice != "" {
+		fmt.Println(notice)
+		log.Print(notice)
+	}
+
 	if n := len(db.UserAutomationPrefixes()); n > 0 {
 		log.Printf("loaded %d user automation prefix(es) from config", n)
 	}
 
 	for _, def := range parser.Registry {
-		if !cfg.IsUserConfigured(def.Type) {
+		if archiveOnly || !cfg.IsUserConfigured(def.Type) {
 			continue
 		}
 		warnMissingDirs(
@@ -245,114 +347,119 @@ func runServe(cfg config.Config, opts serveOptions) {
 	// Remove stale temp DB from a prior crashed resync.
 	cleanResyncTemp(cfg.DBPath)
 
-	idleTracker := newDaemonIdleTracker(cfg, stop)
+	idleTracker := newDaemonIdleTracker(cfg, func() { requestRestart(nil) })
 
-	telemetryReporter := telemetry.NewReporterOrDisabled(telemetry.Options{
-		DataDir: cfg.DataDir,
-		Version: version,
-		Commit:  commit,
-	})
-	defer func() {
-		if err := telemetryReporter.Close(); err != nil {
-			log.Printf("close telemetry: %v", err)
-		}
-	}()
+	telemetryReporter := telemetry.NewReporterOrDisabled(telemetryOptions(cfg))
+	defer func() { _ = telemetryReporter.Close() }()
 
 	broadcaster := server.NewBroadcaster(cfg.EventsCoalesceInterval)
 
-	vectorServe, err := setupVectorServing(ctx, cfg, database, idleTracker)
+	vectorServe, err := newLiveVectorServing(ctx, cfg, database, idleTracker, opts.ReloadConfig)
 	if err != nil {
 		fatal("setting up vector index: %v", err)
 	}
-	if vectorServe.Close != nil {
-		defer func() {
-			if cerr := vectorServe.Close(); cerr != nil {
-				log.Printf("close vectors.db: %v", cerr)
-			}
-		}()
-	}
+	defer func() {
+		if cerr := vectorServe.Close(); cerr != nil {
+			log.Printf("close vectors.db: %v", cerr)
+		}
+	}()
 
-	emitter := wrapEmbeddingSyncEmitter(
-		broadcaster, vectorServe, cfg.Vector.Embed.RunAfterSyncEnabled(),
-	)
+	emitter := wrapEmbeddingSyncEmitter(broadcaster, vectorServe.Notify)
 
-	extractSched, err := setupRecallExtraction(cfg, database, idleTracker)
+	extractSched, err := setupRecallExtraction(ctx, cfg, database, idleTracker)
 	if err != nil {
 		fatal("setting up recall extraction: %v", err)
 	}
 	if extractSched != nil {
-		if vectorServe.RecallMutationNotify != nil {
-			extractSched.onPassFinished = vectorServe.RecallMutationNotify
+		if cfg.Recall.Extract.Enabled {
+			extractSched.onBattery = power.OnBattery
+			extractSched.onBatteryMgr = extract.NewReconciler(database)
 		}
+		extractSched.onPassFinished = func() { vectorServe.Notify(true) }
 		emitter = extractTeeEmitter{primary: emitter, scheduler: extractSched}
 	}
 
+	imageTextManager, err := setupImageText(ctx, cfg, database)
+	if err != nil {
+		fatal("setting up image text: %v", err)
+	}
+
+	var ingestion *daemonIngestion
+	var frictionReviews *frictionReviewer
+	if cfg.Friction.Enabled {
+		frictionReviews = newFrictionReviewer()
+		emitter = notifyTeeEmitter{primary: emitter, notify: frictionReviews.Notify}
+	}
+
 	var engine *sync.Engine
-	var stopWatcher func()
-	var openWatcherDispatch func()
-	var queueWatchRetry func(sync.WatchBatch)
-	var unwatchedPoller *sharedUnwatchedPollCoordinator
+	var attachedSources *archivesource.Manager
+	var reloadIngestion server.IngestionReloader
 	var completeWorkerStartup func()
+	var memoryRefresh *memoryRefreshQueue
 	if !cfg.NoSync {
 		var onStartupReconciled func(sync.SyncStats, error)
-		engine = sync.NewEngine(database, sync.EngineConfig{
-			AgentDirs:               cfg.AgentDirs,
+		var queueRebuildRetry func(sync.WatchBatch)
+		engine = sync.NewEngine(ctx, database, sync.EngineConfig{
+			AgentDirs: cfg.AgentDirs,
+			RebuildSources: func(ctx context.Context) (sync.RebuildOptions, error) {
+				return archivesource.RebuildContributors(ctx, cfg)
+			},
 			SourceMachines:          cfg.SourceMachines,
 			ProviderMetadata:        cfg.ProviderMetadata,
 			DisabledAgents:          cfg.DisabledAgents,
 			IncludeCwdPrefixes:      cfg.SyncIncludeCwdPrefixes,
 			ScanProtectedPaths:      cfg.ScanProtectedPaths,
-			Machine:                 cfg.LocalMachineName,
+			Machine:                 cfg.InstallationID,
 			BlockedResultCategories: cfg.ResultContentBlockedCategories,
+			ArchiveContent:          cfg.ArchiveContent,
+			FrictionEnabled:         cfg.Friction.Enabled,
 			Emitter:                 emitter,
 			DeferStartupMaintenance: deferStartupMaintenance(
-				opts.SkipInitialSync, workerSyncDone,
+				skipInitialSync || startupRebuild, workerSyncDone || workerAfterListen,
 			),
 			OnStartupReconciled: func(stats sync.SyncStats, err error) {
 				onStartupReconciled(stats, err)
 			},
+			OnRebuildDeferred: func(batch sync.WatchBatch) { queueRebuildRetry(batch) },
 		})
 		defer engine.Close()
-		unwatchedPoller = newUnwatchedPollCoordinator(ctx, engine, idleTracker)
-		defer unwatchedPoller.Stop()
-		stopWatcher, openWatcherDispatch, _, queueWatchRetry = startFileWatcher(
-			cfg, engine, func(_ context.Context, batch sync.WatchBatch) error {
-				done, ok := idleTracker.BeginWork()
-				if !ok {
-					return context.Canceled
-				}
-				defer done()
-				// The serve ctx reaches watcher-driven syncs so SIGTERM can
-				// interrupt database reconciliation before Stop waits for it.
-				return syncWatchBatch(ctx, engine, batch, func() watchRecoveryScope {
-					return probeWatchRecoveryScope(cfg)
-				})
-			},
-			sync.WatcherOptions{
-				OnCoverageDegraded: func(degradedRoots []string) error {
-					scopes := make([]pollingScope, 0, len(degradedRoots))
-					for _, r := range degradedRoots {
-						scopes = append(scopes, pollingScope{Root: r})
+		if frictionReviews != nil {
+			frictionReviews.start(ctx, engine, idleTracker)
+			defer frictionReviews.stop()
+			// Review sessions left stale before this start, such as an
+			// archive that has just enabled the setting.
+			frictionReviews.Notify()
+		}
+		ingestion = newDaemonIngestion(
+			ctx, cfg, engine, database, idleTracker, opts.ReloadConfig,
+		)
+		queueRebuildRetry = ingestion.QueueWatchRetry
+		defer ingestion.Stop()
+		if opts.ReloadConfig != nil {
+			reloadIngestion = ingestion.Reload
+		}
+		attachedSources, err = archivesource.NewManager(ctx, cfg, database, engine, ingestion.FlushPending)
+		if err != nil {
+			fatal("configuring archive sources: %v", err)
+		}
+		ingestion.attached = attachedSources
+		defer attachedSources.Close()
+		acknowledgeStartup := newStartupReconciliationHandler(
+			ctx, database.CheckpointWALTruncateWithRetry, ingestion.OpenWatcherDispatch,
+		)
+		onStartupReconciled = func(stats sync.SyncStats, err error) {
+			acknowledgeStartup(stats, err)
+			if err == nil && stats.ProcessingCompleteOrRetrying() && !database.NeedsResync() {
+				go idleTracker.Do(func() {
+					if _, err := attachedSources.Drain(ctx, nil); err != nil && ctx.Err() == nil {
+						log.Printf("archive sources: %v", err)
 					}
-					return unwatchedPoller.AddObligation(pollingObligation{
-						Key: "watcher-fallback", Scopes: scopes,
-					})
-				},
-				OnPollingRequired: func(obligation sync.PollingObligation) error {
-					return unwatchedPoller.AddObligation(syncObligationToPoller(obligation))
-				},
-				OnPollingReleased: unwatchedPoller.RemoveObligation,
-			},
-		)
-		defer stopWatcher()
-		onStartupReconciled = newStartupReconciliationHandler(
-			ctx,
-			database.CheckpointWALTruncateWithRetry,
-			openWatcherDispatch,
-		)
+				})
+			}
+		}
 
-		if !opts.SkipInitialSync {
-			if workerSyncDone {
+		if !skipInitialSync && !startupRebuild {
+			if workerSyncDone || workerAfterListen {
 				// The worker already ran the full startup pass out of process.
 				// Close the worker-to-watcher event gap with a bounded streaming
 				// reconciliation over the currently available watch roots (warm:
@@ -370,12 +477,36 @@ func runServe(cfg config.Config, opts serveOptions) {
 				// startup maintenance keeps waiting until
 				// RecordStartupReconciled fires.
 				completeWorkerStartup = func() {
+					if workerAfterListen {
+						done, ok := idleTracker.BeginWork()
+						if !ok {
+							return
+						}
+						defer done()
+						result, err := runWorkerWritePass(ctx, ctx, cfg, engine, database, writeLock, "startup", nil)
+						if workerNeverRan(err) {
+							_, _, err = engine.RunStartupSyncFallback(ctx, nil)
+							if err != nil && ctx.Err() == nil {
+								log.Printf("startup sync fallback: %v", err)
+							}
+							return
+						}
+						workerStartupResult, _ = startupWorkerOutcome(result, err)
+						if err != nil {
+							log.Print(formatStartupWorkerIncompleteMessage(err, database.NeedsResync()))
+							if emitter != nil {
+								// A failed worker may have committed before losing its result.
+								emitter.Emit("sync")
+							}
+						}
+					}
 					completeWorkerStartupReconciliation(
 						ctx,
-						reconcileRootPaths(cfg),
+						reconcileRootPaths(ingestion.Config()),
 						statsFromWorkerResult(workerStartupResult),
+						engine.RetainSubagentLinkRetry,
 						engine.ReconcileWatchRoots,
-						queueWatchRetry,
+						ingestion.QueueWatchRetry,
 						engine.RecordStartupReconciled,
 					)
 				}
@@ -383,15 +514,18 @@ func runServe(cfg config.Config, opts serveOptions) {
 				startupProgress.SetPhase("full resync")
 				signalsCovered, _ := runInitialResync(ctx, engine, startupProgress)
 				if ctx.Err() == nil {
-					finishInitialResync(database, signalsCovered)
+					finishInitialResync(ctx, database, signalsCovered)
 				}
 			} else {
 				startupProgress.SetPhase("initial sync")
 				runInitialSync(ctx, engine, startupProgress)
 			}
 			if ctx.Err() != nil {
-				return
+				return nil
 			}
+		}
+		if database.NeedsResync() && !startupRebuild {
+			log.Printf("ERROR: required archive rebuild did not complete for data version %d; serving the existing archive, retrying in %s", db.CurrentDataVersion(), archiveAuditRetryInitial)
 		}
 
 		// Backfill runs in the background. On a large DB (e.g.
@@ -417,30 +551,59 @@ func runServe(cfg config.Config, opts serveOptions) {
 			log.Printf("warning: remote_hosts config invalid, skipping periodic remote sync: %v", err)
 			validRemotes = false
 		}
-		stopLiveActivity := startLiveActivityPoller(
-			ctx, cfg, database, engine, idleTracker,
-		)
-		defer stopLiveActivity()
+		ingestion.StartLiveActivity()
+		if idleTracker != nil {
+			idleTracker.SetSyncIdle(cfg.SyncIdleAfter, ingestion.Suspend)
+		}
 		go startPeriodicSync(
-			ctx, cfg, engine, database, writeLock, idleTracker, validRemotes, emitter,
+			ctx, cfg, ingestion, engine, database, writeLock, idleTracker,
+			validRemotes, emitter, attachedSources,
 		)
+		memoryRefresh = newMemoryRefreshQueue()
+		go runMemoryRefreshScheduler(
+			ctx, memoryRefresh.requests, memoryRefreshDebounce,
+			func() {
+				idleTracker.Do(func() {
+					runScheduledSyncPass(
+						ctx, engine, scheduledReconcileTargets(ingestion.Config()),
+					)
+				})
+			},
+		)
+	} else if opts.ReloadConfig != nil {
+		// Without a background engine the server reconfigures its own
+		// on-demand engine from the reloaded settings.
+		reloadIngestion = func(context.Context) (config.Config, error) {
+			return opts.ReloadConfig()
+		}
 	}
 
-	identityBackfillEngine := engine
-	if identityBackfillEngine == nil {
-		identityBackfillEngine = sync.NewEngine(database, sync.EngineConfig{
-			Machine:            cfg.LocalMachineName,
-			ScanProtectedPaths: cfg.ScanProtectedPaths,
+	if archiveOnly && startupRebuild {
+		engine = sync.NewEngine(ctx, database, sync.EngineConfig{Ephemeral: true, ArchiveContent: cfg.ArchiveContent})
+		defer engine.Close()
+	}
+
+	var identityBackfillFailure atomic.Pointer[string]
+	if !archiveOnly {
+		identityBackfillEngine := engine
+		if identityBackfillEngine == nil {
+			identityBackfillEngine = sync.NewEngine(ctx, database, sync.EngineConfig{
+				Machine:            cfg.InstallationID,
+				ScanProtectedPaths: cfg.ScanProtectedPaths,
+				ArchiveContent:     cfg.ArchiveContent,
+			})
+		}
+		go idleTracker.Do(func() {
+			err := identityBackfillEngine.RunStartupMaintenance(ctx, func() error {
+				return identityBackfillEngine.BackfillProjectIdentitySnapshots(ctx)
+			})
+			if err != nil && ctx.Err() == nil {
+				message := err.Error()
+				identityBackfillFailure.Store(&message)
+				log.Printf("project identity backfill: %v", err)
+			}
 		})
 	}
-	go idleTracker.Do(func() {
-		err := identityBackfillEngine.RunStartupMaintenance(ctx, func() error {
-			return identityBackfillEngine.BackfillProjectIdentitySnapshots(ctx)
-		})
-		if err != nil && ctx.Err() == nil {
-			log.Printf("project identity backfill: %v", err)
-		}
-	})
 
 	// Seed model_pricing so a fresh database (first run, or a
 	// resync whose pricing copy failed) is populated before
@@ -450,25 +613,50 @@ func runServe(cfg config.Config, opts serveOptions) {
 	// upsert so the first usage page load does not observe an
 	// empty table; the scheduler's background LiteLLM refresh
 	// follows immediately.
-	var pricingRefreshRunner pricingRefreshExclusiveRunner
-	if engine != nil {
-		pricingRefreshRunner = engine
+	seedPricing(ctx, database, engine)
+	codexCloudStatus := codexcloud.NewStatusBoard()
+	codexCloudSync := newCodexCloudSyncer(cfg, config.LoadReadOnly, codexCloudStatus)
+	codexCloudTrigger := &codexCloudTrigger{}
+	codexCloudMonitor := newCodexCloudMonitor(codexCloudSync, codexCloudTrigger, idleTracker)
+	jobs := []poller.Job{pricingRefreshJob(database, engine), codexCloudSyncJob(codexCloudSync, idleTracker), codexCloudLiveJob(codexCloudMonitor, idleTracker)}
+	if job := branchPushLinksJob(cfg, database, idleTracker); job != nil {
+		jobs = append(jobs, *job)
 	}
-	seedPricing(database, pricingRefreshRunner)
-	go startPeriodicPricingRefresh(ctx, database, pricingRefreshRunner)
+	if imageTextManager != nil {
+		jobs = append(jobs, imageTextJob(imageTextManager, idleTracker))
+	}
+	if !database.ReadOnly() {
+		jobs = append(jobs, conversationPruneJob(database, idleTracker))
+	}
+	scheduler := poller.Start(ctx, jobs...)
+	codexCloudTrigger.scheduler.Store(scheduler)
+	defer func() {
+		requestRestart(nil)
+		scheduler.Wait()
+		// After the jobs stop, so no discovery run adds a join; each
+		// joined thread flushes its buffered token records.
+		codexCloudMonitor.CloseAll()
+	}()
 
-	rtOpts := serveRuntimeOptions{
-		Mode:           "serve",
-		RequestedPort:  cfg.Port,
-		OnCaddyStarted: startupProgress.SetCaddyProcess,
+	var restartExplicitPort *int
+	if cfg.PortExplicit {
+		restartExplicitPort = new(cfg.Port)
 	}
-	preparedCfg, prepErr := prepareServeRuntimeConfig(cfg, rtOpts)
+	preparedCfg, rtOpts, prepErr := prepareRunServeRuntimeConfig(ctx,
+		cfg, restartPort, startupProgress.SetCaddyProcess,
+	)
 	if prepErr != nil {
 		fatal("%v", prepErr)
 	}
+	// The server closes this listener when it shuts down; this covers the
+	// returns before it starts serving.
+	defer rtOpts.Listener.Close()
 	cfg = preparedCfg
+	rtOpts.BasePath = opts.BasePath
 
+	telemetryCapture, startScreenClaimMigration := telemetryCaptureHandler(cfg, telemetryReporter.Enabled(), telemetryReporter.CaptureHandler())
 	srvOpts := []server.Option{
+		server.WithCodexCloudStatus(codexCloudStatus),
 		server.WithVersion(server.VersionInfo{
 			Version:   version,
 			Commit:    commit,
@@ -478,12 +666,93 @@ func runServe(cfg config.Config, opts serveOptions) {
 		server.WithBaseContext(ctx),
 		server.WithBroadcaster(broadcaster),
 		server.WithIdleTracker(idleTracker),
+		server.WithProjectIdentityBackfillFailure(func() string {
+			if message := identityBackfillFailure.Load(); message != nil {
+				return *message
+			}
+			return ""
+		}),
+		server.WithDaemonPersistence(func() error {
+			err := publishPersistentDaemon(cfg.DataDir)
+			if err == nil || errors.Is(err, atomicfile.ErrPublished) {
+				err = errors.Join(err, os.Setenv(persistentDaemonEnvVar, "true"))
+			}
+			return err
+		}),
 		server.WithHTTPRemoteCleanupRegistry(httpRemoteCleanupRegistry),
 		server.WithPprof(opts.Pprof),
+		server.WithTelemetryCapture(telemetryCapture),
 	}
-	srvOpts = append(srvOpts, vectorServe.ServerOpts...)
-	if src := newVectorPushSource(cfg); src != nil {
-		srvOpts = append(srvOpts, server.WithVectorPushSource(src))
+	serverContext := ctx
+	// Declared before the restart option so its replan can read the final
+	// settings of the server built below.
+	var srv *server.Server
+	if opts.ReloadConfig != nil {
+		// planRestart builds and checks the replacement for the given
+		// settings. The request runs it to refuse a bad config while this
+		// server still answers; the serve loop runs it again with the final
+		// settings once this server has stopped.
+		planRestart := func(ctx context.Context, current config.Config) (*foregroundRestartError, error) {
+			args := serveBackgroundArgsWithNoSync(serveReplacementArgs(opts.RestartArgs, current), cfg.NoSync)
+			args = append(args, serveHandoffPortArgs(0, restartExplicitPort)...)
+			flags := newServeCommand().Flags()
+			if err := flags.Parse(args); err != nil {
+				return nil, fmt.Errorf("parsing replacement flags: %w", err)
+			}
+			replacement, err := config.LoadSettingsRestartConfig(current, flags)
+			if err != nil {
+				return nil, fmt.Errorf("loading replacement config: %w", err)
+			}
+			if err := prepareBackgroundReplacement(ctx, &replacement, nil, false); err != nil {
+				return nil, err
+			}
+			if err := checkRestartAddress(ctx, cfg, replacement); err != nil {
+				return nil, err
+			}
+			nextOpts := opts
+			nextOpts.ReplaceDaemon = false
+			nextOpts.NoSyncExplicit = flags.Changed("no-sync")
+			nextOpts.RestartArgs = serveRestartArgs(flags)
+			nextOpts.ReloadConfig = func() (config.Config, error) { return config.LoadPFlags(flags) }
+			nextPort := cfg.Port
+			if restartExplicitPort != nil && *restartExplicitPort > 0 {
+				nextPort = 0
+			}
+			return &foregroundRestartError{args: append([]string{"serve"}, args...), cfg: replacement, opts: nextOpts, port: nextPort}, nil
+		}
+		srvOpts = append(srvOpts, server.WithDaemonRestart(func(ctx context.Context, current config.Config) error {
+			release, err := waitForegroundServeLaunchLock(ctx, cfg)
+			if err != nil {
+				return err
+			}
+			restart, err := planRestart(ctx, current)
+			if err != nil {
+				release()
+				return err
+			}
+			restart.release = release
+			restart.replan = func(ctx context.Context) (*foregroundRestartError, error) {
+				return planRestart(ctx, srv.ConfigSnapshot())
+			}
+			// Let the HTTP response finish before draining its server.
+			context.AfterFunc(ctx, func() {
+				requestRestart(restart)
+				if !errors.Is(context.Cause(serverContext), restart) {
+					release()
+				}
+			})
+			return nil
+		}))
+	}
+	if rtOpts.BasePath != "" {
+		srvOpts = append(srvOpts, server.WithBasePath(rtOpts.BasePath))
+	}
+	if ingestion != nil {
+		srvOpts = append(srvOpts, server.WithSyncIntervalOverride(ingestion.SyncIntervalOverride()))
+	}
+	srvOpts = append(srvOpts, pushBackendOptions()...)
+	if !cfg.ArchiveContent.UsageOnly() && !database.ArchiveContent().UsageOnly() {
+		srvOpts = append(srvOpts, vectorServe.ServerOptions()...)
 	}
 	if extractSched != nil {
 		// Trash, restore, and permanent-delete routes change extraction
@@ -497,31 +766,73 @@ func runServe(cfg config.Config, opts serveOptions) {
 		}
 	}
 	if engine != nil {
+		srvOpts = append(srvOpts, server.WithArchiveSources(attachedSources))
 		srvOpts = append(srvOpts, server.WithLocalSyncRunner(
-			newForegroundSyncRunner(ctx, cfg, engine, database, writeLock),
+			ingestion.foregroundSync(withAttachedSources(attachedSources, newForegroundSyncRunner(ctx, cfg, engine, database, writeLock))),
 		))
 		srvOpts = append(srvOpts, server.WithLocalResyncRunner(
-			newForegroundResyncRunner(ctx, cfg, engine, database),
+			server.LocalResyncRunner(ingestion.foregroundSync(withAttachedSources(attachedSources, server.LocalSyncRunner(newForegroundResyncRunner(ctx, cfg, engine, database))))),
 		))
+	}
+	if memoryRefresh != nil {
+		srvOpts = append(srvOpts,
+			server.WithMemoryRefreshRequester(memoryRefresh.Notify))
 	}
 	if engine != nil {
 		srvOpts = append(srvOpts, server.WithLocalCompactRunner(
 			newForegroundCompactRunner(engine, database),
 		))
 	}
+	if reloadIngestion != nil {
+		srvOpts = append(srvOpts, server.WithIngestionReloader(reloadIngestion))
+	}
 	srvOpts = append(srvOpts, server.WithArtifactExchangeRunner(
 		newDaemonArtifactExchangeRunner(cfg, database, engine, emitter),
 	))
-	srv := server.New(cfg, database, engine, srvOpts...)
+	if ingestion != nil {
+		srvOpts = append(srvOpts, server.WithIngestionFreshness(ingestion))
+	}
+	srv = server.New(cfg, database, engine, srvOpts...)
+	waitFriction := startLocalFrictionReview(ctx, cfg, database, srv, idleTracker)
+	defer func() {
+		requestRestart(nil)
+		waitFriction()
+	}()
 
+	stopAudit := func() {}
+	if engine != nil {
+		auditCtx, cancelAudit := context.WithCancel(ctx)
+		auditDone := make(chan struct{})
+		stopAudit = func() { cancelAudit(); <-auditDone }
+		defer stopAudit()
+		var startupReady chan struct{}
+		if startupRebuild {
+			startupReady = make(chan struct{})
+		}
+		go func() {
+			defer close(auditDone)
+			startArchiveAudit(auditCtx, cfg, engine, database, writeLock, idleTracker, emitter, startupReady, ingestion, power.OnBattery)
+		}()
+		if startupRebuild {
+			select {
+			case <-startupReady:
+			case <-ctx.Done():
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
 	startupProgress.SetPhase("starting HTTP server")
 	rt, err := startServerWithOptionalCaddy(ctx, cfg, srv, rtOpts)
 	if err != nil {
+		stopAudit()
 		if errors.Is(err, context.Canceled) {
-			return
+			return nil
 		}
 		fatal("%v", err)
 	}
+	startScreenClaimMigration()
 
 	// Server is ready — write the definitive kit runtime record with the
 	// final port and release the start lock. If the runtime record
@@ -529,8 +840,9 @@ func runServe(cfg config.Config, opts serveOptions) {
 	// is active" marker so token-use doesn't start a competing
 	// on-demand sync against our live DB.
 	if _, sfErr := writeDaemonRuntimeWithAuthAndNoSync(
-		rt.Cfg.DataDir, rt.Cfg.Host, rt.Cfg.Port, version, false,
-		rt.Cfg.RequireAuth, rt.Cfg.NoSync,
+		&daemonLifetime{Persistent: rt.Cfg.PersistentDaemon, IdleTimeout: effectiveDaemonIdleTimeout(rt.Cfg)},
+		rt.Cfg.DataDir, rt.Cfg.Host, rt.Cfg.Port, version, rt.PublicURL, false,
+		rt.Cfg.RequireAuth, rt.Cfg.NoSync, restartExplicitPort,
 		rt.Caddy.Pid(),
 	); sfErr != nil {
 		reportRuntimeRecordWrite(
@@ -547,12 +859,35 @@ func runServe(cfg config.Config, opts serveOptions) {
 		go idleTracker.Run(ctx)
 	}
 	startDaemonUsageCacheBackfill(ctx, database, idleTracker)
-	if engine != nil && opts.SkipInitialSync {
+	repairDone := make(chan struct{})
+	go func() {
+		defer close(repairDone)
+		repairMessageFTS(ctx, idleTracker, database.RepairMessageFTS)
+	}()
+	defer func() { requestRestart(nil); <-repairDone }()
+	prLinksDone := make(chan struct{})
+	go func() {
+		defer close(prLinksDone)
+		runDeferredArchiveTask(ctx, idleTracker, "pull request link backfill", database.BackfillPRLinks)
+	}()
+	defer func() { requestRestart(nil); <-prLinksDone }()
+	if engine != nil && !cfg.NoSync && skipInitialSync {
+		fallbackCtx, cancelFallback := context.WithCancel(ctx)
+		fallbackDone := make(chan struct{})
+		defer func() {
+			cancelFallback()
+			<-fallbackDone
+		}()
 		go func() {
-			timer := time.NewTimer(deferredStartupSyncGracePeriod)
+			defer close(fallbackDone)
+			grace := deferredStartupSyncGracePeriod
+			if firstImport && !opts.SkipInitialSync {
+				grace = 0
+			}
+			timer := time.NewTimer(grace)
 			defer timer.Stop()
 			ran, fallbackErr := runDeferredStartupSyncFallback(
-				ctx, cfg, engine, database, writeLock, idleTracker, timer.C,
+				fallbackCtx, cfg, engine, database, writeLock, idleTracker, timer.C, firstImport,
 			)
 			if fallbackErr != nil && ctx.Err() == nil {
 				log.Printf("deferred startup sync: %v", fallbackErr)
@@ -579,19 +914,8 @@ func runServe(cfg config.Config, opts serveOptions) {
 	}
 	fmt.Printf("Database: %s\n", cfg.DBPath)
 
-	startTelemetryPings(ctx, telemetryReporter)
-
-	if vectorServe.Scheduler != nil {
-		go vectorServe.Scheduler.Run(ctx)
-		// Registered after the vectors.db Close defer above, so LIFO
-		// unwind order runs Stop (which waits for any in-flight
-		// TryBuild to return) before vectors.db is closed.
-		defer vectorServe.Scheduler.Stop()
-	}
-	if vectorServe.RecallScheduler != nil {
-		go vectorServe.RecallScheduler.Run(ctx)
-		defer vectorServe.RecallScheduler.Stop()
-	}
+	startTelemetryPings(ctx, telemetryReporter, cfg)
+	defer startSetupTelemetry(ctx, telemetryReporter, cfg, database, broadcaster)()
 
 	if extractSched != nil {
 		go extractSched.Run(ctx)
@@ -608,21 +932,63 @@ func runServe(cfg config.Config, opts serveOptions) {
 		completeWorkerStartup()
 	}
 
-	if err := waitForServerRuntime(ctx, srv, rt); err != nil {
-		fatal("%v", err)
+	err = waitForServerRuntime(ctx, srv, rt)
+	if restart, ok := errors.AsType[*foregroundRestartError](context.Cause(ctx)); ok {
+		if err != nil {
+			log.Printf("restart cleanup: %v", err)
+		}
+		return restart
 	}
+	return err
 }
+
+func repairMessageFTS(ctx context.Context, idleTracker *server.IdleTracker, repair func(context.Context) error) {
+	runDeferredArchiveTask(ctx, idleTracker, "search index repair", repair)
+}
+
+func runDeferredArchiveTask(ctx context.Context, idleTracker *server.IdleTracker, name string, task func(context.Context) error) {
+	policy := backoff.NewExponentialBackOff()
+	policy.InitialInterval = time.Minute
+	policy.MaxInterval = time.Hour
+	_, _ = backoff.Retry(ctx, func() (struct{}, error) {
+		done, ok := idleTracker.BeginWork()
+		if !ok {
+			return struct{}{}, backoff.Permanent(context.Canceled)
+		}
+		err := task(ctx)
+		done()
+		if err != nil && ctx.Err() == nil {
+			log.Printf("%s: %v", name, err)
+		}
+		return struct{}{}, err
+	}, backoff.WithBackOff(policy), backoff.WithMaxElapsedTime(0))
+}
+
+type foregroundRestartError struct {
+	args    []string
+	release func()
+	cfg     config.Config
+	opts    serveOptions
+	port    int
+	// replan rebuilds the replacement from the stopped server's final
+	// settings. Nil keeps the plan checked when the restart was accepted.
+	replan func(context.Context) (*foregroundRestartError, error)
+}
+
+func (r *foregroundRestartError) Error() string { return "restart foreground server" }
 
 type usageCacheBackfiller interface {
 	StartUsageCacheBackfill(context.Context) error
 	WaitUsageCacheBackfill(context.Context) error
 	SetUsageCacheBackfillStarted(func())
+	SetUsageCacheNotificationWork(func() (func(), bool))
 }
 
 func startDaemonUsageCacheBackfill(
 	ctx context.Context, backfiller usageCacheBackfiller,
 	idleTracker *server.IdleTracker,
 ) {
+	backfiller.SetUsageCacheNotificationWork(idleTracker.BeginWork)
 	backfiller.SetUsageCacheBackfillStarted(func() {
 		done, ok := idleTracker.BeginWork()
 		if !ok {
@@ -641,6 +1007,26 @@ func startDaemonUsageCacheBackfill(
 	}
 }
 
+func isFirstImport(ctx context.Context, cfg config.Config) (bool, error) {
+	if _, err := os.Stat(cfg.DBPath); errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	} else if err != nil {
+		return false, err
+	}
+	database, err := openReadOnlyDB(ctx, cfg)
+	if err != nil {
+		return false, err
+	}
+	defer database.Close()
+	pending, err := database.GetSyncState(ctx, sync.FirstImportPendingKey)
+	if err != nil || pending == "1" {
+		return pending == "1", err
+	}
+	var exists bool
+	err = database.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sessions)").Scan(&exists)
+	return !exists, err
+}
+
 func runDeferredStartupSyncFallback(
 	ctx context.Context,
 	cfg config.Config,
@@ -649,6 +1035,7 @@ func runDeferredStartupSyncFallback(
 	lock *writeOwnerLock,
 	idleTracker *server.IdleTracker,
 	timeout <-chan time.Time,
+	firstImport bool,
 ) (bool, error) {
 	select {
 	case <-ctx.Done():
@@ -670,6 +1057,11 @@ func runDeferredStartupSyncFallback(
 	// firing mid-pass cannot launch a second archive-scale worker.
 	if engine.StartupReconciled() {
 		return false, nil
+	}
+
+	if firstImport {
+		_, ran, err := engine.RunFirstImport(ctx, nil)
+		return ran, err
 	}
 
 	// Route the skipped startup sync through the worker so it does not run at
@@ -697,8 +1089,8 @@ func runDeferredStartupSyncFallback(
 
 // runStartupSyncViaWorker runs the daemon's startup sync in a short-lived
 // worker process, relaying its progress phases into the startup-state writer so
-// `serve status` reports live phases, and to the console so a foreground serve
-// shows the same "Running initial sync..." progress the in-process path prints.
+// `serve status` reports live phases, and to the console so database upgrades
+// are visible before the first session counter arrives.
 // It must run before the daemon takes the write lock so the worker can acquire
 // it. It returns the worker's terminal result (used to acknowledge startup) and
 // any launch/protocol error.
@@ -708,29 +1100,47 @@ func runDeferredStartupSyncFallback(
 func runStartupSyncViaWorker(
 	ctx context.Context, cfg config.Config, progress *startupStateWriter,
 ) (workerResult, error) {
-	fmt.Println("Running initial sync...")
 	t := time.Now()
 	resyncAnnounced := false
+	syncAnnounced := false
 	progressShown := false
+	terminal := isTerminalWriter(os.Stdout)
+	databaseProgress := newResyncProgressPrinter(os.Stdout, time.Now)
 	onLine := func(l workerLine) {
 		if l.Progress == nil {
 			return
 		}
 		p := *l.Progress
-		// Resync progress maps onto the "full resync" phase; the plain initial
-		// sync keeps the "initial sync" phase set before this call.
+		if p.Phase == sync.PhaseOpeningDatabase {
+			if p.Resync {
+				resyncAnnounced = true
+				fmt.Println(p.Detail)
+			} else {
+				databaseProgress.Print(p)
+			}
+			progress.SetPhaseDetail("opening database", startupProgressDetail(p))
+			return
+		}
+		databaseProgress.Finish()
+		// Database opening ends before either the full resync or incremental
+		// session sync begins.
 		if p.Resync {
-			progress.SetPhase("full resync")
 			if !resyncAnnounced {
 				resyncAnnounced = true
 				fmt.Println("Data version changed, running full resync...")
 			}
+		} else {
+			if !syncAnnounced {
+				syncAnnounced = true
+				fmt.Println("Running initial sync...")
+			}
 		}
-		printSyncProgress(p)
-		progressShown = true
-		progress.SetDetail(startupProgressDetail(p))
+		if writeSyncProgress(os.Stdout, terminal, p) {
+			progressShown = true
+		}
+		progress.SetSyncProgress(p)
 	}
-	result, err := launchSyncWorker(ctx, cfg, "startup", onLine)
+	result, err := launchSyncWorker(ctx, cfg, syncWorkerRequest{Mode: "startup"}, onLine)
 	if err == nil && result.Stats != nil {
 		printSyncSummary(*result.Stats, t)
 	} else if progressShown {
@@ -739,6 +1149,27 @@ func runStartupSyncViaWorker(
 		fmt.Println()
 	}
 	return result, err
+}
+
+// formatStartupWorkerIncompleteMessage explains both that the daemon will not
+// re-run the archive-scale pass in process and what happens to partial work on
+// the next restart or sync.
+func formatStartupWorkerIncompleteMessage(syncErr error, fullRebuild bool) string {
+	if fullRebuild {
+		return fmt.Sprintf(
+			"ERROR: startup sync worker ran but did not complete: %v "+
+				"(not re-syncing in process; full archive rebuilds write to a "+
+				"temporary database and restart from scratch on the next retry or restart)",
+			syncErr,
+		)
+	}
+	return fmt.Sprintf(
+		"ERROR: startup sync worker ran but did not complete: %v "+
+			"(not re-syncing in process; already committed batches stay saved and "+
+			"are skipped on the next sync or restart, while remaining stale or "+
+			"changed sources are processed then)",
+		syncErr,
+	)
 }
 
 // startupWorkerOutcome decides how runServe proceeds after the startup worker.
@@ -763,6 +1194,12 @@ func startupWorkerOutcome(result workerResult, err error) (workerResult, bool) {
 			result.Status = "aborted"
 		}
 		result.DiscoveryComplete = false
+		if result.Stats == nil {
+			// The worker may have committed sessions before losing its result.
+			// Keep linking pending for recovery even when sources are unchanged.
+			result.Stats = new(statsFromWorkerResult(result))
+			result.Stats.LinksPending = true
+		}
 		return result, true
 	}
 }
@@ -789,6 +1226,7 @@ func deferStartupMaintenance(skipInitialSync, workerSyncDone bool) bool {
 func statsFromWorkerResult(r workerResult) sync.SyncStats {
 	if r.Stats != nil {
 		stats := *r.Stats
+		stats.SetDeferredRetryBatch(r.Deferred, r.DeferredRetry)
 		if r.Tombstoned > stats.Tombstoned {
 			stats.Tombstoned = r.Tombstoned
 		}
@@ -928,7 +1366,11 @@ func syncObligationToPoller(o sync.PollingObligation) pollingObligation {
 	for _, s := range o.Scopes {
 		scopes = append(scopes, pollingScope{Agent: parser.AgentType(s.Agent), Root: s.Root})
 	}
-	return pollingObligation{Key: o.Key, Scopes: scopes, Probe: o.Probe}
+	releaseScopes := make([]pollingScope, 0, len(o.ReleaseScopes))
+	for _, s := range o.ReleaseScopes {
+		releaseScopes = append(releaseScopes, pollingScope{Agent: parser.AgentType(s.Agent), Root: s.Root})
+	}
+	return pollingObligation{Key: o.Key, Scopes: scopes, ReleaseScopes: releaseScopes, Probe: o.Probe}
 }
 
 // absRootPath mirrors the engine's cleanRootPath so daemon-side scope-overlap
@@ -1009,7 +1451,7 @@ func newForegroundResyncRunner(
 	) (sync.SyncStats, error) {
 		if !testing.Testing() {
 			result, err, spawnFailed := runWorkerResyncBuild(
-				ctx, daemonCtx, cfg, engine, database, progress,
+				ctx, daemonCtx, cfg, engine, database, progress, true, nil,
 			)
 			if !spawnFailed {
 				if result.Status == "aborted" && ctx.Err() == nil {
@@ -1022,6 +1464,12 @@ func newForegroundResyncRunner(
 					// "aborted" verdict takes this path: operational build
 					// failures report "failed" and must surface their error
 					// rather than masquerade as a successful incremental sync.
+					//
+					// The worker reset its own failure cache. That copy died
+					// with the discarded rebuild, so forget the parent's copy
+					// too. Otherwise previously failed sources stay skipped
+					// and a parser upgrade cannot reach them.
+					engine.ResetFailureCache(ctx)
 					return syncAllReleasingStartupMaintenance(
 						ctx, engine, progress,
 					), nil
@@ -1098,13 +1546,27 @@ func runWorkerResyncBuild(
 	engine *sync.Engine,
 	database *db.DB,
 	progress func(sync.Progress),
+	full bool,
+	startupReady chan struct{},
 ) (workerResult, error, bool) {
 	var result workerResult
 	var launchErr error
 	var doneStats sync.SyncStats
-	barrierErr := engine.RunExclusive(func() error {
+	startup := startupReady != nil
+	notifyReady := func() {
+		if startupReady != nil {
+			close(startupReady)
+			startupReady = nil
+		}
+	}
+	defer notifyReady()
+	barrierErr := engine.RunExclusive(func() (err error) {
+		if !full && !database.NeedsResync() {
+			return nil
+		}
 		engine.UpdateProgress(sync.Progress{
 			Phase:  sync.PhasePreparingResync,
+			Resync: true,
 			Detail: "Starting resync worker",
 		})
 		defer engine.FinishProgress()
@@ -1121,8 +1583,12 @@ func runWorkerResyncBuild(
 		); cerr != nil {
 			return cerr
 		}
-		result, launchErr = launchSyncWorker(ctx, cfg, "resync-build", relay)
+		notifyReady()
+		result, launchErr = launchSyncWorker(ctx, cfg, syncWorkerRequest{Mode: "resync-build"}, relay)
 		if launchErr != nil {
+			if result.Stats != nil {
+				result.Stats.LinksUpdated = 0
+			}
 			// The worker never swapped; restore the writer the barrier closed.
 			// Restoration is mandatory — abandoning it would leave every write
 			// endpoint failing until restart.
@@ -1135,15 +1601,29 @@ func runWorkerResyncBuild(
 			}
 			return launchErr
 		}
-		installed, serr := engine.SwapResyncDatabase(engine.ResyncTempPath())
+		installed, serr := engine.SwapResyncDatabase(recoveryCtx, engine.ResyncTempPath())
+		if installed {
+			doneStats = statsFromWorkerResult(result)
+			doneStats.ArchiveRebuilt = true
+			if result.Stats != nil {
+				engine.SetSubagentLinkRetryExclusive(doneStats.LinksPending)
+			}
+			// Record installed changes even when later recovery fails. The
+			// completion notification runs after releasing the exclusive lock.
+			defer func() {
+				doneStats.Aborted = doneStats.Aborted || err != nil
+				engine.RecordStartupReconciledExclusive(doneStats, err)
+			}()
+		}
 		if serr != nil {
 			if !installed {
-				// The replacement was discarded, so its tombstones never
+				// The replacement was discarded, so its changes never
 				// reached the archive. A post-install failure keeps them:
 				// the replacement is the live archive there.
 				result.Tombstoned = 0
 				if result.Stats != nil {
 					result.Stats.Tombstoned = 0
+					result.Stats.LinksUpdated = 0
 				}
 			}
 			// Swap failures happen at or after CloseConnections closed the
@@ -1165,26 +1645,26 @@ func runWorkerResyncBuild(
 		}
 		// The swap's reopen restored the writer and cleared the barrier;
 		// re-baseline the caches that referenced the replaced database.
-		if cerr := engine.ResetCachesAfterSwap(); cerr != nil {
+		if cerr := engine.ResetCachesAfterSwap(ctx); cerr != nil {
 			return cerr
 		}
-		// Record the completed resync with ResyncAll parity before the
-		// exclusive lock is released: last-sync state feeds /sync/status
-		// hydration, and the closed startup gate keeps the deferred startup
-		// fallback from launching another archive-scale pass. The emit and
-		// startup callback fire after the lock below.
-		doneStats = statsFromWorkerResult(result)
-		doneStats.ArchiveRebuilt = true
-		engine.RecordStartupReconciledExclusive(doneStats, nil)
 		return nil
 	})
+	if doneStats.ArchiveRebuilt {
+		// Only the parent knows the replacement was installed. Return that
+		// fact to foreground callers as well as notifying the watcher.
+		result.Stats = &doneStats
+		engine.NotifyRebuildDeferred(doneStats)
+		engine.FinishStartupReconciled(doneStats)
+	} else if startup {
+		engine.RecordStartupReconciled(statsFromWorkerResult(result), barrierErr)
+	}
 	if barrierErr != nil {
 		if errors.Is(barrierErr, errWorkerSpawn) {
 			return workerResult{}, barrierErr, true
 		}
 		return result, barrierErr, false
 	}
-	engine.FinishStartupReconciled(doneStats)
 	return result, nil, false
 }
 
@@ -1222,12 +1702,15 @@ func ensureServeAuthToken(cfg *config.Config) error {
 	return cfg.EnsureAuthToken()
 }
 
-func newDaemonIdleTracker(cfg config.Config, stop context.CancelFunc) *server.IdleTracker {
-	if !runningAsBackgroundChild() {
-		return nil
+func effectiveDaemonIdleTimeout(cfg config.Config) time.Duration {
+	if cfg.PersistentDaemon {
+		return 0
 	}
-	timeout := cfg.DaemonIdleTimeout
-	if raw := os.Getenv("AGENTSVIEW_DAEMON_IDLE_TIMEOUT"); raw != "" {
+	timeout := time.Duration(0)
+	if runningAsBackgroundChild() {
+		timeout = cfg.DaemonIdleTimeout
+	}
+	if raw := os.Getenv("AGENTSVIEW_DAEMON_IDLE_TIMEOUT"); runningAsBackgroundChild() && raw != "" {
 		parsed, err := time.ParseDuration(raw)
 		if err != nil {
 			log.Printf(
@@ -1238,7 +1721,12 @@ func newDaemonIdleTracker(cfg config.Config, stop context.CancelFunc) *server.Id
 			timeout = parsed
 		}
 	}
-	if timeout <= 0 {
+	return max(timeout, 0)
+}
+
+func newDaemonIdleTracker(cfg config.Config, stop context.CancelFunc) *server.IdleTracker {
+	timeout := effectiveDaemonIdleTimeout(cfg)
+	if timeout <= 0 && (cfg.NoSync || cfg.SyncIdleAfter <= 0) {
 		return nil
 	}
 	return server.NewIdleTracker(timeout, func() {
@@ -1247,48 +1735,116 @@ func newDaemonIdleTracker(cfg config.Config, stop context.CancelFunc) *server.Id
 	})
 }
 
-func startTelemetryPings(ctx context.Context, reporter *telemetry.Reporter) {
+func telemetryOptions(cfg config.Config) telemetry.Options {
+	opts := telemetry.Options{
+		InstallationID:   cfg.InstallationID,
+		InstalledAt:      cfg.InstallationCreatedAt,
+		ScreenClaimsPath: cfg.TelemetryScreenClaimsPath(),
+		Version:          version,
+		Commit:           commit,
+	}
+	for _, def := range parser.Registry {
+		opts.AgentTypes = append(opts.AgentTypes, string(def.Type))
+	}
+	// Freebuff shares Codebuff's registry entry but keeps its own agent type.
+	opts.AgentTypes = append(opts.AgentTypes, string(parser.AgentFreebuff))
+	// Canned insights report their template; other insights report their type.
+	for kind, valid := range insight.ValidTypes {
+		if valid && kind != insight.CannedType {
+			opts.InsightKinds = append(opts.InsightKinds, kind)
+		}
+	}
+	for kind, valid := range insight.ValidCannedKinds {
+		if valid {
+			opts.InsightKinds = append(opts.InsightKinds, string(kind))
+		}
+	}
+	return opts
+}
+
+// telemetryCaptureHandler converts screen claims once before forwarding a
+// capture. startMigration begins that conversion in the background so a
+// restart converts claims without waiting for a browser report.
+func telemetryCaptureHandler(cfg config.Config, enabled bool, next http.Handler) (handler http.Handler, startMigration func()) {
+	if !enabled {
+		return next, func() {}
+	}
+	migrated := make(chan struct{})
+	startMigration = stdsync.OnceFunc(func() {
+		go func() {
+			defer close(migrated)
+			_ = cfg.MigrateTelemetryScreenClaims()
+		}()
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startMigration()
+		select {
+		case <-r.Context().Done():
+			return
+		case <-migrated:
+		}
+		if r.Context().Err() != nil {
+			return
+		}
+		next.ServeHTTP(w, r)
+	}), startMigration
+}
+
+func startTelemetryPings(ctx context.Context, reporter *telemetry.Reporter, cfg config.Config) {
 	if reporter == nil || !reporter.Enabled() {
 		return
 	}
-	captureTelemetryPing(ctx, reporter)
-	go func() {
-		ticker := time.NewTicker(telemetryPingInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				captureTelemetryPing(ctx, reporter)
-			}
-		}
-	}()
+	go runDailyTelemetryPings(ctx, telemetryDailyCheckInterval, cfg, func() error {
+		return reporter.CaptureDaemonActive(ctx)
+	})
 }
 
-func captureTelemetryPing(ctx context.Context, reporter *telemetry.Reporter) {
-	if err := reporter.CaptureDaemonActive(ctx); err != nil && ctx.Err() == nil {
-		log.Printf("capture telemetry event: %v", err)
+// runDailyTelemetryPings sends daemon_active at most once per installation
+// per UTC day. It checks at start and every interval, so a daemon that runs
+// across midnight UTC reports the new day within one interval, and a daemon
+// that restarts repeatedly finds the day already recorded.
+func runDailyTelemetryPings(ctx context.Context, interval time.Duration, cfg config.Config, send func() error) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		_ = cfg.ClaimDaemonActive(time.Now(), send)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
 	}
 }
 
 func mustLoadConfig(cmd *cobra.Command) config.Config {
 	cfg, err := config.LoadPFlags(cmd.Flags())
 	if err != nil {
-		log.Fatalf("loading config: %v", err)
+		fatal("loading config: %v", withCLIHint(err, configRecoveryHint))
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
-		log.Fatalf("creating data dir: %v", err)
+		fatal("creating data dir: %v", withCLIHint(err, "check write permissions for AGENTSVIEW_DATA_DIR, or select a writable directory with that variable"))
 	}
 	return cfg
 }
 
 // maxLogSize is the threshold at which the debug log file is
-// truncated on startup to prevent unbounded growth.
+// rotated when opened to preserve recent diagnostic messages.
 const maxLogSize = 10 * 1024 * 1024 // 10 MB
 
 func setupLogFile(dataDir string) {
-	setupLogFileNamed(dataDir, "debug.log")
+	rotateLogFile(filepath.Join(dataDir, "debug.log"), maxLogSize)
+	setupDebugLogWriter(dataDir)
+}
+
+// setupDebugLogWriter captures startup messages without rotating an incumbent's log.
+func setupDebugLogWriter(dataDir string) *lockedLogWriter {
+	path := filepath.Join(dataDir, "debug.log")
+	if f := openLogFile(path); f != nil {
+		writer := &lockedLogWriter{file: f, lock: flock.New(logRotationLockPath(path))}
+		log.SetOutput(writer)
+		return writer
+	}
+	return nil
 }
 
 // setupLogFileNamed redirects the standard logger to the named file
@@ -1296,54 +1852,147 @@ func setupLogFile(dataDir string) {
 func setupLogFileNamed(dataDir, name string) {
 	logPath := filepath.Join(dataDir, name)
 	truncateLogFile(logPath, maxLogSize)
+	if f := openLogFile(logPath); f != nil {
+		log.SetOutput(f)
+	}
+}
+
+func openLogFile(path string) *os.File {
 	f, err := os.OpenFile(
-		logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644,
+		path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644,
 	)
 	if err != nil {
 		log.Printf("warning: cannot open log file: %v", err)
-		return
 	}
-	log.SetOutput(f)
+	return f
 }
 
-// truncateLogFile truncates the log file if it exceeds limit
-// bytes. Symlinks are skipped to avoid truncating unrelated
-// files. Errors are silently ignored since logging is
-// best-effort.
+// truncateLogFile clears oversized logs, skipping symlinks and ignoring errors.
 func truncateLogFile(path string, limit int64) {
+	if oversizedLogInfo(path, limit) != nil {
+		_ = os.Truncate(path, 0)
+	}
+}
+
+func oversizedLogInfo(path string, limit int64) os.FileInfo {
 	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 {
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || info.Size() <= limit {
+		return nil
+	}
+	return info
+}
+
+func logRotationLockPath(path string) string {
+	return path + ".rotate.lock"
+}
+
+type lockedLogWriter struct {
+	file *os.File
+	lock *flock.Flock
+}
+
+func (w *lockedLogWriter) Write(p []byte) (int, error) {
+	// The standard logger serializes calls to Write.
+	if err := w.lock.RLock(); err != nil {
+		return w.file.Write(p)
+	}
+	n, err := w.file.Write(p)
+	return n, errors.Join(err, w.lock.Unlock())
+}
+
+func (w *lockedLogWriter) Close() error {
+	return errors.Join(w.file.Close(), w.lock.Close())
+}
+
+// rotateLogFile saves the tail of an oversized log to path+".1" before clearing it.
+// Copying keeps existing writers on the active file. Symlinks are skipped.
+// Errors are best-effort; a failed backup leaves the active log intact.
+func rotateLogFile(path string, limit int64) {
+	if oversizedLogInfo(path, limit) == nil {
 		return
 	}
-	if info.Size() <= limit {
+	lockPath := logRotationLockPath(path)
+	lock, err := tryAcquireNamedLock(filepath.Dir(lockPath), filepath.Base(lockPath))
+	if err != nil {
+		return
+	}
+	defer lock.Close()
+	info := oversizedLogInfo(path, limit)
+	if info == nil {
+		return
+	}
+	source, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer source.Close()
+	tail := io.NewSectionReader(source, info.Size()-limit, limit)
+	backup, err := atomicfile.Create(path+".1", atomicfile.WithPerm(info.Mode().Perm()))
+	if err != nil {
+		return
+	}
+	defer func() { _ = backup.Abort() }()
+	if _, err := backup.ReadFrom(tail); err != nil {
+		return
+	}
+	if err := backup.Commit(); err != nil {
 		return
 	}
 	_ = os.Truncate(path, 0)
 }
 
-func openDB(cfg config.Config) (*db.DB, error) {
+func openDB(ctx context.Context, cfg config.Config) (*db.DB, error) {
+	return openDBWithProgress(ctx, cfg, nil)
+}
+
+func openDBWithProgress(ctx context.Context, cfg config.Config, progress db.OpenProgressFunc) (*db.DB, error) {
+	return openDBWithOpener(ctx, cfg, db.OpenWithProgress, progress)
+}
+
+func openDBWithOpener(ctx context.Context, cfg config.Config, open func(context.Context, string, config.ArchiveContent, db.OpenProgressFunc) (*db.DB, error), progress db.OpenProgressFunc) (*db.DB, error) {
+	if err := clearUsageOnlyVectors(ctx, cfg); err != nil {
+		return nil, err
+	}
 	applyClassifierConfig(cfg)
-	database, err := db.Open(cfg.DBPath)
+	database, err := open(ctx, cfg.DBPath, cfg.ArchiveContent, progress)
 	if err != nil {
 		return nil, err
 	}
-	localMachine := cfg.LocalMachineName
-	if strings.TrimSpace(localMachine) == "" {
-		localMachine = "local"
+	database.SetToolResultImages(cfg.ToolResultImages)
+	database.SetAssetsDir(filepath.Join(cfg.DataDir, "assets"))
+	if cfg.InstallationID != "" {
+		unowned, err := database.EnsureInstallationIdentity(ctx, cfg.InstallationID)
+		if err != nil {
+			database.Close()
+			return nil, fmt.Errorf("adopting installation identity: %w", err)
+		}
+		if len(unowned) > 0 {
+			log.Printf("archive has sessions under machine keys %q with no recorded local owner; "+
+				"they stay separate until you run `agentsview db adopt-machine` with the keys you own",
+				unowned)
+		}
 	}
-	if err := database.ConfigureArtifactLocalMachine(localMachine); err != nil {
-		database.Close()
-		return nil, fmt.Errorf("configuring artifact local machine: %w", err)
+	if cfg.InstallationID != "" && cfg.LocalMachineName != "" {
+		if err := database.SetSyncState(ctx, db.MachineLabelKeyPrefix+cfg.InstallationID, cfg.LocalMachineName); err != nil {
+			database.Close()
+			return nil, fmt.Errorf("recording installation display name: %w", err)
+		}
 	}
 	applyCustomPricing(database, cfg)
 	return database, nil
 }
 
-func openReadOnlyDB(cfg config.Config) (*db.DB, error) {
+func openReadOnlyDB(ctx context.Context, cfg config.Config) (*db.DB, error) {
 	applyClassifierConfig(cfg)
-	database, err := db.OpenReadOnly(cfg.DBPath)
+	database, err := db.OpenReadOnly(ctx, cfg.DBPath)
 	if err != nil {
 		return nil, schemaUpgradeHint(err)
+	}
+	database.SetArchiveContent(cfg.ArchiveContent)
+	if database.NeedsResync() {
+		database.Close()
+		return nil, appendDaemonRestartUpgradeHint(
+			errors.New("opening read-only database: archive data needs resync"))
 	}
 	applyCustomPricing(database, cfg)
 	if err := applyCursorSecret(database, cfg); err != nil {
@@ -1379,11 +2028,36 @@ func daemonRestartUpgradeHint() string {
 		"  - CLI: run `agentsview daemon restart`"
 }
 
+// staleClientUpgradeHint is the counterpart of daemonRestartUpgradeHint for
+// the direction where the daemon has already been upgraded and the process
+// running this command is the one left behind, typically a `pg push
+// --watch` started before the upgrade.
+func staleClientUpgradeHint() string {
+	return "The running daemon is newer than this agentsview binary, so " +
+		"this command cannot use it until both run the same version. " +
+		"Restarting the daemon will not help. Upgrade this agentsview " +
+		"install and rerun the command. If this command is a " +
+		"long-running background process started before the upgrade " +
+		"(`pg push --watch`, `clickhouse push --watch`, or a service " +
+		"installed with `agentsview replica pg service`), restart it so it " +
+		"picks up the current binary."
+}
+
 func openWriteDB(
 	ctx context.Context,
 	cfg config.Config,
 ) (*db.DB, *writeOwnerLock, error) {
-	if err := rejectLiveWritableDaemonBeforeDirectWrite(cfg); err != nil {
+	return openWriteDBWith(ctx, cfg, openDB)
+}
+
+// Explicit ownership adoption uses the same writer exclusion and interrupted
+// compaction recovery as every other direct archive write, before normal
+// startup can require an ownership choice.
+func openWriteDBWith(
+	ctx context.Context, cfg config.Config,
+	openArchive func(context.Context, config.Config) (*db.DB, error),
+) (*db.DB, *writeOwnerLock, error) {
+	if err := rejectLiveWritableDaemonBeforeDirectWrite(ctx, cfg); err != nil {
 		return nil, nil, err
 	}
 	lock, err := acquireWriteOwnerLock(ctx, writeLockDataDir(cfg))
@@ -1400,7 +2074,7 @@ func openWriteDB(
 			"recovering interrupted archive compaction: %w", err,
 		)
 	}
-	database, err := openDB(cfg)
+	database, err := openArchive(ctx, cfg)
 	if err != nil {
 		_ = lock.Close()
 		return nil, nil, err
@@ -1413,7 +2087,7 @@ func openWriteDB(
 	return database, lock, nil
 }
 
-func rejectLiveWritableDaemonBeforeDirectWrite(cfg config.Config) error {
+func rejectLiveWritableDaemonBeforeDirectWrite(ctx context.Context, cfg config.Config) error {
 	if runningAsSyncWorker() {
 		// The daemon spawned this worker after closing its writer and
 		// releasing the write lock for the pass, so its still-live runtime
@@ -1423,21 +2097,19 @@ func rejectLiveWritableDaemonBeforeDirectWrite(cfg config.Config) error {
 		return nil
 	}
 	dataDir := writeLockDataDir(cfg)
-	if isExternalDaemonStarting(dataDir) || isLegacyDaemonStarting(dataDir) {
-		return fmt.Errorf(
-			"local daemon is starting and owns the SQLite archive; " +
-				"refusing to write directly. Retry once it is ready",
+	if isExternalDaemonStarting(ctx, dataDir) || isLegacyDaemonStarting(dataDir) {
+		return errors.New("local daemon is starting and owns the SQLite archive; " +
+			"refusing to write directly. Retry once it is ready",
 		)
 	}
 	if isBackgroundLaunchActive(dataDir) &&
 		!ownsForegroundServeLaunchLock(dataDir) &&
 		!runningAsBackgroundChild() {
-		return fmt.Errorf(
-			"local daemon launch is in progress and owns the SQLite archive; " +
-				"refusing to write directly. Retry once it is ready",
+		return errors.New("local daemon launch is in progress and owns the SQLite archive; " +
+			"refusing to write directly. Retry once it is ready",
 		)
 	}
-	if !hasLiveWritableDaemonRuntime(dataDir, cfg.AuthToken) {
+	if !hasLiveWritableDaemonRuntime(ctx, dataDir, cfg.AuthToken) {
 		return nil
 	}
 	// hasLiveWritableDaemonRuntime intentionally ignores API/data
@@ -1445,7 +2117,7 @@ func rejectLiveWritableDaemonBeforeDirectWrite(cfg config.Config) error {
 	// writable daemon owns the archive. FindDaemonRuntime returns only
 	// compatible daemons; incompatible ones fall through to the detailed
 	// error below.
-	if rt := FindDaemonRuntime(dataDir, cfg.AuthToken); rt != nil && !rt.ReadOnly {
+	if rt := FindDaemonRuntime(ctx, dataDir, cfg.AuthToken); rt != nil && !rt.ReadOnly {
 		return fmt.Errorf(
 			"local daemon at %s owns the SQLite archive; refusing "+
 				"to write directly. Retry through the daemon or run "+
@@ -1454,7 +2126,7 @@ func rejectLiveWritableDaemonBeforeDirectWrite(cfg config.Config) error {
 		)
 	}
 	reason := errLocalDaemonUnreachable.Error()
-	if _, err := FindIncompatibleDaemonRuntime(dataDir, cfg.AuthToken); err != nil {
+	if _, err := FindIncompatibleDaemonRuntime(ctx, dataDir, cfg.AuthToken); err != nil {
 		reason = err.Error()
 	}
 	return fmt.Errorf(
@@ -1531,8 +2203,19 @@ func applyRequiredCursorSecret(database cursorSecretStore, cfg config.Config) er
 // Use instead of log.Fatalf after setupLogFile redirects
 // log output to the debug log file.
 func fatal(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "fatal: "+format+"\n", args...)
-	os.Exit(1)
+	message := fmt.Sprintf(format, args...)
+	cause := errors.New(message)
+	for _, arg := range args {
+		if err, ok := arg.(error); ok {
+			cause = err
+			break
+		}
+	}
+	err := processCLIError(cause)
+	if diagnostic, ok := errors.AsType[*cliDiagnosticError](err); ok && diagnostic.display == "" {
+		diagnostic.display = message
+	}
+	os.Exit(reportCLIError(withExitCode(err, 1), os.Stderr))
 }
 
 // cleanResyncTemp removes leftover temp database files from
@@ -1550,12 +2233,26 @@ func runInitialSync(
 ) sync.SyncStats {
 	fmt.Println("Running initial sync...")
 	t := time.Now()
+	progress := newSyncProgressPrinter(os.Stdout)
 	stats := engine.SyncAll(ctx, func(p sync.Progress) {
-		printSyncProgress(p)
-		startupProgress.SetDetail(startupProgressDetail(p))
+		progress(p)
+		startupProgress.SetSyncProgress(p)
 	})
 	printSyncSummary(stats, t)
 	return stats
+}
+
+// noSyncRebuildNotice tells a --no-sync operator that the archive needs a
+// rebuild that startup skipped. Archive-only archives rebuild at startup
+// without reading sources, so they never need it.
+func noSyncRebuildNotice(noSync, archiveOnly, needsResync bool) string {
+	if !noSync || archiveOnly || !needsResync {
+		return ""
+	}
+	return "The archive needs a full rebuild for this version, and --no-sync " +
+		"skips it at startup. Until it runs, sessions that need the new " +
+		"parsers stay missing. Click Sync in the web UI or run " +
+		"`agentsview source sync` to rebuild it."
 }
 
 // runInitialResync runs ResyncAll, falling back to incremental
@@ -1571,7 +2268,7 @@ func runInitialResync(
 	progress := newResyncProgressPrinter(os.Stdout, time.Now)
 	stats := engine.ResyncAll(ctx, func(p sync.Progress) {
 		progress.Print(p)
-		startupProgress.SetDetail(startupProgressDetail(p))
+		startupProgress.SetSyncProgress(p)
 	})
 	progress.Finish()
 	printSyncSummary(stats, t)
@@ -1581,9 +2278,10 @@ func runInitialResync(
 	if stats.Aborted && ctx.Err() == nil {
 		fmt.Println("Resync incomplete, running incremental sync...")
 		t = time.Now()
+		progress := newSyncProgressPrinter(os.Stdout)
 		stats = engine.SyncAll(ctx, func(p sync.Progress) {
-			printSyncProgress(p)
-			startupProgress.SetDetail(startupProgressDetail(p))
+			progress(p)
+			startupProgress.SetSyncProgress(p)
 		})
 		printSyncSummary(stats, t)
 		fellBack = true
@@ -1596,10 +2294,10 @@ func runInitialResync(
 }
 
 type signalsBackfillMarker interface {
-	MarkSignalsBackfillDone() error
+	MarkSignalsBackfillDone(ctx context.Context) error
 }
 
-func finishInitialResync(
+func finishInitialResync(ctx context.Context,
 	marker signalsBackfillMarker, signalsCovered bool,
 ) {
 	// Only short-circuit BackfillSignals when resync rewrote every
@@ -1610,7 +2308,7 @@ func finishInitialResync(
 	if !signalsCovered {
 		return
 	}
-	if err := marker.MarkSignalsBackfillDone(); err != nil {
+	if err := marker.MarkSignalsBackfillDone(ctx); err != nil {
 		log.Printf("mark signals backfill done: %v", err)
 	}
 }
@@ -1638,9 +2336,15 @@ func resyncCoversSignals(
 
 func printSyncSummary(stats sync.SyncStats, t time.Time) {
 	summary := fmt.Sprintf(
-		"\nSync complete: %d sessions synced",
+		"Sync complete: %d sessions synced",
 		stats.Synced,
 	)
+	if stats.ChangesOnly {
+		summary = "Sync complete: applied the changes the daemon's file watchers collected"
+	}
+	if isTerminalWriter(os.Stdout) {
+		summary = "\n" + summary
+	}
 	if stats.OrphanedCopied > 0 {
 		summary += fmt.Sprintf(
 			", %d archived sessions preserved",
@@ -1661,18 +2365,22 @@ func printSyncSummary(stats sync.SyncStats, t time.Time) {
 }
 
 type resyncProgressPrinter struct {
-	w        io.Writer
-	now      func() time.Time
-	label    string
-	started  time.Time
-	inPlace  bool
-	finished bool
+	w         io.Writer
+	now       func() time.Time
+	terminal  bool
+	label     string
+	started   time.Time
+	inPlace   bool
+	finished  bool
+	lastPrint time.Time
 }
 
 func newResyncProgressPrinter(
 	w io.Writer, now func() time.Time,
 ) *resyncProgressPrinter {
-	return &resyncProgressPrinter{w: w, now: now}
+	return &resyncProgressPrinter{
+		w: w, now: now, terminal: isTerminalWriter(w),
+	}
 }
 
 func (p *resyncProgressPrinter) Print(progress sync.Progress) {
@@ -1689,14 +2397,39 @@ func (p *resyncProgressPrinter) Print(progress sync.Progress) {
 		return
 	}
 
+	if progress.Phase == sync.PhaseFinalizing && progress.SessionsTotal > 0 {
+		if p.label != label {
+			p.finishCurrent()
+			p.label = label
+			p.started = p.now()
+		}
+		p.inPlace = p.terminal
+		if p.terminal {
+			fmt.Fprintf(p.w, "\r  %s\x1b[K", formatSyncProgress(progress))
+		} else if p.lastPrint.IsZero() || p.now().Sub(p.lastPrint) >= 5*time.Second ||
+			progress.SessionsDone == progress.SessionsTotal {
+			fmt.Fprintf(p.w, "  %s\n", formatSyncProgress(progress))
+			p.lastPrint = p.now()
+		}
+		return
+	}
+
 	if progress.Phase == sync.PhaseSyncing && progress.SessionsTotal > 0 {
 		if p.label != progress.Detail {
 			p.finishCurrent()
 			p.label = progress.Detail
 			p.started = p.now()
+			if !p.terminal {
+				fmt.Fprintf(
+					p.w, "  %s...\n",
+					strings.TrimSuffix(resyncProgressDisplayLabel(progress), "."),
+				)
+			}
 		}
-		p.inPlace = true
-		fmt.Fprintf(p.w, "\r  %s\x1b[K", formatSyncProgress(progress))
+		p.inPlace = p.terminal
+		if p.terminal {
+			fmt.Fprintf(p.w, "\r  %s\x1b[K", formatSyncProgress(progress))
+		}
 		return
 	}
 
@@ -1728,7 +2461,18 @@ func (p *resyncProgressPrinter) Finish() {
 	p.finishCurrent()
 }
 
+// Fail ends the output for a resync that failed, so its last phase does not
+// read as completed.
+func (p *resyncProgressPrinter) Fail() {
+	p.finished = true
+	p.endCurrent("stopped after")
+}
+
 func (p *resyncProgressPrinter) finishCurrent() {
+	p.endCurrent("completed in")
+}
+
+func (p *resyncProgressPrinter) endCurrent(outcome string) {
 	if p.label == "" {
 		return
 	}
@@ -1736,10 +2480,11 @@ func (p *resyncProgressPrinter) finishCurrent() {
 		fmt.Fprint(p.w, "\n")
 	}
 	elapsed := p.now().Sub(p.started).Round(time.Millisecond)
-	fmt.Fprintf(p.w, "  %s completed in %s\n", p.label, elapsed)
+	fmt.Fprintf(p.w, "  %s %s %s\n", p.label, outcome, elapsed)
 	p.label = ""
 	p.started = time.Time{}
 	p.inPlace = false
+	p.lastPrint = time.Time{}
 }
 
 func resyncProgressLabel(p sync.Progress) string {
@@ -1854,10 +2599,21 @@ func startupProgressDetail(p sync.Progress) string {
 	return resyncProgressDisplayLabel(p)
 }
 
-func printSyncProgress(p sync.Progress) {
+func writeSyncProgress(w io.Writer, terminal bool, p sync.Progress) bool {
+	if !terminal {
+		return false
+	}
 	if detail := formatSyncProgress(p); detail != "" {
-		fmt.Printf("\r  %s\x1b[K", detail)
-		return
+		fmt.Fprintf(w, "\r  %s\x1b[K", detail)
+		return true
+	}
+	return false
+}
+
+func newSyncProgressPrinter(w io.Writer) sync.ProgressFunc {
+	terminal := isTerminalWriter(w)
+	return func(p sync.Progress) {
+		writeSyncProgress(w, terminal, p)
 	}
 }
 
@@ -1868,11 +2624,16 @@ func formatSyncProgress(p sync.Progress) string {
 			detail = fmt.Sprintf("%s: %s", detail, formatByteProgress(p))
 		}
 		if p.SessionsTotal > 0 {
-			detail = fmt.Sprintf(
-				"%s: %d/%d sessions (%.0f%%) · %d messages",
-				detail, p.SessionsDone, p.SessionsTotal,
-				p.Percent(), p.MessagesIndexed,
-			)
+			if p.Phase == sync.PhaseFinalizing {
+				detail = fmt.Sprintf("%s: %d/%d sessions checked (%.0f%%)",
+					detail, p.SessionsDone, p.SessionsTotal, p.Percent())
+			} else {
+				detail = fmt.Sprintf(
+					"%s: %d/%d sessions (%.0f%%) · %d messages",
+					detail, p.SessionsDone, p.SessionsTotal,
+					p.Percent(), p.MessagesIndexed,
+				)
+			}
 		}
 		if p.Hint != "" {
 			detail += " - " + p.Hint
@@ -1900,18 +2661,34 @@ func formatByteProgress(p sync.Progress) string {
 	return formatBytes(p.BytesDone)
 }
 
+// fileWatcher holds the controls of a started file watcher. A watcher that
+// could not start leaves every control a no-op and reports all roots as
+// unwatched.
+type fileWatcher struct {
+	stop          func()
+	openDispatch  func()
+	pauseDispatch func()
+	queueRetry    func(sync.WatchBatch)
+	flushPending  func(context.Context) error
+	// flushRetry also syncs work that waits for its retry.
+	flushRetry    func(context.Context) error
+	unwatchedDirs []string
+}
+
+// startFileWatcher watches cfg's session roots and delivers change batches
+// whose starts are at least minInterval apart.
 func startFileWatcher(
-	cfg config.Config, engine *sync.Engine, onChange sync.WatchCallback,
-	options sync.WatcherOptions,
-) (
-	stopWatcher func(), openDispatch func(), unwatchedDirs []string,
-	queueRetry func(sync.WatchBatch),
-) {
+	cfg config.Config, minInterval time.Duration, engine *sync.Engine,
+	onChange sync.WatchCallback, options sync.WatcherOptions,
+) fileWatcher {
 	t := time.Now()
 	roots, unwatchedDirs, symlinkGatedDirs, persistentDirAgents := collectWatchRoots(cfg)
+	if engine != nil && options.OnNativeEventsLost == nil {
+		options.OnNativeEventsLost = engine.InvalidateEventDependentTrust
+	}
 	watcher, err := sync.NewWatcherWithCallback(
 		watcherBatchDelay,
-		watcherSyncMinInterval,
+		minInterval,
 		onChange,
 		cfg.WatchExcludePatterns,
 		options,
@@ -1930,7 +2707,13 @@ func startFileWatcher(
 				"; will poll every %s",
 			err, unwatchedPollInterval,
 		)
-		return func() {}, func() {}, []string{"all"}, func(sync.WatchBatch) {}
+		return fileWatcher{
+			stop: func() {}, openDispatch: func() {}, pauseDispatch: func() {},
+			queueRetry:    func(sync.WatchBatch) {},
+			flushPending:  func(context.Context) error { return nil },
+			flushRetry:    func(context.Context) error { return nil },
+			unwatchedDirs: []string{"all"},
+		}
 	}
 
 	var totalWatched int
@@ -1994,11 +2777,35 @@ func startFileWatcher(
 			len(unwatchedDirs), unwatchedPollInterval,
 		)
 	}
-	if err := watcher.StartCollecting(); err != nil {
-		log.Printf("warning: file watcher startup failed: %v", err)
+	collecting := false
+	flushPending := startWatcherCollection(func() error {
+		err := watcher.StartCollecting()
+		collecting = err == nil
+		return err
+	}, watcher.FlushPending)
+	flushRetry := watcher.FlushPendingAndRetry
+	if !collecting {
+		flushRetry = flushPending
 	}
-	return watcher.Stop, watcher.OpenDispatch, unwatchedDirs,
-		watcher.QueueRetryBatch
+	return fileWatcher{
+		stop:          watcher.Stop,
+		openDispatch:  watcher.OpenDispatch,
+		pauseDispatch: watcher.PauseDispatch,
+		queueRetry:    watcher.QueueRetryBatch,
+		flushPending:  flushPending,
+		flushRetry:    flushRetry,
+		unwatchedDirs: unwatchedDirs,
+	}
+}
+
+func startWatcherCollection(start func() error, flush func(context.Context) error) func(context.Context) error {
+	if err := start(); err != nil {
+		log.Printf("warning: file watcher startup failed: %v", err)
+		// Polling owns local ingestion after startup fails; there is no
+		// watcher work for an attachment drain to hand off.
+		return func(context.Context) error { return nil }
+	}
+	return flush
 }
 
 // watchPollingObligations builds the polling obligations for the watch plan.
@@ -2278,17 +3085,23 @@ type watchSyncer = sync.WatchBatchSyncer
 // The daemon queues the batch on the watcher before opening dispatch so the
 // affected roots re-reconcile with backoff.
 func gapReconciliationRetryBatch(gapErr error) sync.WatchBatch {
-	var pathsSource interface{ ReconciliationRetryPaths() []string }
-	var rootsSource interface{ ReconciliationRetryRoots() []string }
-	var overflowSource interface{ ReconciliationRetryOverflow() bool }
 	var paths, roots []string
-	if errors.As(gapErr, &pathsSource) {
+	if pathsSource, ok := errors.AsType[interface {
+		error
+		ReconciliationRetryPaths() []string
+	}](gapErr); ok {
 		paths = deduplicateStrings(pathsSource.ReconciliationRetryPaths())
 	}
-	if errors.As(gapErr, &rootsSource) {
+	if rootsSource, ok := errors.AsType[interface {
+		error
+		ReconciliationRetryRoots() []string
+	}](gapErr); ok {
 		roots = deduplicateStrings(rootsSource.ReconciliationRetryRoots())
 	}
-	if errors.As(gapErr, &overflowSource) && overflowSource.ReconciliationRetryOverflow() {
+	if overflowSource, ok := errors.AsType[interface {
+		error
+		ReconciliationRetryOverflow() bool
+	}](gapErr); ok && overflowSource.ReconciliationRetryOverflow() {
 		return sync.WatchBatch{FullSync: true}
 	}
 	if len(paths) > 0 || len(roots) > 0 {
@@ -2350,6 +3163,8 @@ type watchScope struct {
 type watchRoot struct {
 	path                  string
 	recursive             bool
+	maxDepth              int
+	extraDirectories      []string
 	exists                bool
 	scopes                []watchScope
 	pendingPollingDirs    []string
@@ -2365,10 +3180,12 @@ func (r watchRoot) registeredRoot() sync.WatchRoot {
 		})
 	}
 	return sync.WatchRoot{
-		Path:      r.path,
-		Recursive: r.recursive,
-		Exists:    r.exists,
-		Scopes:    scopes,
+		Path:             r.path,
+		Recursive:        r.recursive,
+		MaxDepth:         r.maxDepth,
+		ExtraDirectories: append([]string(nil), r.extraDirectories...),
+		Exists:           r.exists,
+		Scopes:           scopes,
 	}
 }
 
@@ -2441,10 +3258,19 @@ func collectWatchRoots(cfg config.Config) (
 			persistentDirAgents[cleanDir] = append(persistentDirAgents[cleanDir], agent)
 		}
 	}
-	addRoot := func(agent parser.AgentType, dir, path string, recursive, exists bool) {
+	addRoot := func(
+		agent parser.AgentType, dir, path string,
+		recursive bool, maxDepth int, extra []string, exists bool,
+	) {
 		path = filepath.Clean(path)
 		scope := watchScope{agent: agent, syncDir: dir}
 		if idx, ok := rootIndexes[path]; ok {
+			roots[idx].maxDepth = sync.MergeWatchDepth(
+				roots[idx].recursive, roots[idx].maxDepth, recursive, maxDepth,
+			)
+			roots[idx].extraDirectories = sync.MergeExtraDirectories(
+				roots[idx].extraDirectories, extra,
+			)
 			roots[idx].recursive = roots[idx].recursive || recursive
 			roots[idx].exists = roots[idx].exists || exists
 			if !slices.Contains(roots[idx].scopes, scope) {
@@ -2454,17 +3280,21 @@ func collectWatchRoots(cfg config.Config) (
 		}
 		rootIndexes[path] = len(roots)
 		roots = append(roots, watchRoot{
-			path:      path,
-			recursive: recursive,
-			exists:    exists,
-			scopes:    []watchScope{scope},
+			path:             path,
+			recursive:        recursive,
+			maxDepth:         sync.MergeWatchDepth(recursive, maxDepth, false, 0),
+			extraDirectories: sync.MergeExtraDirectories(nil, extra),
+			exists:           exists,
+			scopes:           []watchScope{scope},
 		})
 	}
 	for _, factory := range cfg.LocalProviderFactories() {
 		def := factory.Definition()
 		for _, d := range cfg.ResolveDirs(def.Type) {
-			addAgentRoot := func(dir, root string, recursive, exists bool) {
-				addRoot(def.Type, dir, root, recursive, exists)
+			addAgentRoot := func(
+				dir, root string, recursive bool, maxDepth int, extra []string, exists bool,
+			) {
+				addRoot(def.Type, dir, root, recursive, maxDepth, extra, exists)
 			}
 			if providerWatched, polling := collectProviderWatchRoots(factory, d, addAgentRoot); providerWatched {
 				if polling.persistent {
@@ -2492,7 +3322,11 @@ func collectWatchRoots(cfg config.Config) (
 				addPersistent(def.Type, d)
 				continue
 			}
-			fallbackUnwatched := collectLegacyWatchRoots(def, d, addAgentRoot)
+			fallbackUnwatched := collectLegacyWatchRoots(
+				def, d, func(dir, root string, recursive, exists bool) {
+					addAgentRoot(dir, root, recursive, 0, nil, exists)
+				},
+			)
 			for _, pollingDir := range fallbackUnwatched {
 				addPersistent(def.Type, pollingDir)
 			}
@@ -2524,7 +3358,7 @@ type providerPollingReasons struct {
 func collectProviderWatchRoots(
 	factory parser.ProviderFactory,
 	dir string,
-	addRoot func(dir, root string, recursive, exists bool),
+	addRoot func(dir, root string, recursive bool, maxDepth int, extra []string, exists bool),
 ) (bool, providerPollingReasons) {
 	def := factory.Definition()
 	provider := factory.NewProvider(parser.ProviderConfig{
@@ -2553,7 +3387,10 @@ func collectProviderWatchRoots(
 		}
 		_, err := os.Stat(root)
 		exists := err == nil
-		addRoot(dir, root, providerRoot.Recursive, exists)
+		addRoot(
+			dir, root, providerRoot.Recursive, providerRoot.MaxDepth,
+			providerRoot.ExtraDirectories, exists,
+		)
 		if exists {
 			continue
 		}
@@ -2660,12 +3497,14 @@ func collectLegacyWatchRoots(
 func startPeriodicSync(
 	ctx context.Context,
 	cfg config.Config,
+	ingestion *daemonIngestion,
 	engine *sync.Engine,
 	database *db.DB,
 	lock *writeOwnerLock,
 	idleTracker *server.IdleTracker,
 	validRemotes bool,
 	emitter sync.Emitter,
+	attachedSources *archivesource.Manager,
 ) {
 	if validRemotes {
 		for _, rh := range cfg.RemoteHosts {
@@ -2677,15 +3516,21 @@ func startPeriodicSync(
 		}
 	}
 
-	// The daily archive audit runs on its own cadence in a worker process; it
-	// must never run the archive-scale pass in the daemon. Its own loop keeps the
-	// scheduled reconcile below (Task 5) untouched.
-	go startArchiveAudit(ctx, cfg, engine, database, lock, idleTracker, emitter)
-
-	// Remote object roots are static config; resolve them once. The scheduled
-	// reconcile targets are re-probed each tick because disk availability
-	// changes.
-	remoteRoots := remoteSourceSyncRoots(cfg)
+	// Roots follow provider settings changes, and the scheduled reconcile
+	// targets are re-probed each pass because disk availability changes.
+	runScheduled := func(ctx context.Context) {
+		log.Println("Running scheduled reconciliation...")
+		current := ingestion.Config()
+		runScheduledSyncPass(ctx, engine, scheduledReconcileTargets(current))
+		runRemoteSourceSyncPass(ctx, engine, remoteSourceSyncRoots(current))
+		if _, err := attachedSources.DrainScheduled(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("archive sources: %v", err)
+		}
+		recomputePendingSessions(ctx, engine, database)
+		engine.ReconcileCommitTrailers(ctx)
+		recomputeStaleFriction(ctx, engine)
+	}
+	ingestion.setScheduled(runScheduled)
 
 	ticker := time.NewTicker(periodicSyncInterval)
 	defer ticker.Stop()
@@ -2695,19 +3540,15 @@ func startPeriodicSync(
 			return
 		case <-ticker.C:
 		}
-		log.Println("Running scheduled reconciliation...")
-		idleTracker.Do(func() {
-			runScheduledSyncPass(ctx, engine, scheduledReconcileTargets(cfg))
-			runRemoteSourceSyncPass(ctx, engine, remoteRoots)
-			recomputePendingSessions(engine, database)
-		})
+		if !ingestion.AdmitScheduled() {
+			continue
+		}
+		idleTracker.Do(func() { runScheduled(ctx) })
 	}
 }
 
 // startArchiveAudit drives the daily archive audit with retry-and-backoff
-// scheduling. Each attempt runs entirely in a worker process (via
-// runWorkerWritePass) wrapped in idleTracker.Do; a failed attempt is retained
-// and retried with a growing delay rather than falling back in process.
+// scheduling, retrying a pending rebuild sooner than a routine audit.
 func startArchiveAudit(
 	ctx context.Context,
 	cfg config.Config,
@@ -2716,22 +3557,55 @@ func startArchiveAudit(
 	lock *writeOwnerLock,
 	idleTracker *server.IdleTracker,
 	emitter sync.Emitter,
+	startupReady chan struct{},
+	ingestion *daemonIngestion,
+	onBattery func() bool,
 ) {
+	first := archiveAuditInterval
+	if database.NeedsResync() {
+		first = archiveAuditRetryInitial
+	}
+	if startupReady != nil {
+		first = 0
+	}
 	runArchiveAuditLoop(
 		ctx,
+		first,
 		func(ctx context.Context, delay time.Duration) bool {
 			timer := time.NewTimer(delay)
 			defer timer.Stop()
-			select {
-			case <-ctx.Done():
-				return false
-			case <-timer.C:
-				return true
+			for {
+				select {
+				case <-ctx.Done():
+					return false
+				case <-timer.C:
+					if ingestion != nil && !ingestion.Active() {
+						timer.Reset(batteryRecheckInterval)
+						continue
+					}
+					if startupReady != nil || database.NeedsResync() || onBattery == nil || !onBattery() {
+						return true
+					}
+					timer.Reset(batteryRecheckInterval)
+				}
 			}
 		},
 		func(ctx context.Context) bool {
 			return runArchiveAuditAttempt(ctx, idleTracker, func(ctx context.Context) error {
-				return runArchiveAudit(ctx, cfg, engine, database, lock, emitter)
+				firstReady := startupReady
+				startupReady = nil
+				if firstReady != nil {
+					log.Print("startup archive rebuild started")
+				}
+				err := runArchiveAudit(ctx, cfg, engine, database, lock, emitter, firstReady)
+				if firstReady != nil {
+					if err != nil {
+						log.Printf("startup archive rebuild failed: %v", err)
+					} else {
+						log.Print("startup archive rebuild finished")
+					}
+				}
+				return err
 			})
 		},
 	)
@@ -2766,11 +3640,15 @@ func runArchiveAuditAttempt(
 // attempt succeeded.
 func runArchiveAuditLoop(
 	ctx context.Context,
+	first time.Duration,
 	wait func(context.Context, time.Duration) bool,
 	audit func(context.Context) bool,
 ) {
-	delay := archiveAuditInterval
+	delay := first
 	retry := archiveAuditRetryInitial
+	if first > 0 && first < archiveAuditInterval {
+		retry = min(first*2, archiveAuditInterval)
+	}
 	for {
 		if !wait(ctx, delay) {
 			return
@@ -2788,17 +3666,11 @@ func runArchiveAuditLoop(
 	}
 }
 
-// runArchiveAudit executes one audit attempt: a full authoritative
-// reconciliation in a worker process via runWorkerWritePass, never in the
-// daemon. It emits "sessions" whenever the terminal result reports committed
-// changes — synced or tombstoned — even when the pass also failed, because the
-// retry sees those rows as already synchronized and would never re-notify SSE
-// clients or the embedding scheduler. It returns an error on any failure —
-// spawn, pre-launch handoff, or a ran-and-failed worker — so the caller
-// retries with backoff; it never falls back to an in-process pass. The
-// daemon's in-memory skip cache is reloaded by runWorkerWritePass inside the
-// pass's own exclusive section, so no queued sync can re-persist stale
-// entries the audit worker removed.
+// runArchiveAudit retries a required rebuild in a resync worker, which
+// publishes committed changes. Like the audit itself, the rebuild never falls
+// back to an archive-scale pass in the daemon. Current archives use the audit
+// worker; committed changes emit "sessions" even when the worker also fails,
+// since retries won't repeat those writes. Errors retain the retry obligation.
 func runArchiveAudit(
 	ctx context.Context,
 	cfg config.Config,
@@ -2806,7 +3678,24 @@ func runArchiveAudit(
 	database *db.DB,
 	lock *writeOwnerLock,
 	emitter sync.Emitter,
+	startupReady chan struct{},
 ) error {
+	if database.NeedsResync() {
+		_, err, _ := runWorkerResyncBuild(ctx, ctx, cfg, engine, database, nil, false, startupReady)
+		if err != nil {
+			return err
+		}
+		if database.NeedsResync() {
+			return errors.New("required archive rebuild did not complete")
+		}
+		return nil
+	}
+	if startupReady != nil {
+		close(startupReady)
+	}
+	if cfg.NoSync {
+		return nil
+	}
 	result, err := runWorkerWritePass(
 		ctx, ctx, cfg, engine, database, lock, "audit", nil,
 	)
@@ -2817,14 +3706,14 @@ func runArchiveAudit(
 }
 
 // workerResultHasSessionChanges reports whether a worker pass changed rows
-// clients must refetch. Cwd-only reconciliations ride the serialized
-// SyncStats payload rather than the summary counters, so the audit emit
-// must consult it or a cwd-only pass would leave the UI stale.
+// clients must refetch. Cwd-only changes and parent-link repairs ride the
+// serialized SyncStats payload rather than the summary counters, so the audit
+// emit must consult it or a metadata-only pass would leave the UI stale.
 func workerResultHasSessionChanges(result workerResult) bool {
 	if result.Synced > 0 || result.Tombstoned > 0 {
 		return true
 	}
-	return result.Stats != nil && result.Stats.CwdUpdated > 0
+	return result.Stats != nil && (result.Stats.CwdUpdated > 0 || result.Stats.TitlesUpdated > 0 || result.Stats.LinksUpdated > 0)
 }
 
 // scheduledSyncEngine is the reconciliation surface the scheduled pass needs.
@@ -2957,7 +3846,7 @@ type remoteSyncRunner func(
 
 // remoteHostSyncFunc owns the HTTP cleanup registry around the engine lock.
 // Its injected transport must therefore run HTTP without acquiring that
-// registry recursively; SSH transports have no cleanup-registry ownership.
+// registry recursively.
 func remoteHostSyncFunc(
 	ctx context.Context,
 	cfg config.Config,
@@ -2968,26 +3857,20 @@ func remoteHostSyncFunc(
 ) func() (int, error) {
 	return func() (int, error) {
 		if runner == nil {
-			return 0, fmt.Errorf("scheduled remote sync missing exclusive runner")
+			return 0, errors.New("scheduled remote sync missing exclusive runner")
 		}
 		runExclusive := func() (remotesync.SyncStats, error) {
 			var stats remotesync.SyncStats
 			err := runner.RunExclusive(func() error {
 				var err error
 				stats, err = runRemote(
-					ctx, cfg, database, rh, database.NeedsResync(),
+					ctx, cfg, database, rh, false,
 				)
 				return err
 			})
 			return stats, err
 		}
-		var stats remotesync.SyncStats
-		var err error
-		if rh.Transport == config.RemoteTransportHTTP {
-			stats, err = httpRemoteCleanupRegistry.Run(runExclusive)
-		} else {
-			stats, err = runExclusive()
-		}
+		stats, err := httpRemoteCleanupRegistry.Run(runExclusive)
 		return stats.SessionsSynced, err
 	}
 }
@@ -3037,12 +3920,12 @@ func runRemoteHostSyncLoop(
 }
 
 func recomputePendingSessions(
-	engine *sync.Engine, database *db.DB,
+	ctx context.Context, engine *sync.Engine, database *db.DB,
 ) {
 	cutoff := time.Now().Add(-signals.RecencyWindow).
 		UTC().Format(time.RFC3339)
 	ids, err := database.PendingSignalSessions(
-		context.Background(), cutoff,
+		ctx, cutoff,
 	)
 	if err != nil {
 		log.Printf("deferred recompute query: %v", err)
@@ -3056,9 +3939,82 @@ func recomputePendingSessions(
 		len(ids),
 	)
 	for _, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
 		// Errors are already logged by RecomputeSignals; the
 		// deferred-recompute loop is best-effort, the next
 		// pass will retry any that failed.
-		_ = engine.RecomputeSignals(context.Background(), id)
+		_ = engine.RecomputeSignals(ctx, id)
 	}
+}
+
+// recomputeStaleFriction retries the guarded friction backfill on the
+// scheduled reconcile tick. A current archive or disabled setting is a cheap
+// no-op.
+func recomputeStaleFriction(ctx context.Context, engine *sync.Engine) {
+	if _, err := engine.BackfillFriction(ctx); err != nil && ctx.Err() == nil {
+		log.Printf("friction backfill: %v", err)
+	}
+}
+
+// frictionReviewer reviews stale sessions in the background after each sync,
+// so enabling the Friction Log never delays a sync. Notify never blocks.
+type frictionReviewer struct {
+	kick   chan struct{}
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func newFrictionReviewer() *frictionReviewer {
+	return &frictionReviewer{kick: make(chan struct{}, 1), done: make(chan struct{})}
+}
+
+// Notify requests a review pass. Requests made during a pass coalesce into
+// one more pass.
+func (r *frictionReviewer) Notify() {
+	select {
+	case r.kick <- struct{}{}:
+	default:
+	}
+}
+
+// start runs reviews for engine. Each drain holds an idle work lease, so a
+// detached daemon does not shut down partway through a review backlog.
+func (r *frictionReviewer) start(
+	ctx context.Context, engine *sync.Engine, idle *server.IdleTracker,
+) {
+	ctx, r.cancel = context.WithCancel(ctx)
+	go func() {
+		defer close(r.done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-r.kick:
+			}
+			idle.Do(func() { drainFrictionReviews(ctx, engine) })
+		}
+	}()
+}
+
+// drainFrictionReviews repeats time-bounded passes while they make progress,
+// so a newly enabled archive catches up without waiting for reconcile ticks.
+// Each pass takes the sync lock once per session.
+func drainFrictionReviews(ctx context.Context, engine *sync.Engine) {
+	for ctx.Err() == nil {
+		processed, err := engine.BackfillFriction(ctx)
+		if err != nil && ctx.Err() == nil {
+			log.Printf("friction review: %v", err)
+		}
+		if processed == 0 {
+			return
+		}
+	}
+}
+
+// stop cancels any running pass and waits for it, so the engine can close.
+func (r *frictionReviewer) stop() {
+	r.cancel()
+	<-r.done
 }

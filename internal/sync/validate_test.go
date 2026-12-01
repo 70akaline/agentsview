@@ -12,6 +12,7 @@ import (
 )
 
 func TestSanitizeMessage(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name        string
 		in          db.Message
@@ -170,6 +171,7 @@ func TestSanitizeMessage(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			m := tc.in
 			stats := sanitizeMessage(&m)
 			assert.Equal(t, tc.wantRole, m.Role, "role")
@@ -188,6 +190,7 @@ func TestSanitizeMessage(t *testing.T) {
 // raw content length, after control runes are stripped it must match the
 // actually-stored byte length, not the original raw length.
 func TestSanitizeMessageRecomputesContentLength(t *testing.T) {
+	t.Parallel()
 	raw := "before\x1b]0;title\x07after"
 	m := db.Message{
 		Role:          "assistant",
@@ -219,7 +222,9 @@ func TestSanitizeMessageRecomputesContentLength(t *testing.T) {
 // and reduced by exactly the removed-byte count (not overwritten to
 // len(Content)) when control runes are stripped.
 func TestSanitizeMessageContentLengthDelta(t *testing.T) {
+	t.Parallel()
 	t.Run("semantic length preserved when nothing stripped", func(t *testing.T) {
+		t.Parallel()
 		content := "clean visible content"
 		// Model a thinking/reasoning-inclusive length that intentionally
 		// exceeds len(Content) by 100 bytes.
@@ -239,6 +244,7 @@ func TestSanitizeMessageContentLengthDelta(t *testing.T) {
 	})
 
 	t.Run("tool-only empty content with nonzero length preserved", func(t *testing.T) {
+		t.Parallel()
 		// Tool-only message: empty display Content but a nonzero work
 		// length set by the parser.
 		m := db.Message{
@@ -249,17 +255,18 @@ func TestSanitizeMessageContentLengthDelta(t *testing.T) {
 
 		stats := sanitizeMessage(&m)
 
-		assert.Equal(t, "", m.Content)
+		assert.Empty(t, m.Content)
 		assert.Equal(t, 0, stats.ControlCharsStripped, "nothing should be stripped")
 		assert.Equal(t, 4096, m.ContentLength,
 			"tool-only ContentLength must not be overwritten to len(Content)=0")
 	})
 
 	t.Run("reduced by exactly the removed-byte delta", func(t *testing.T) {
+		t.Parallel()
 		raw := "before\x1b]0;title\x07after"
 		sanitized := "before]0;titleafter"
 		removed := len(raw) - len(sanitized)
-		require.Greater(t, removed, 0, "this case requires bytes to be stripped")
+		require.Positive(t, removed, "this case requires bytes to be stripped")
 		// Semantic length intentionally larger than len(Content).
 		semantic := len(raw) + 100
 		m := db.Message{
@@ -279,11 +286,12 @@ func TestSanitizeMessageContentLengthDelta(t *testing.T) {
 	})
 
 	t.Run("thinking-inclusive length reduced by thinking delta", func(t *testing.T) {
+		t.Parallel()
 		content := "visible answer"
 		rawThinking := "think\x1b]0;title\x07more"
 		sanitizedThinking := "think]0;titlemore"
 		removed := len(rawThinking) - len(sanitizedThinking)
-		require.Greater(t, removed, 0, "this case requires thinking bytes to be stripped")
+		require.Positive(t, removed, "this case requires thinking bytes to be stripped")
 		m := db.Message{
 			Role:          "assistant",
 			Content:       content,
@@ -304,6 +312,7 @@ func TestSanitizeMessageContentLengthDelta(t *testing.T) {
 }
 
 func TestSanitizeMessageStripsNULFromResultContent(t *testing.T) {
+	t.Parallel()
 	inputRaw := "{\"cmd\":\"ls\x00 -la\"}"
 	inputClean := "{\"cmd\":\"ls -la\"}"
 	resultRaw := "tool\x00result"
@@ -345,6 +354,7 @@ func TestSanitizeMessageStripsNULFromResultContent(t *testing.T) {
 }
 
 func TestSanitizeUsageEvent(t *testing.T) {
+	t.Parallel()
 	ev := db.UsageEvent{
 		Source:                   "api\x1bcall",
 		Model:                    strings.Repeat("m", 200),
@@ -364,7 +374,7 @@ func TestSanitizeUsageEvent(t *testing.T) {
 	assert.Equal(t, 10, ev.OutputTokens)
 	assert.Equal(t, 0, ev.CacheCreationInputTokens)
 	assert.Equal(t, maxPlausibleTokens, ev.ReasoningTokens)
-	assert.Equal(t, "", ev.OccurredAt)
+	assert.Empty(t, ev.OccurredAt)
 	assert.Equal(t, "ok", ev.CostStatus)
 
 	assert.Equal(t, 1, stats.ControlCharsStripped)
@@ -375,6 +385,7 @@ func TestSanitizeUsageEvent(t *testing.T) {
 }
 
 func TestSanitizeUsageEventStripsDirtyModelPrefixBeforeClamp(t *testing.T) {
+	t.Parallel()
 	ev := db.UsageEvent{
 		Source: "api",
 		Model:  strings.Repeat("\x00", maxModelLen+16) + "claude-opus-4",
@@ -387,12 +398,14 @@ func TestSanitizeUsageEventStripsDirtyModelPrefixBeforeClamp(t *testing.T) {
 }
 
 func TestSanitizeSession(t *testing.T) {
+	t.Parallel()
 	first := "hi\x07there"
 	name := "clean name"
 	farPast := "1500-01-01T00:00:00Z"
 	good := "2026-06-20T10:00:00Z"
 	s := db.Session{
 		Project:      "proj\x1bx",
+		GroupKey:     "job\x00-a",
 		Machine:      "host",
 		AgentLabel:   "tri\x07age",
 		Entrypoint:   "sdk\x00cli",
@@ -405,6 +418,7 @@ func TestSanitizeSession(t *testing.T) {
 	stats := sanitizeSession(&s)
 
 	assert.Equal(t, "projx", s.Project)
+	assert.Equal(t, "job-a", s.GroupKey)
 	assert.Equal(t, "host", s.Machine)
 	assert.Equal(t, "triage", s.AgentLabel)
 	assert.Equal(t, "sdkcli", s.Entrypoint)
@@ -416,12 +430,13 @@ func TestSanitizeSession(t *testing.T) {
 	require.NotNil(t, s.EndedAt)
 	assert.Equal(t, good, *s.EndedAt)
 
-	// project + agent label + entrypoint + first message
-	assert.Equal(t, 4, stats.ControlCharsStripped)
+	// project + group key + agent label + entrypoint + first message
+	assert.Equal(t, 5, stats.ControlCharsStripped)
 	assert.Equal(t, 1, stats.TimestampsBlanked)
 }
 
 func TestValidateAndSanitizeAggregatesStats(t *testing.T) {
+	t.Parallel()
 	s := db.Session{Project: "p\x1bq"}
 	msgs := []db.Message{
 		{Role: "bogus", Content: "c\x07"},
@@ -439,13 +454,14 @@ func TestValidateAndSanitizeAggregatesStats(t *testing.T) {
 	assert.Equal(t, 1, stats.ModelClamped)
 	assert.Equal(t, 1, stats.TokensClamped)
 
-	assert.Equal(t, "", msgs[0].Role)
+	assert.Empty(t, msgs[0].Role)
 	assert.Equal(t, "c", msgs[0].Content)
 	assert.Equal(t, strings.Repeat("z", maxModelLen), msgs[1].Model)
 	assert.Equal(t, 0, events[0].InputTokens)
 }
 
 func TestValidateAndSanitizeNilArgs(t *testing.T) {
+	t.Parallel()
 	// All-nil call must not panic and must report no fixes.
 	stats := validateAndSanitize(nil, nil, nil)
 	assert.Equal(t, validationStats{}, stats)
@@ -455,6 +471,7 @@ func TestValidateAndSanitizeNilArgs(t *testing.T) {
 // running the pass over its own output yields no further fixes and an
 // identical result. This is what keeps fingerprints stable across pushes.
 func TestValidateAndSanitizeIdempotent(t *testing.T) {
+	t.Parallel()
 	s := db.Session{
 		Project:      "p\x1bq",
 		Cwd:          "/x",
@@ -529,6 +546,7 @@ func TestValidateAndSanitizeIdempotent(t *testing.T) {
 // path stores SanitizeUTF8(x), and the fingerprint/readback path applies
 // SanitizeUTF8 again, so it must be a fixed point.
 func TestSanitizeUTF8Idempotent(t *testing.T) {
+	t.Parallel()
 	inputs := []string{
 		"plain",
 		"keep\n\t\rwhitespace",
@@ -547,6 +565,7 @@ func TestSanitizeUTF8Idempotent(t *testing.T) {
 }
 
 func TestClampModelRuneBoundary(t *testing.T) {
+	t.Parallel()
 	// A multibyte rune straddling the cap must not be split, so the
 	// result stays valid UTF-8 (and re-sanitizing is a no-op).
 	m := strings.Repeat("a", maxModelLen-1) + "é" + "tail"

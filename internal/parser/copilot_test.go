@@ -1,7 +1,6 @@
 package parser
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -37,7 +36,7 @@ func parseCopilotTestSession(
 	t *testing.T, path, machine string,
 ) (*ParsedSession, []ParsedMessage, []ParsedUsageEvent, error) {
 	t.Helper()
-	return newCopilotTestProvider(t).parseSession(path, machine)
+	return newCopilotTestProvider(t).parseSession(t.Context(), path, machine)
 }
 
 // discoverCopilotTestSessions discovers Copilot sessions under root through the
@@ -46,7 +45,7 @@ func parseCopilotTestSession(
 func discoverCopilotTestSessions(t *testing.T, root string) []DiscoveredFile {
 	t.Helper()
 	provider := newCopilotTestProvider(t, root)
-	sources, err := provider.Discover(context.Background())
+	sources, err := provider.Discover(t.Context())
 	require.NoError(t, err)
 	if len(sources) == 0 {
 		return nil
@@ -86,6 +85,7 @@ func writeCopilotJSONL(
 // parseAndValidateHelper parses the session and fails the test on basic errors.
 func parseAndValidateHelper(t *testing.T, path string, machine string, wantMsgs int) (*ParsedSession, []ParsedMessage) {
 	t.Helper()
+
 	sess, msgs, _, err := parseCopilotTestSession(t, path, machine)
 	require.NoError(t, err)
 	require.NotNil(t, sess, "expected non-nil session")
@@ -266,6 +266,7 @@ func writeDirSession(
 	workspaceYAML string,
 ) string {
 	t.Helper()
+
 	dir := t.TempDir()
 	sessDir := filepath.Join(dir, sessID)
 	require.NoError(t, os.MkdirAll(sessDir, 0o755))
@@ -295,8 +296,10 @@ func TestParseCopilotSession_WorkspaceName(t *testing.T) {
 	path := writeDirSession(t, "ws-name", events, yaml)
 	sess, _ := parseAndValidateHelper(t, path, "m", 2)
 
-	// workspace.yaml name takes precedence over first user message.
-	assertEqual(t, "Fix Login Authentication Bug", sess.FirstMessage, "FirstMessage")
+	// A generated name is the session name; the first message stays
+	// the user's prompt.
+	assert.Equal(t, "Fix Login Authentication Bug", sess.SessionName)
+	assert.Equal(t, "Fix the login bug", sess.FirstMessage)
 }
 
 func TestParseCopilotSession_WorkspaceNameUserNamed(t *testing.T) {
@@ -310,8 +313,9 @@ func TestParseCopilotSession_WorkspaceNameUserNamed(t *testing.T) {
 	path := writeDirSession(t, "ws-user-named", events, yaml)
 	sess, _ := parseAndValidateHelper(t, path, "m", 2)
 
-	// user_named: true sessions also use name as FirstMessage.
-	assertEqual(t, "My Custom Session Name", sess.FirstMessage, "FirstMessage")
+	// A name the user chose is the session name.
+	assert.Equal(t, "My Custom Session Name", sess.SessionName)
+	assert.Equal(t, "Original prompt", sess.FirstMessage)
 }
 
 func TestParseCopilotSession_WorkspaceNameMissing(t *testing.T) {
@@ -522,6 +526,18 @@ func TestParseCopilotSession_ModelChange(t *testing.T) {
 
 	assertEqual(t, "claude-sonnet-4-6", msgs[1].Model, "msgs[1].Model")
 	assertEqual(t, "", msgs[0].Model, "msgs[0].Model")
+}
+
+func TestParseCopilotSession_AssistantModel(t *testing.T) {
+	path := writeCopilotJSONL(t,
+		`{"type":"session.start","data":{"sessionId":"assistant-model"},"timestamp":"2025-01-15T10:00:00Z"}`,
+		`{"type":"user.message","data":{"content":"Hello"},"timestamp":"2025-01-15T10:00:01Z"}`,
+		`{"type":"assistant.message","data":{"content":"Hi there","model":"claude-sonnet-4.6"},"timestamp":"2025-01-15T10:00:02Z"}`,
+	)
+
+	_, msgs := parseAndValidateHelper(t, path, "m", 2)
+
+	assert.Equal(t, "claude-sonnet-4-6", msgs[1].Model)
 }
 
 func TestParseCopilotSession_NoModel(t *testing.T) {
@@ -894,9 +910,156 @@ func TestParseCopilotSession_NoShutdown_NoUsageEvents(t *testing.T) {
 	path := writeCopilotJSONL(t,
 		`{"type":"session.start","data":{"sessionId":"no-shut","context":{"cwd":"/proj","branch":"main"}},"timestamp":"2025-01-15T10:00:00Z"}`,
 		`{"type":"user.message","data":{"content":"Hello"},"timestamp":"2025-01-15T10:00:01Z"}`,
-		`{"type":"assistant.message","data":{"content":"Hi."},"timestamp":"2025-01-15T10:00:02Z"}`,
+		`{"type":"assistant.message","data":{"content":"Hi.","model":"gpt-5.6-terra","outputTokens":42},"timestamp":"2025-01-15T10:00:02Z"}`,
 	)
 
-	_, _, usage := parseCopilotFull(t, path, "m")
+	_, msgs, usage := parseCopilotFull(t, path, "m")
 	assert.Empty(t, usage, "no shutdown event should produce no usage events")
+	assert.Equal(t, "gpt-5.6-terra", msgs[1].Model)
+	assert.JSONEq(t, `{"output_tokens":42}`, string(msgs[1].TokenUsage))
+}
+
+func TestParseCopilotSession_ShutdownUsageSuppressesMessageFallback(t *testing.T) {
+	path := writeCopilotJSONL(t,
+		`{"type":"session.start","data":{"sessionId":"shutdown-wins"},"timestamp":"2026-06-15T10:00:00Z"}`,
+		`{"type":"user.message","data":{"content":"Hello"},"timestamp":"2026-06-15T10:00:01Z"}`,
+		`{"type":"assistant.message","data":{"content":"Hi.","model":"gpt-5.6-terra","outputTokens":42},"timestamp":"2026-06-15T10:00:02Z"}`,
+		`{"type":"session.shutdown","data":{"modelMetrics":{"gpt-5.6-terra":{"usage":{"inputTokens":100,"outputTokens":50}}}},"timestamp":"2026-06-15T10:01:00Z"}`,
+	)
+
+	_, msgs, usage := parseCopilotFull(t, path, "m")
+
+	require.Len(t, usage, 1)
+	assert.Equal(t, 50, usage[0].OutputTokens)
+	assert.Empty(t, msgs[1].TokenUsage)
+}
+
+func TestCopilotResumedOutputAfterShutdown(t *testing.T) {
+	path := writeCopilotJSONL(t,
+		`{"type":"session.start","timestamp":"2026-09-01T10:00:00Z","data":{"sessionId":"resumed"}}`,
+		`{"type":"assistant.message","timestamp":"2026-09-01T10:00:01Z","data":{"content":"First","model":"gpt-5.4","outputTokens":3}}`,
+		`{"type":"session.shutdown","timestamp":"2026-09-01T10:00:02Z","data":{"modelMetrics":{"gpt-5.4":{"usage":{"outputTokens":3}}}}}`,
+		`{"type":"assistant.message","timestamp":"2026-09-01T11:00:00Z","data":{"content":"Later","model":"gpt-5.4","outputTokens":7}}`,
+	)
+	_, msgs, usage := parseCopilotFull(t, path, "local")
+	require.Len(t, usage, 1)
+	assert.Equal(t, 3, usage[0].OutputTokens)
+	assert.Empty(t, msgs[0].TokenUsage)
+	assert.JSONEq(t, `{"output_tokens":7}`, string(msgs[1].TokenUsage))
+}
+
+func TestParseCopilotSession_UsageRecords(t *testing.T) {
+	lines := []string{
+		`{"type":"session.start","timestamp":"2026-05-01T23:58:00Z","data":{"sessionId":"receipts"}}`,
+		`{"type":"user.message","data":{"content":"Hello"}}`,
+		`{"type":"session.usage_record","timestamp":"2026-05-01T23:59:00Z","data":{"usage":{"model":"claude-sonnet-4.6","inputTokens":100,"outputTokens":30,"cacheReadTokens":40,"cacheWriteTokens":10,"reasoningTokens":5}}}`,
+		`{"type":"session.usage_record","timestamp":"2026-05-02T00:01:00Z","data":{"usage":{"model":"claude-sonnet-4.6","inputTokens":200,"outputTokens":70,"cacheReadTokens":80,"cacheWriteTokens":20}}}`,
+		`{"type":"session.usage_record","timestamp":"2026-05-02T00:02:00Z","data":{"usage":{"model":"claude-sonnet-4.6"}}}`,
+	}
+	sess, _, events, err := parseCopilotTestSession(t, writeCopilotJSONL(t, lines...), "local")
+	require.NoError(t, err)
+	require.NotNil(t, sess)
+	require.Len(t, events, 2)
+	assert.True(t, sess.HasTotalOutputTokens)
+	assert.Equal(t, 100, sess.TotalOutputTokens)
+	assert.Equal(t, 200, sess.PeakContextTokens)
+	assert.Equal(t, "2026-05-01T23:59:00Z", events[0].OccurredAt)
+	assert.Equal(t, "2026-05-02T00:01:00Z", events[1].OccurredAt)
+	assert.Equal(t, 50, events[0].InputTokens)
+	assert.Equal(t, 40, events[0].CacheReadInputTokens)
+	assert.Equal(t, 10, events[0].CacheCreationInputTokens)
+	assert.Equal(t, 5, events[0].ReasoningTokens)
+	assert.Equal(t, 100, events[1].InputTokens)
+	for _, event := range events {
+		assert.Equal(t, "usage-record", event.Source)
+		assert.Equal(t, "claude-sonnet-4-6", event.Model)
+	}
+}
+
+func TestParseCopilotSession_UsageRecordsKeepUncoveredShutdown(t *testing.T) {
+	const coveredShutdown = `{"type":"session.shutdown","timestamp":"2026-09-01T12:03:00Z","data":{"modelMetrics":{"gpt-5.4":{"usage":{"inputTokens":100,"outputTokens":7}}}}}`
+	const laterShutdown = `{"type":"session.shutdown","timestamp":"2026-09-01T12:04:00Z","data":{"modelMetrics":{"gpt-5.4":{"usage":{"inputTokens":100,"outputTokens":7}}}}}`
+	for _, tc := range []struct {
+		name       string
+		extra      []string
+		wantOutput int
+		wantRows   int
+		withOutput bool
+	}{
+		{"crashed after receipt", nil, 507, 2, false},
+		{"next shutdown has no receipts", []string{coveredShutdown, laterShutdown}, 507, 2, false},
+		{"shutdown covers message output", nil, 507, 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := []string{
+				`{"type":"session.start","timestamp":"2026-09-01T12:00:00Z"}`,
+				`{"type":"user.message","data":{"content":"Hello"}}`,
+			}
+			if tc.withOutput {
+				lines = append(lines, `{"type":"assistant.message","timestamp":"2026-09-01T12:00:30Z","data":{"content":"First","model":"gpt-5.4","outputTokens":500}}`)
+			}
+			lines = append(lines,
+				`{"type":"session.shutdown","timestamp":"2026-09-01T12:01:00Z","data":{"modelMetrics":{"gpt-5.4":{"usage":{"inputTokens":1000,"outputTokens":500}}}}}`,
+				`{"type":"session.usage_record","timestamp":"2026-09-01T12:02:00Z","data":{"usage":{"model":"gpt-5.4","inputTokens":100,"outputTokens":7}}}`,
+			)
+			lines = append(lines, tc.extra...)
+			sess, _, events, err := parseCopilotTestSession(t, writeCopilotJSONL(t, lines...), "local")
+			require.NoError(t, err)
+			require.NotNil(t, sess)
+			assert.True(t, sess.HasTotalOutputTokens)
+			assert.Equal(t, tc.wantOutput, sess.TotalOutputTokens)
+			assert.True(t, sess.HasPeakContextTokens)
+			assert.Equal(t, 100, sess.PeakContextTokens)
+			require.Len(t, events, tc.wantRows)
+			assert.Equal(t, "usage-record", events[0].Source)
+			assert.Equal(t, 7, events[0].OutputTokens)
+			assert.Equal(t, "shutdown", events[1].Source)
+			assert.Equal(t, 1000, events[1].InputTokens)
+			assert.Equal(t, 500, events[1].OutputTokens)
+		})
+	}
+}
+
+func TestParseCopilotSession_UsageRecordReportedCost(t *testing.T) {
+	const receipt = `{"type":"session.usage_record","timestamp":"2026-09-01T12:01:00Z","data":{"usage":{"model":"gpt-5.4","inputTokens":100,"outputTokens":7}}}`
+	const emptyReceipt = `{"type":"session.usage_record","data":{"usage":{}}}`
+	const costOnly = `{"type":"session.shutdown","timestamp":"2026-09-01T12:02:00Z","data":{"totalNanoAiu":100000000}}`
+	const withMetrics = `{"type":"session.shutdown","timestamp":"2026-09-01T12:02:00Z","data":{"totalNanoAiu":100000000,"modelMetrics":{"gpt-5.4":{"usage":{"inputTokens":100,"outputTokens":7}}}}}`
+	for _, tc := range []struct {
+		name       string
+		lines      []string
+		wantCost   bool
+		wantOutput int
+		wantRows   int
+	}{
+		{"cost only covers receipt", []string{receipt, costOnly}, true, 7, 2},
+		{"empty receipts preserve reported cost", []string{receipt, costOnly, emptyReceipt, withMetrics, emptyReceipt}, true, 7, 2},
+		{"empty receipts before usable receipt preserve shutdown metrics", []string{emptyReceipt, withMetrics, emptyReceipt, receipt}, false, 14, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := append([]string{
+				`{"type":"session.start","timestamp":"2026-09-01T12:00:00Z"}`,
+				`{"type":"user.message","data":{"content":"Hello"}}`,
+			}, tc.lines...)
+			sess, _, events, err := parseCopilotTestSession(t, writeCopilotJSONL(t, lines...), "local")
+			require.NoError(t, err)
+			require.NotNil(t, sess)
+			assert.Equal(t, tc.wantOutput, sess.TotalOutputTokens)
+			require.Len(t, events, tc.wantRows)
+			assert.Equal(t, "usage-record", events[0].Source)
+			if tc.wantCost {
+				costEvent := events[len(events)-1]
+				require.NotNil(t, costEvent.Cost)
+				assert.Equal(t, money.MustParseDollars("0.001"), *costEvent.Cost)
+				assert.Equal(t, copilotReportedCostSource, costEvent.CostSource)
+				assert.Zero(t, costEvent.InputTokens)
+				assert.Zero(t, costEvent.OutputTokens)
+			} else {
+				for _, event := range events {
+					assert.Nil(t, event.Cost)
+					assert.Empty(t, event.CostSource)
+				}
+			}
+		})
+	}
 }

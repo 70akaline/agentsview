@@ -13,6 +13,7 @@ import (
 )
 
 func TestIsCodexFormatAgent(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		agent parser.AgentType
 		want  bool
@@ -27,6 +28,7 @@ func TestIsCodexFormatAgent(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(string(tt.agent), func(t *testing.T) {
+			t.Parallel()
 			assert.Equal(t, tt.want, isCodexFormatAgent(tt.agent))
 		})
 	}
@@ -36,6 +38,7 @@ func TestIsCodexFormatAgent(t *testing.T) {
 // resolution: one UUID with a live dated copy and a flat archived copy folds
 // to the dated one, exactly as it does for Codex.
 func TestDedupeTraeXPrefersDatedLayout(t *testing.T) {
+	t.Parallel()
 	const uuid = "019fbcca-9fd4-7d20-83dc-0762b2f839b3"
 	name := "rollout-2026-08-01T18-07-03-" + uuid + ".jsonl"
 	files := []parser.DiscoveredFile{
@@ -63,6 +66,7 @@ func TestDedupeTraeXPrefersDatedLayout(t *testing.T) {
 // agents share the rollout filename shape, so a UUID that exists under both
 // must survive as two files rather than collapsing into one.
 func TestDedupeKeepsTraeXAndCodexSeparate(t *testing.T) {
+	t.Parallel()
 	const uuid = "019fbcca-9fd4-7d20-83dc-0762b2f839b3"
 	name := "rollout-2026-08-01T18-07-03-" + uuid + ".jsonl"
 	files := []parser.DiscoveredFile{
@@ -91,6 +95,7 @@ func TestDedupeKeepsTraeXAndCodexSeparate(t *testing.T) {
 }
 
 func TestTraeXUsesIncrementalAppend(t *testing.T) {
+	t.Parallel()
 	assert.True(t, usesIncrementalAppend(string(parser.AgentTraeX)))
 	assert.True(t, usesIncrementalAppend(string(parser.AgentCodex)))
 	assert.False(t, usesIncrementalAppend(string(parser.AgentGemini)))
@@ -99,12 +104,13 @@ func TestTraeXUsesIncrementalAppend(t *testing.T) {
 // TestParseDiffLiveMtimeTraeXUsesTranscriptStat pins TraeX to the same
 // transcript-only live mtime Codex uses for the parse-diff raced guard.
 func TestParseDiffLiveMtimeTraeXUsesTranscriptStat(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "rollout-2026-08-01T18-07-03-x.jsonl")
 	require.NoError(t, os.WriteFile(path, []byte("{}\n"), 0o644))
 	info, err := os.Stat(path)
 	require.NoError(t, err)
 
-	got, err := parseDiffLiveMtime(parser.AgentTraeX, path)
+	got, err := parseDiffLiveMtime(t.Context(), parser.AgentTraeX, path)
 	require.NoError(t, err)
 	assert.Equal(t, info.ModTime().UnixNano(), got)
 }
@@ -112,8 +118,9 @@ func TestParseDiffLiveMtimeTraeXUsesTranscriptStat(t *testing.T) {
 // TestShouldSkipProviderSourceByDBIgnoresNonCodexFormat keeps the DB-aware
 // skip scoped to the Codex format family.
 func TestShouldSkipProviderSourceByDBIgnoresNonCodexFormat(t *testing.T) {
+	t.Parallel()
 	e := &Engine{}
-	assert.False(t, e.shouldSkipProviderSourceByDB(
+	assert.False(t, e.shouldSkipProviderSourceByDB(t.Context(),
 		parser.DiscoveredFile{Agent: parser.AgentGemini, Path: "/tmp/x.jsonl"},
 		parser.SourceFingerprint{},
 		parser.ProviderSyncSemantics{},
@@ -121,21 +128,22 @@ func TestShouldSkipProviderSourceByDBIgnoresNonCodexFormat(t *testing.T) {
 }
 
 func TestShouldSkipProviderSourceByDBScopesCodexFormatAgent(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	path := filepath.Join(t.TempDir(), "rollout.jsonl")
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID:        "codex:shared",
 		Agent:     string(parser.AgentCodex),
 		FilePath:  strPtr(path),
 		FileSize:  int64Ptr(128),
 		FileMtime: int64Ptr(456),
 	}))
-	require.NoError(t, database.SetSessionDataVersion(
+	require.NoError(t, database.SetSessionDataVersion(t.Context(),
 		"codex:shared", db.CurrentDataVersion(),
 	))
 
 	e := &Engine{db: database}
-	assert.False(t, e.shouldSkipProviderSourceByDB(
+	assert.False(t, e.shouldSkipProviderSourceByDB(t.Context(),
 		parser.DiscoveredFile{Agent: parser.AgentTraeX, Path: path},
 		parser.SourceFingerprint{Size: 128, MTimeNS: 456},
 		parser.ProviderSyncSemantics{},

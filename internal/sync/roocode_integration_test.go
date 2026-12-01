@@ -23,9 +23,10 @@ import (
 // every poll. SourceMtime must return the newer ui_messages.json mtime
 // from stat information alone.
 func TestSourceMtimeRooCodeUsesCompositeStat(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentRooCode: {root},
 		},
@@ -67,7 +68,7 @@ func TestSourceMtimeRooCodeUsesCompositeStat(t *testing.T) {
 	assert.Equal(
 		t,
 		messagesTime.UnixNano(),
-		engine.SourceMtime("roocode:"+rawID),
+		engine.SourceMtime(t.Context(), "roocode:"+rawID),
 		"SourceMtime must return the newer ui_messages.json mtime",
 	)
 }

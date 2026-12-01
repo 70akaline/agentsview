@@ -7,6 +7,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+
+	"go.kenn.io/agentsview/internal/parser"
 )
 
 // WatchBatchSyncer is the engine surface needed to classify and apply one
@@ -14,7 +16,7 @@ import (
 // planning without opening an archive.
 type WatchBatchSyncer interface {
 	SyncPathsContext(context.Context, []string) error
-	HasActiveSessionSourceBelow(agent, path string) (bool, error)
+	HasActiveSessionSourceBelow(ctx context.Context, agent, path string) (bool, error)
 	ReconciliationRootsForAgent(agent string) []string
 	ReconcileWatchRoots(context.Context, []string, bool) error
 	ReconcileWatchRootsAfterLostEvents(context.Context, []string, bool) error
@@ -91,12 +93,15 @@ type watchBatchPlan struct {
 }
 
 type watchBatchApplyError struct {
-	cause error
-	retry WatchBatch
+	cause     error
+	retry     WatchBatch
+	deferOnly bool
 }
 
-func (e *watchBatchApplyError) Error() string { return e.cause.Error() }
-func (e *watchBatchApplyError) Unwrap() error { return e.cause }
+func (e *watchBatchApplyError) Error() string                      { return e.cause.Error() }
+func (e *watchBatchApplyError) Unwrap() error                      { return e.cause }
+func (e *watchBatchApplyError) ReconciliationRetryDeferOnly() bool { return e.deferOnly }
+
 func (e *watchBatchApplyError) WatchRetryBatch() WatchBatch {
 	retry := e.retry
 	retry.Paths = append([]string(nil), retry.Paths...)
@@ -105,18 +110,68 @@ func (e *watchBatchApplyError) WatchRetryBatch() WatchBatch {
 }
 
 func watchBatchDeferOnlyError(err error) bool {
-	var paths interface{ ReconciliationRetryPaths() []string }
-	var deferOnly interface{ ReconciliationRetryDeferOnly() bool }
-	return errors.As(err, &paths) && errors.As(err, &deferOnly) &&
-		deferOnly.ReconciliationRetryDeferOnly()
+	if err == nil {
+		return false
+	}
+	pending := []error{err}
+	matched := false
+	for len(pending) > 0 {
+		next := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if next == nil {
+			continue
+		}
+		if _, isApply := next.(interface{ WatchRetryBatch() WatchBatch }); isApply {
+			deferOnly, ok := next.(interface{ ReconciliationRetryDeferOnly() bool })
+			if !ok || !deferOnly.ReconciliationRetryDeferOnly() {
+				return false
+			}
+			matched = true
+			continue
+		}
+		if joined, ok := next.(interface{ Unwrap() []error }); ok {
+			children := joined.Unwrap()
+			if len(children) == 0 {
+				return false
+			}
+			pending = append(pending, children...)
+			continue
+		}
+		if _, hasPaths := next.(interface{ ReconciliationRetryPaths() []string }); hasPaths {
+			deferOnly, ok := next.(interface{ ReconciliationRetryDeferOnly() bool })
+			if !ok || !deferOnly.ReconciliationRetryDeferOnly() {
+				return false
+			}
+			matched = true
+			continue
+		}
+		if wrapped, ok := next.(interface{ Unwrap() error }); ok {
+			cause := wrapped.Unwrap()
+			if cause == nil {
+				return false
+			}
+			pending = append(pending, cause)
+			continue
+		}
+		return false
+	}
+	return matched
 }
 
 func watchBatchReconciliationError(
 	cause error, paths, roots []string, full, lostEvents bool,
 ) error {
-	var scopedPaths interface{ ReconciliationRetryPaths() []string }
+	deferOnly := watchBatchDeferOnlyError(cause)
+	// When discovery and reconciliation finished cleanly and only deferred
+	// individual sources remain, the lost-events recovery pass is complete.
+	// Keeping LostEvents=true on a defer-only retry would re-enter forced
+	// overflow recovery and clear the caches that let deferred forks settle.
+	retryLostEvents := lostEvents && !deferOnly
+	scopedPaths, hasScopedPaths := errors.AsType[interface {
+		error
+		interface{ ReconciliationRetryPaths() []string }
+	}](cause)
 	var retryPaths []string
-	hasScopedPaths := errors.As(cause, &scopedPaths)
 	if hasScopedPaths {
 		retryPaths = watchDeduplicateStrings(scopedPaths.ReconciliationRetryPaths())
 		hasScopedPaths = len(retryPaths) > 0
@@ -124,37 +179,43 @@ func watchBatchReconciliationError(
 	if !hasScopedPaths {
 		retryPaths = watchDeduplicateStrings(paths)
 	}
-	var scoped interface{ ReconciliationRetryRoots() []string }
+	scoped, hasScoped := errors.AsType[interface {
+		error
+		interface{ ReconciliationRetryRoots() []string }
+	}](cause)
 	var retryRoots []string
-	hasScopedRoots := errors.As(cause, &scoped)
+	hasScopedRoots := hasScoped
 	if hasScopedRoots {
 		retryRoots = watchDeduplicateStrings(scoped.ReconciliationRetryRoots())
 	}
 	if !hasScopedRoots {
 		retryRoots = watchDeduplicateStrings(roots)
 	}
-	var overflow interface{ ReconciliationRetryOverflow() bool }
-	overflowed := errors.As(cause, &overflow) && overflow.ReconciliationRetryOverflow()
+	overflow, hasOverflow := errors.AsType[interface {
+		error
+		interface{ ReconciliationRetryOverflow() bool }
+	}](cause)
+	overflowed := hasOverflow && overflow.ReconciliationRetryOverflow()
 	if overflowed && len(retryPaths) == 0 && len(retryRoots) == 0 {
 		return &watchBatchApplyError{cause: cause, retry: WatchBatch{
-			FullSync: true, LostEvents: lostEvents,
-		}}
+			FullSync: true, LostEvents: retryLostEvents,
+		}, deferOnly: deferOnly}
 	}
 	if len(retryPaths) > 0 || len(retryRoots) > 0 {
 		return &watchBatchApplyError{cause: cause, retry: WatchBatch{
-			Paths: retryPaths, ReconcileRoots: retryRoots, LostEvents: lostEvents,
-		}}
+			Paths: retryPaths, ReconcileRoots: retryRoots, LostEvents: retryLostEvents,
+		}, deferOnly: deferOnly}
 	}
 	if full {
 		return &watchBatchApplyError{cause: cause, retry: WatchBatch{
-			FullSync: true, LostEvents: lostEvents,
-		}}
+			FullSync: true, LostEvents: retryLostEvents,
+		}, deferOnly: deferOnly}
 	}
-	retry := WatchBatch{FullSync: full, LostEvents: lostEvents}
+	retry := WatchBatch{FullSync: full, LostEvents: retryLostEvents}
 	if !full && !hasScopedRoots {
 		retry.ReconcileRoots = append([]string(nil), roots...)
 	}
-	return &watchBatchApplyError{cause: cause, retry: retry}
+	return &watchBatchApplyError{cause: cause, retry: retry, deferOnly: deferOnly}
 }
 
 func composeWatchBatchErrors(phases ...error) error {
@@ -171,30 +232,49 @@ func composeWatchBatchErrors(phases ...error) error {
 		return present[0]
 	}
 	combined := WatchBatch{}
+	var preparationSet bool
+	allDeferOnly := true
 	causes := make([]error, 0, len(present))
 	for _, phase := range present {
 		causes = append(causes, phase)
-		var retry interface{ WatchRetryBatch() WatchBatch }
-		if !errors.As(phase, &retry) {
+		if !watchBatchDeferOnlyError(phase) {
+			allDeferOnly = false
+		}
+		retry, hasRetry := errors.AsType[interface {
+			error
+			interface{ WatchRetryBatch() WatchBatch }
+		}](phase)
+		if !hasRetry {
 			continue
 		}
 		batch := retry.WatchRetryBatch()
+		if !preparationSet {
+			combined.preparedRecovery = batch.preparedRecovery
+			preparationSet = true
+		} else if combined.preparedRecovery != batch.preparedRecovery {
+			combined.preparedRecovery = nil
+		}
 		combined.Paths = append(combined.Paths, batch.Paths...)
 		combined.ReconcileRoots = append(combined.ReconcileRoots, batch.ReconcileRoots...)
 		combined.FullSync = combined.FullSync || batch.FullSync
 		combined.LostEvents = combined.LostEvents || batch.LostEvents
 	}
 	if combined.FullSync {
+		combined.preparedRecovery = nil
 		combined.Paths = nil
 		combined.ReconcileRoots = nil
 	} else {
 		combined.Paths = watchDeduplicateStrings(combined.Paths)
 		combined.ReconcileRoots = watchDeduplicateStrings(combined.ReconcileRoots)
 	}
-	return &watchBatchApplyError{cause: errors.Join(causes...), retry: combined}
+	return &watchBatchApplyError{
+		cause:     errors.Join(causes...),
+		retry:     combined,
+		deferOnly: allDeferOnly,
+	}
 }
 
-func planWatchBatch(
+func planWatchBatch(ctx context.Context,
 	engine WatchBatchSyncer,
 	batch WatchBatch,
 	recovery *WatchRecoveryScope,
@@ -255,7 +335,7 @@ func planWatchBatch(
 					"classifying watcher rename %q: %w", rename.Path, err,
 				)
 			}
-			hasDescendant, err := engine.HasActiveSessionSourceBelow(
+			hasDescendant, err := engine.HasActiveSessionSourceBelow(ctx,
 				rename.Agent, rename.Path,
 			)
 			if err != nil {
@@ -289,7 +369,7 @@ func ApplyWatchBatch(
 		_, err := owned.SyncWatchBatchThenRun(ctx, batch, recovery, nil)
 		return err
 	}
-	plan, err := planWatchBatch(engine, batch, recovery, os.Stat)
+	plan, err := planWatchBatch(ctx, engine, batch, recovery, os.Stat)
 	if err != nil {
 		return err
 	}
@@ -376,8 +456,15 @@ func (e *Engine) SyncWatchBatchThenRun(
 		return SyncStats{}, err
 	}
 	changed := false
+	preparation := &recoveryCachePreparation{prepared: batch.preparedRecovery == e && !batch.FullSync && len(batch.Renames) == 0}
+	ctx = context.WithValue(ctx, recoveryCachePreparationKey{}, preparation)
+	var titleRetry WatchBatch
+	ctx = context.WithValue(ctx, nativeTitleRetryContextKey{}, &titleRetry)
 	e.syncMu.Lock()
 	defer func() {
+		if len(titleRetry.Paths) > 0 {
+			err = composeWatchBatchErrors(err, &watchBatchApplyError{cause: errors.New("native title reconciliation failed"), retry: titleRetry})
+		}
 		e.clearCurrentProgress()
 		e.syncMu.Unlock()
 		if changed {
@@ -392,7 +479,7 @@ func (e *Engine) SyncWatchBatchThenRun(
 	if statPath == nil {
 		statPath = os.Stat
 	}
-	plan, err := planWatchBatch(e, batch, recovery, statPath)
+	plan, err := planWatchBatch(ctx, e, batch, recovery, statPath)
 	if err != nil {
 		return SyncStats{}, err
 	}
@@ -425,16 +512,22 @@ func (e *Engine) SyncWatchBatchThenRun(
 	}
 	var reconcilePhaseErr error
 	if len(reconcileRoots) > 0 {
-		reconcileStats, tombstoned, _, reconcileErr :=
-			e.reconcileScopedWatchRootsLocked(
-				ctx, "", reconcileRoots, false, plan.lostEvents, nil,
-			)
+		reconcileStats, tombstoned, _, reconcileErr := e.reconcileScopedWatchRootsLocked(
+			ctx, "", reconcileRoots, false, plan.lostEvents, nil,
+		)
 		mergeSyncStats(&stats, reconcileStats)
 		changed = changed || reconcileStats.hasSessionChanges() || tombstoned > 0
 		if reconcileErr != nil {
 			reconcilePhaseErr = watchBatchReconciliationError(
 				reconcileErr, nil, reconcileRoots, plan.full, plan.lostEvents,
 			)
+			_, localised := parser.IncompleteDiscoveryScopes(reconcileErr)
+			if preparation.prepared && localised && reconcileStats.Failed == 0 &&
+				reconcileStats.Deferred == 0 && !reconcileStats.Aborted {
+				if retry, ok := errors.AsType[*watchBatchApplyError](reconcilePhaseErr); ok && !retry.retry.FullSync {
+					retry.retry.preparedRecovery = e
+				}
+			}
 		}
 	}
 	if err := composeWatchBatchErrors(pathPhaseErr, reconcilePhaseErr); err != nil {
@@ -446,9 +539,12 @@ func (e *Engine) SyncWatchBatchThenRun(
 	if stats.Deferred > 0 {
 		return stats, nil
 	}
-	e.signalSched.flushAllInline()
 	e.clearCurrentProgress()
 	if work != nil {
+		// work typically reads or pushes SQLite rows, so settle deferred
+		// signal recomputes first. Without work, a flush would only undo
+		// the debounce: a live watcher batch arrives every few seconds.
+		e.signalSched.flushAllInline(ctx)
 		if err := work(); err != nil {
 			return stats, err
 		}

@@ -3,6 +3,7 @@ package parser
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -50,6 +51,75 @@ func claudeLayoutSpecIcodemateCLI() claudeLayoutSpec {
 	}
 }
 
+func (s *icodemateCLISourceSet) ParseSourceSize(
+	ctx context.Context, source SourceRef,
+) (int64, error) {
+	path, ok := s.pathFromSource(source)
+	if !ok {
+		return 0, errors.New("icodemate cli source path unavailable")
+	}
+	return claudeLayoutParseSourceSize(ctx, []string{path})
+}
+
+// claudeLayoutParseSourceSize returns the bytes a full parse of transcriptPaths
+// may read, including regular files in each transcript's tool-results
+// directories capped at maxPersistedToolResultSize per sidecar.
+func claudeLayoutParseSourceSize(
+	ctx context.Context, transcriptPaths []string,
+) (int64, error) {
+	var size int64
+	seenDirs := make(map[string]struct{})
+	for _, input := range transcriptPaths {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		info, err := os.Stat(input)
+		if err != nil {
+			return 0, err
+		}
+		size += info.Size()
+		for _, dir := range claudeToolResultDirs(input) {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			dir = filepath.Clean(dir)
+			if _, ok := seenDirs[dir]; ok {
+				continue
+			}
+			seenDirs[dir] = struct{}{}
+			err := filepath.WalkDir(dir, func(_ string, entry fs.DirEntry, walkErr error) error {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				if walkErr != nil {
+					if errors.Is(walkErr, os.ErrNotExist) {
+						return nil
+					}
+					if entry != nil && entry.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if entry.IsDir() {
+					return nil
+				}
+				sidecarInfo, infoErr := entry.Info()
+				if infoErr != nil {
+					return nil //nolint:nilerr // Optional persisted-output sidecar sizing ignores vanished or unreadable files.
+				}
+				if sidecarInfo.Mode().IsRegular() {
+					size += min(sidecarInfo.Size(), int64(maxPersistedToolResultSize))
+				}
+				return nil
+			})
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return 0, err
+			}
+		}
+	}
+	return size, nil
+}
+
 func (s *icodemateCLISourceSet) Parse(
 	ctx context.Context,
 	req ParseRequest,
@@ -59,7 +129,7 @@ func (s *icodemateCLISourceSet) Parse(
 	}
 	path, ok := s.pathFromSource(req.Source)
 	if !ok {
-		return ParseOutcome{}, fmt.Errorf("icodemate cli source path unavailable")
+		return ParseOutcome{}, errors.New("icodemate cli source path unavailable")
 	}
 	machine := firstNonEmptyJSONLString(req.Machine)
 	project := claudeProviderProject(ctx, firstNonEmptyJSONLString(
@@ -113,18 +183,21 @@ func (s *icodemateCLISourceSet) Parse(
 }
 
 // sourcesForToolResultPath maps a changed path under a per-session
-// tool-results directory back to the transcripts whose parses read it: the
-// owning session plus, for a root session's results, every subagent
-// transcript beneath it. It is consulted only for specs with sidecarSources.
+// tool-results directory back to its owning transcript. With subagentResults,
+// a root session's results also map to every subagent transcript beneath it,
+// whose parses and raw capture plans read the parent's results. Sync passes
+// it only for composite fingerprints: a transcript-only fingerprint cannot
+// change with a parent's result, so selecting the subagent would cost a hash
+// and never cause a parse.
 func (s claudeSourceSet) sourcesForToolResultPath(
-	root, changedPath string,
+	root, changedPath string, subagentResults bool,
 ) ([]SourceRef, error) {
 	root = filepath.Clean(root)
 	changedPath = filepath.Clean(changedPath)
 	rel, err := filepath.Rel(root, changedPath)
 	if err != nil || rel == ".." ||
 		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return nil, nil
+		return nil, nil //nolint:nilerr // A path outside the provider root is not a source candidate.
 	}
 	parts := strings.Split(rel, string(filepath.Separator))
 	toolResultsAt := slices.Index(parts, "tool-results")
@@ -147,7 +220,7 @@ func (s claudeSourceSet) sourcesForToolResultPath(
 		sources = append(sources, source)
 	}
 	add(ownerBase + ".jsonl")
-	if slices.Contains(parts[:toolResultsAt], "subagents") {
+	if !subagentResults || slices.Contains(parts[:toolResultsAt], "subagents") {
 		return sources, nil
 	}
 
@@ -205,7 +278,7 @@ func claudeLayoutCompositeFingerprint(
 			filepath.ToSlash(relativePath), sidecarHash,
 		)
 	}
-	return fmt.Sprintf("%x", h.Sum(nil)), size, mtime, nil
+	return hex.EncodeToString(h.Sum(nil)), size, mtime, nil
 }
 
 // ClaudeLayoutCompositeFileInfo reports the same aggregate size and mtime used
@@ -340,9 +413,9 @@ func parseIcodemateCLISession(
 	persistedOutputPathResolver func(string) (string, bool),
 ) ([]ParseResult, []string, error) {
 	results, excluded, err := claudeParseFile(
-		path, project, machine,
+		ctx, path, project, machine,
 		claudeParseOptions{
-			ctx: ctx, compatibleTitleEvents: true,
+			compatibleTitleEvents:       true,
 			persistedOutputPathResolver: persistedOutputPathResolver,
 		},
 	)
@@ -384,10 +457,9 @@ func applyIcodemateCLIIdentity(results []ParseResult) {
 					call.SubagentSessionID,
 				)
 				for n := range call.ResultEvents {
-					call.ResultEvents[n].SubagentSessionID =
-						icodemateCLISessionID(
-							call.ResultEvents[n].SubagentSessionID,
-						)
+					call.ResultEvents[n].SubagentSessionID = icodemateCLISessionID(
+						call.ResultEvents[n].SubagentSessionID,
+					)
 				}
 			}
 		}

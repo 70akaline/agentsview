@@ -4,6 +4,7 @@
 package parser
 
 import (
+	"context"
 	"encoding/json/v2"
 	"fmt"
 	"os"
@@ -151,7 +152,7 @@ func coworkSubagentTranscripts(encDir, cliSessionID string) []string {
 		subagentsDir,
 		func(path string, d os.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
-				return nil
+				return nil //nolint:nilerr // Discovery skips unavailable optional session paths.
 			}
 			name := d.Name()
 			if !strings.HasPrefix(name, "agent-") ||
@@ -218,7 +219,7 @@ func walkCoworkSessions(root string, fn func(transcriptPath string)) {
 		root,
 		func(path string, d os.DirEntry, err error) error {
 			if err != nil {
-				return nil
+				return nil //nolint:nilerr // Discovery skips unavailable optional session paths.
 			}
 			if d.IsDir() {
 				if path == root {
@@ -314,14 +315,14 @@ func extractCoworkAITitle(transcriptPath string) string {
 // parsed results plus session IDs the parser intentionally excluded
 // (prefixed), matching ParseClaudeSessionWithExclusions.
 func parseCoworkSession(
-	transcriptPath, machine string,
+	ctx context.Context, transcriptPath, machine string,
 ) ([]ParseResult, []string, error) {
 	metaPath := coworkMetaPathForTranscript(transcriptPath)
 	meta := readCoworkMeta(metaPath)
 	project := coworkProjectName(meta)
 
 	results, excluded, err := claudeParseWithExclusions(
-		transcriptPath, project, machine,
+		ctx, transcriptPath, project, machine,
 	)
 	if err != nil {
 		return nil, nil, err

@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"context"
 	"encoding/json/v2"
 	"fmt"
 	"os"
@@ -11,7 +12,7 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func parseWorkBuddySession(path, project, machine string) (*ParsedSession, []ParsedMessage, error) {
+func parseWorkBuddySession(ctx context.Context, path, project, machine string) (*ParsedSession, []ParsedMessage, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("stat %s: %w", path, err)
@@ -38,12 +39,13 @@ func parseWorkBuddySession(path, project, machine string) (*ParsedSession, []Par
 		startedAt     time.Time
 		endedAt       time.Time
 		firstMsg      string
+		sessionName   string
 		cwd           string
 		realUserCount int
 		malformed     int
 	)
 
-	lr := newLineReader(f, maxLineSize)
+	lr := newLineReaderContext(ctx, f, maxLineSize)
 	defer releaseLineReader(lr)
 	for {
 		line, ok := lr.next()
@@ -58,7 +60,7 @@ func parseWorkBuddySession(path, project, machine string) (*ParsedSession, []Par
 		root := gjson.Parse(line)
 		if c := root.Get("cwd").Str; cwd == "" && c != "" {
 			cwd = c
-			if extracted := ExtractProjectFromCwd(c); extracted != "" {
+			if extracted := ExtractProjectFromCwdWithBranchContext(ctx, c, ""); extracted != "" {
 				project = extracted
 			}
 			if !isSubagent {
@@ -76,6 +78,10 @@ func parseWorkBuddySession(path, project, machine string) (*ParsedSession, []Par
 		}
 
 		switch root.Get("type").Str {
+		case "ai-title":
+			if title := strings.TrimSpace(root.Get("aiTitle").Str); title != "" {
+				sessionName = title
+			}
 		case "message":
 			role, ok := workBuddyRole(root.Get("role").Str)
 			if !ok {
@@ -163,8 +169,9 @@ func parseWorkBuddySession(path, project, machine string) (*ParsedSession, []Par
 		ParentSessionID:  parentID,
 		RelationshipType: sourceTypeIfRel(isSubagent),
 		Cwd:              cwd,
-		MalformedLines:   malformed,
+		MalformedLines:   malformed + lr.SkippedLines(),
 		FirstMessage:     firstMsg,
+		SessionName:      sessionName,
 		StartedAt:        startedAt,
 		EndedAt:          endedAt,
 		MessageCount:     len(messages),

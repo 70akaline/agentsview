@@ -14,6 +14,7 @@ import (
 )
 
 func TestReconcileWatchRootsCommandCodeCompanionOnlyChangeReparsesOwner(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	project := filepath.Join(root, "project")
 	require.NoError(t, os.MkdirAll(project, 0o755))
@@ -25,7 +26,7 @@ func TestReconcileWatchRootsCommandCodeCompanionOnlyChangeReparsesOwner(t *testi
 	), 0o644))
 	require.NoError(t, os.WriteFile(meta, []byte(`{"title":"Original title"}`), 0o644))
 	database := dbtest.OpenTestDB(t)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentCommandCode: {root}},
 		Machine:   "test-machine",
 	})

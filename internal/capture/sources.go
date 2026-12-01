@@ -3,7 +3,7 @@ package capture
 import (
 	"bufio"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +16,7 @@ import (
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/parser"
+	"go.kenn.io/agentsview/internal/pricing"
 	"go.kenn.io/agentsview/internal/pricingrefresh"
 	"go.kenn.io/agentsview/internal/service"
 	syncer "go.kenn.io/agentsview/internal/sync"
@@ -223,7 +224,7 @@ func codexMetaMatches(
 		return false, err
 	}
 	if decodeErr != nil {
-		return false, nil
+		return false, nil //nolint:nilerr // Malformed source metadata does not match the requested session.
 	}
 	return record.Type == "session_meta" && strings.EqualFold(record.Payload.ID, id), nil
 }
@@ -460,6 +461,7 @@ func openCaptureEngine(
 	if err := ctx.Err(); err != nil {
 		return fail(err)
 	}
+	pricing.SetConfiguredAliases(config.PricingAliases(customPricing))
 	database.SetCustomPricing(customPricing)
 	agent := parser.AgentType(state.manifest.Provider)
 	disabled := make([]parser.AgentType, 0, len(parser.Registry)-1)
@@ -468,7 +470,7 @@ func openCaptureEngine(
 			disabled = append(disabled, def.Type)
 		}
 	}
-	engine := syncer.NewEngine(database, syncer.EngineConfig{
+	engine := syncer.NewEngine(ctx, database, syncer.EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			agent: {state.capturedProviderRoot()},
 		},

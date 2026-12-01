@@ -11,13 +11,17 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/agentsview/internal/dbtest"
 	"go.kenn.io/agentsview/internal/parser"
 	agentsync "go.kenn.io/agentsview/internal/sync"
+	"go.kenn.io/agentsview/internal/testjsonl"
 )
 
 // recordingProviderPollSyncer records ReconcileProviderRoots calls.
@@ -53,8 +57,8 @@ func (s *recordingProviderPollSyncer) ReconcileProviderRoots(
 	return err
 }
 
-func (s *recordingProviderPollSyncer) ReconcileProviderRootsGrouped(
-	ctx context.Context, groups []agentsync.ProviderRootsGroup,
+func (s *recordingProviderPollSyncer) PollProviderRootsGrouped(
+	ctx context.Context, groups []agentsync.ProviderRootsGroup, _ bool,
 ) error {
 	return reconcileGroupsSequentially(ctx, groups, s.ReconcileProviderRoots)
 }
@@ -74,13 +78,15 @@ func (s *recordingProviderPollSyncer) snapshot() []providerPollCall {
 
 // groupedCountingPollSyncer records each grouped reconcile call verbatim.
 type groupedCountingPollSyncer struct {
-	mu    sync.Mutex
-	calls [][]agentsync.ProviderRootsGroup
-	wake  chan struct{}
+	mu            sync.Mutex
+	calls         [][]agentsync.ProviderRootsGroup
+	authoritative []bool
+	wake          chan struct{}
+	reconcile     func([]agentsync.ProviderRootsGroup) error
 }
 
-func (s *groupedCountingPollSyncer) ReconcileProviderRootsGrouped(
-	_ context.Context, groups []agentsync.ProviderRootsGroup,
+func (s *groupedCountingPollSyncer) PollProviderRootsGrouped(
+	_ context.Context, groups []agentsync.ProviderRootsGroup, authoritative bool,
 ) error {
 	copied := make([]agentsync.ProviderRootsGroup, len(groups))
 	for i, group := range groups {
@@ -91,10 +97,14 @@ func (s *groupedCountingPollSyncer) ReconcileProviderRootsGrouped(
 	}
 	s.mu.Lock()
 	s.calls = append(s.calls, copied)
+	s.authoritative = append(s.authoritative, authoritative)
 	s.mu.Unlock()
 	select {
 	case s.wake <- struct{}{}:
 	default:
+	}
+	if s.reconcile != nil {
+		return s.reconcile(groups)
 	}
 	return nil
 }
@@ -103,6 +113,255 @@ func (s *groupedCountingPollSyncer) snapshot() [][]agentsync.ProviderRootsGroup 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([][]agentsync.ProviderRootsGroup(nil), s.calls...)
+}
+
+func TestUnwatchedPollFolderRelease(t *testing.T) {
+	for _, removed := range []string{"transcript", "project"} {
+		t.Run(fmt.Sprintf("missing %s reconciled before release", removed), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				root := filepath.Clean(t.TempDir())
+				project := requireExistingPollRoot(t, root, "project")
+				sourcePath := filepath.Join(project, "archived.jsonl")
+				require.NoError(t, os.WriteFile(sourcePath, []byte(
+					testjsonl.NewSessionBuilder().
+						AddClaudeUser("2024-01-01T00:00:00Z", "archived question").
+						String(),
+				), 0o600))
+				database := dbtest.OpenTestDB(t)
+				const sessionID = "archived"
+				engine := agentsync.NewEngine(t.Context(), database, agentsync.EngineConfig{
+					AgentDirs: map[parser.AgentType][]string{
+						parser.AgentClaude: {root},
+					},
+					Machine: "local",
+				})
+				t.Cleanup(engine.Close)
+				require.NoError(t, engine.ReconcileProviderRootsGrouped(
+					t.Context(), []agentsync.ProviderRootsGroup{{Agent: parser.AgentClaude, Roots: []string{root}}},
+				))
+				stored, err := database.GetSessionFull(t.Context(), sessionID)
+				require.NoError(t, err)
+				require.NotNil(t, stored)
+				assert.Nil(t, stored.SourceMissingAt)
+				coordinator := newUnwatchedPollCoordinatorWithTicks(
+					t.Context(), engine, make(chan time.Time), func() {},
+					func(run func()) { run() }, nil, time.Now, time.After,
+				)
+				t.Cleanup(coordinator.Stop)
+				obligation := agentsync.PollingObligation{
+					Key:           agentsync.FSNotifyFolderPollingPrefix + root + ":" + project,
+					Scopes:        []agentsync.PollingScope{{Agent: "claude", Root: project}},
+					ReleaseScopes: []agentsync.PollingScope{{Agent: "claude", Root: root}},
+					Probe:         project,
+				}
+				add := func(obligation agentsync.PollingObligation) error {
+					return coordinator.AddObligation(syncObligationToPoller(obligation))
+				}
+				release := coordinator.RemoveObligation
+				require.NoError(t, add(obligation))
+				if removed == "project" {
+					require.NoError(t, os.RemoveAll(project))
+				} else {
+					require.NoError(t, os.Remove(sourcePath))
+				}
+				coordinator.requestPoll()
+				synctest.Wait()
+				stored, err = database.GetSessionFull(t.Context(), sessionID)
+				require.NoError(t, err)
+				require.NotNil(t, stored)
+				assert.Nil(t, stored.SourceMissingAt,
+					"degraded polling cannot prove replacement-aware absence")
+				// The release's root pass can check replacements before marking a source missing.
+				require.NoError(t, release(obligation.Key))
+				time.Sleep(unwatchedPollInterval)
+				synctest.Wait()
+				assert.Empty(t, coordinator.currentPollObligations())
+				stored, err = database.GetSessionFull(t.Context(), sessionID)
+				require.NoError(t, err)
+				require.NotNil(t, stored)
+				assert.NotNil(t, stored.SourceMissingAt,
+					"final root reconciliation must mark the archived source missing")
+			})
+		})
+	}
+	t.Run("coordinator release state", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			folders      int
+			missingProbe bool
+			failed       bool
+			superseded   bool
+			replaced     bool
+			mirrorWatch  bool
+		}{
+			{name: "eight releases coalesce into one root pass", folders: 8, mirrorWatch: true},
+			{name: "folder recovery respects another provider's missing probe", folders: 1, missingProbe: true},
+			{name: "folder release retries after a failed pass", folders: 1, failed: true},
+			{name: "superseded folder disappears after failed pass", folders: 1, failed: true, superseded: true},
+			{name: "new release survives completion of an older pass", folders: 1, replaced: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					root := t.TempDir()
+					probe := filepath.Join(root, "tmp")
+					release := make(chan struct{})
+					started := make(chan struct{}, 1)
+					var fail atomic.Bool
+					fail.Store(tc.failed)
+					syncer := &groupedCountingPollSyncer{wake: make(chan struct{}, 4)}
+					syncer.reconcile = func([]agentsync.ProviderRootsGroup) error {
+						if tc.replaced {
+							started <- struct{}{}
+							<-release
+						}
+						if fail.Load() {
+							return os.ErrPermission
+						}
+						return nil
+					}
+					coordinator := newUnwatchedPollCoordinatorWithTicks(
+						t.Context(), syncer, make(chan time.Time), func() {},
+						func(run func()) { run() }, nil, time.Now, time.After,
+					)
+					t.Cleanup(func() {
+						select {
+						case <-release:
+						default:
+							close(release)
+						}
+						coordinator.Stop()
+					})
+					if tc.folders > 1 {
+						// Hold releases until the cooldown ends so they share one root pass.
+						coordinator.pollMu.Lock()
+						coordinator.lastCompletion = time.Now()
+						coordinator.pollMu.Unlock()
+					}
+					add := coordinator.AddObligation
+					releaseObligation := coordinator.RemoveObligation
+					if tc.mirrorWatch {
+						options := archivePushWatchWatcherOptions(nil, coordinator)
+						add = func(obligation pollingObligation) error {
+							return options.OnPollingRequired(agentsync.PollingObligation{
+								Key: obligation.Key, Probe: obligation.Probe,
+								Scopes: []agentsync.PollingScope{
+									{Agent: "claude", Root: obligation.Probe},
+									{Agent: "codex", Root: root},
+								},
+								ReleaseScopes: []agentsync.PollingScope{
+									{Agent: "claude", Root: root},
+									{Agent: "codex", Root: root},
+								},
+							})
+						}
+						releaseObligation = options.OnPollingReleased
+					}
+					var folders []string
+					var obligation pollingObligation
+					for i := range tc.folders {
+						folder := requireExistingPollRoot(t, root, fmt.Sprintf("project-%d", i))
+						folders = append(folders, folder)
+						obligation = pollingObligation{
+							Key:    "fsnotify-folder:" + root + ":" + folder,
+							Scopes: []pollingScope{{Agent: parser.AgentClaude, Root: folder}},
+							Probe:  folder,
+						}
+						if tc.folders > 1 {
+							obligation.Scopes = append(obligation.Scopes, pollingScope{Agent: parser.AgentCodex, Root: root})
+							obligation.ReleaseScopes = []pollingScope{
+								{Agent: parser.AgentClaude, Root: root},
+								{Agent: parser.AgentCodex, Root: root},
+							}
+						}
+						if tc.missingProbe {
+							obligation.Scopes = append(obligation.Scopes, pollingScope{Agent: parser.AgentGemini, Root: root})
+							require.NoError(t, coordinator.AddObligation(pollingObligation{
+								Key:    "gemini",
+								Scopes: []pollingScope{{Agent: parser.AgentGemini, Root: root}},
+								Probe:  probe,
+							}))
+						}
+						if tc.superseded {
+							require.NoError(t, coordinator.AddObligation(pollingObligation{
+								Key:    "fsnotify-runtime:" + root,
+								Scopes: []pollingScope{{Agent: parser.AgentClaude, Root: root}},
+								Probe:  root,
+							}))
+						}
+						require.NoError(t, add(obligation))
+						require.NoError(t, releaseObligation(obligation.Key))
+					}
+					want := []agentsync.ProviderRootsGroup{{Agent: parser.AgentClaude, Roots: folders}}
+					if tc.folders > 1 {
+						synctest.Wait()
+						assert.Empty(t, syncer.snapshot(), "folder releases must respect the poll cooldown")
+						time.Sleep(unwatchedPollInterval)
+						want[0].Roots = []string{root}
+						want = append(want, agentsync.ProviderRootsGroup{Agent: parser.AgentCodex, Roots: []string{root}})
+					}
+					if tc.superseded {
+						want[0].Roots = []string{root, folders[0]}
+					}
+					if tc.replaced {
+						requirePollWithin(t, started, time.Second)
+						require.NoError(t, add(obligation))
+						require.NoError(t, releaseObligation(obligation.Key))
+						close(release)
+					}
+					synctest.Wait()
+					assert.Equal(t, [][]agentsync.ProviderRootsGroup{want}, syncer.snapshot(),
+						"one pass must reconcile every released scope together")
+					// A release blocked by another provider's missing probe cannot
+					// finish in this pass, so the pass may compare metadata.
+					syncer.mu.Lock()
+					assert.Equal(t, []bool{!tc.missingProbe}, syncer.authoritative,
+						"a pass that can finish a release must reconcile instead of comparing metadata")
+					syncer.mu.Unlock()
+					if tc.folders > 1 {
+						assert.Empty(t, coordinator.currentPollObligations())
+						return
+					}
+					remaining := 1
+					if tc.missingProbe || tc.superseded {
+						remaining = 2
+					}
+					require.Len(t, coordinator.currentPollObligations(), remaining)
+					for _, pending := range coordinator.currentPollObligations() {
+						if pending.Key == obligation.Key {
+							assert.True(t, pending.releasePending,
+								"an incomplete or replaced release must retain polling ownership")
+						}
+					}
+					if tc.missingProbe {
+						require.NoError(t, os.Mkdir(probe, 0o755))
+						want = append(want, agentsync.ProviderRootsGroup{Agent: parser.AgentGemini, Roots: []string{root}})
+					}
+					if tc.superseded {
+						require.NoError(t, os.Remove(folders[0]))
+						want[0].Roots = []string{root}
+					}
+					fail.Store(false)
+					coordinator.requestPoll()
+					time.Sleep(unwatchedPollInterval)
+					synctest.Wait()
+					calls := syncer.snapshot()
+					require.Len(t, calls, 2)
+					assert.Equal(t, want, calls[1], "the retry must finish the pending release scopes")
+					if tc.missingProbe || tc.superseded {
+						pending := coordinator.currentPollObligations()
+						require.Len(t, pending, 1)
+						key := "gemini"
+						if tc.superseded {
+							key = "fsnotify-runtime:" + root
+						}
+						assert.Equal(t, key, pending[0].Key, "another obligation must survive the folder release")
+					} else {
+						assert.Empty(t, coordinator.currentPollObligations())
+					}
+				})
+			})
+		}
+	})
 }
 
 // TestUnwatchedPollIssuesOneGroupedReconcilePerPass is the cardinality
@@ -191,6 +450,8 @@ func TestUnwatchedPollDoesNotDragUnrelatedProvidersThroughOneProvidersGap(t *tes
 				agentACalls = append(agentACalls, c)
 			case parser.AgentOpenHands:
 				agentBCalls = append(agentBCalls, c)
+			default:
+				require.FailNowf(t, "unexpected agent", "got %v", c.Agent)
 			}
 		}
 		require.Len(t, agentACalls, 1, "provider A must have exactly one call")
@@ -237,11 +498,15 @@ func TestUnwatchedPollDoesNotDragUnrelatedProvidersThroughOneProvidersGap(t *tes
 		requirePollWithin(t, syncer.wake, time.Second)
 		requirePollWithin(t, syncer.wake, time.Second)
 
+		coordinator.Stop()
 		logMu.Lock()
 		output := logBuf.String()
 		logMu.Unlock()
 		assert.Contains(t, output, "polling 2 unwatched root(s)",
 			"log must report total root count, not per-group count")
+		assert.Contains(t, output, fmt.Sprintf("claude=[%s]", rootA))
+		assert.Contains(t, output, fmt.Sprintf("openhands=[%s]", rootB))
+		assert.Contains(t, output, "polled 2 unwatched root(s) in ")
 	})
 }
 
@@ -257,8 +522,10 @@ func (lw *lockedWriter) Write(p []byte) (n int, err error) {
 }
 
 // TestUnwatchedPollWaitsAfterAPassLongerThanTheInterval asserts that if the
-// previous pass took longer than the interval, the worker waits until
-// lastCompletion + interval before starting the next pass.
+// previous pass took longer than the interval, the worker waits as long as
+// that pass ran before starting the next one (issue 2567). A pass that takes
+// an hour must not restart two minutes later, so polling occupies at most half
+// of wall-clock time.
 func TestUnwatchedPollWaitsAfterAPassLongerThanTheInterval(t *testing.T) {
 	ticks := make(chan time.Time, 2)
 	passRelease := make(chan struct{})
@@ -329,9 +596,10 @@ func TestUnwatchedPollWaitsAfterAPassLongerThanTheInterval(t *testing.T) {
 	// Second tick arrives while the pass is running; gets buffered.
 	ticks <- t0.Add(unwatchedPollInterval)
 
-	// Advance "now" to simulate the pass taking longer than the interval.
+	// Advance "now" to simulate the pass taking an hour.
+	const passDuration = time.Hour
 	nowMu.Lock()
-	now = t0.Add(unwatchedPollInterval + 500*time.Millisecond)
+	now = t0.Add(passDuration)
 	nowMu.Unlock()
 
 	// Release the first pass.
@@ -341,15 +609,19 @@ func TestUnwatchedPollWaitsAfterAPassLongerThanTheInterval(t *testing.T) {
 	select {
 	case <-afterCh:
 	case <-time.After(2 * time.Second):
-		t.Fatal("expected after() to be called for cooldown wait")
+		require.FailNow(t, "expected after() to be called for cooldown wait")
 	}
 
 	afterMu.Lock()
 	args := append([]time.Duration(nil), afterArgs...)
 	afterMu.Unlock()
 	require.Len(t, args, 1)
-	assert.Greater(t, args[0], time.Duration(0),
-		"the cooldown must wait a positive duration when the pass ran over the interval")
+	assert.Equal(t, passDuration, args[0],
+		"the cooldown after a pass longer than the interval must equal that pass")
+	callMu.Lock()
+	calls := callCount
+	callMu.Unlock()
+	assert.Equal(t, 1, calls, "no second pass may start during the cooldown")
 }
 
 type manualProviderPollSyncer struct {
@@ -362,8 +634,8 @@ func (s *manualProviderPollSyncer) ReconcileProviderRoots(
 	return s.fn(ctx, agent, roots)
 }
 
-func (s *manualProviderPollSyncer) ReconcileProviderRootsGrouped(
-	ctx context.Context, groups []agentsync.ProviderRootsGroup,
+func (s *manualProviderPollSyncer) PollProviderRootsGrouped(
+	ctx context.Context, groups []agentsync.ProviderRootsGroup, _ bool,
 ) error {
 	return reconcileGroupsSequentially(ctx, groups, s.ReconcileProviderRoots)
 }
@@ -426,54 +698,45 @@ func TestUnwatchedPollAttemptsEveryProviderAfterOneFails(t *testing.T) {
 // TestUnwatchedPollDefersOnlyTheProviderWhoseProbeIsMissing asserts that a
 // missing probe defers only its own provider; the healthy provider still polls.
 func TestUnwatchedPollDefersOnlyTheProviderWhoseProbeIsMissing(t *testing.T) {
-	parent := t.TempDir()
-	sharedRoot := requireExistingPollRoot(t, parent, "shared")
-	probeA := filepath.Join(sharedRoot, "probe-a")
-	require.NoError(t, os.Mkdir(probeA, 0o755))
-	// probeB is intentionally absent — A's probe is missing.
+	synctest.Test(t, func(t *testing.T) {
+		parent := t.TempDir()
+		sharedRoot := requireExistingPollRoot(t, parent, "shared")
+		probeA := filepath.Join(sharedRoot, "probe-a")
+		require.NoError(t, os.Mkdir(probeA, 0o755))
+		// probeB is intentionally absent — A's probe is missing.
 
-	syncer := &recordingProviderPollSyncer{wake: make(chan struct{}, 4)}
-	coordinator := newUnwatchedPollCoordinatorWithTicks(
-		t.Context(), syncer, make(chan time.Time), func() {},
-		func(run func()) { run() }, nil,
-		time.Now, time.After,
-	)
-	t.Cleanup(coordinator.Stop)
+		syncer := &recordingProviderPollSyncer{wake: make(chan struct{}, 4)}
+		coordinator := newUnwatchedPollCoordinatorWithTicks(
+			t.Context(), syncer, make(chan time.Time), func() {},
+			func(run func()) { run() }, nil,
+			time.Now, time.After,
+		)
+		t.Cleanup(coordinator.Stop)
 
-	// Provider A: probe is missing → must be deferred.
-	missingProbeA := filepath.Join(sharedRoot, "missing-probe-a")
-	require.NoError(t, coordinator.AddObligation(pollingObligation{
-		Key:    "agent-a-root",
-		Scopes: []pollingScope{{Agent: parser.AgentClaude, Root: sharedRoot}},
-		Probe:  missingProbeA,
-	}))
-	// Provider B: probe is present → must be polled.
-	require.NoError(t, coordinator.AddObligation(pollingObligation{
-		Key:    "agent-b-root",
-		Scopes: []pollingScope{{Agent: parser.AgentOpenHands, Root: sharedRoot}},
-		Probe:  probeA, // present
-	}))
+		// Provider A: probe is missing → must be deferred.
+		missingProbeA := filepath.Join(sharedRoot, "missing-probe-a")
+		require.NoError(t, coordinator.AddObligation(pollingObligation{
+			Key:    "agent-a-root",
+			Scopes: []pollingScope{{Agent: parser.AgentClaude, Root: sharedRoot}},
+			Probe:  missingProbeA,
+		}))
+		// Provider B: probe is present → must be polled.
+		require.NoError(t, coordinator.AddObligation(pollingObligation{
+			Key:    "agent-b-root",
+			Scopes: []pollingScope{{Agent: parser.AgentOpenHands, Root: sharedRoot}},
+			Probe:  probeA, // present
+		}))
 
-	coordinator.requestPoll()
-	requirePollWithin(t, syncer.wake, time.Second)
+		coordinator.requestPoll()
+		requirePollWithin(t, syncer.wake, time.Second)
 
-	calls := syncer.snapshot()
-	require.Len(t, calls, 1,
-		"only the healthy provider must be called; the one with missing probe must be deferred")
-	assert.Equal(t, parser.AgentOpenHands, calls[0].Agent,
-		"the call must be for the healthy provider")
-	assert.Equal(t, []string{sharedRoot}, calls[0].Roots)
-
-	// Assert A was never called.
-	assert.Never(t, func() bool {
-		for _, c := range syncer.snapshot() {
-			if c.Agent == parser.AgentClaude {
-				return true
-			}
-		}
-		return false
-	}, 100*time.Millisecond, 10*time.Millisecond,
-		"provider A must never be called while its probe is missing")
+		calls := syncer.snapshot()
+		require.Len(t, calls, 1,
+			"only the healthy provider must be called; the one with missing probe must be deferred")
+		assert.Equal(t, parser.AgentOpenHands, calls[0].Agent,
+			"the call must be for the healthy provider")
+		assert.Equal(t, []string{sharedRoot}, calls[0].Roots)
+	})
 }
 
 // TestUnwatchedPollStopDuringCooldown asserts that Stop() returns immediately
@@ -540,7 +803,7 @@ func TestUnwatchedPollStopDuringCooldown(t *testing.T) {
 	select {
 	case <-afterBlocking:
 	case <-time.After(2 * time.Second):
-		t.Fatal("cooldown after() was not called")
+		require.FailNow(t, "cooldown after() was not called")
 	}
 
 	// Stop must return without waiting out the cooldown.
@@ -552,6 +815,34 @@ func TestUnwatchedPollStopDuringCooldown(t *testing.T) {
 	select {
 	case <-stopDone:
 	case <-time.After(2 * time.Second):
-		t.Fatal("Stop() did not return while in cooldown wait")
+		require.FailNow(t, "Stop() did not return while in cooldown wait")
 	}
+}
+
+func TestUnwatchedPollReleasesEngineSnapshotsWhenIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := requireExistingPollRoot(t, t.TempDir(), "claude")
+		syncer := &groupedCountingPollSyncer{wake: make(chan struct{}, 4)}
+		coordinator := newUnwatchedPollCoordinatorWithTicks(
+			t.Context(), syncer, make(chan time.Time), func() {},
+			func(run func()) { run() }, nil, time.Now, time.After,
+		)
+		t.Cleanup(coordinator.Stop)
+		require.NoError(t, coordinator.AddObligation(pollingObligation{
+			Key: "runtime", Scopes: []pollingScope{{Agent: parser.AgentClaude, Root: root}},
+		}))
+		coordinator.requestPoll()
+		synctest.Wait()
+		require.NoError(t, coordinator.RemoveObligation("runtime"))
+		for range 2 {
+			time.Sleep(unwatchedPollInterval)
+			coordinator.requestPoll()
+			synctest.Wait()
+		}
+
+		assert.Equal(t, [][]agentsync.ProviderRootsGroup{
+			{{Agent: parser.AgentClaude, Roots: []string{root}}},
+			{},
+		}, syncer.snapshot(), "the first idle pass releases snapshots once")
+	})
 }

@@ -15,6 +15,7 @@ import (
 )
 
 func TestReconcileWatchRootsAiderOverlappingRootsReuseStableRunIdentity(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	repo := filepath.Join(root, "repo")
 	require.NoError(t, os.MkdirAll(repo, 0o755))
@@ -29,7 +30,7 @@ func TestReconcileWatchRootsAiderOverlappingRootsReuseStableRunIdentity(t *testi
 	expectedID := "aider:" + expectedRawID
 
 	database := dbtest.OpenTestDB(t)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentAider: {root, repo},
 		},
@@ -56,6 +57,7 @@ func TestReconcileWatchRootsAiderOverlappingRootsReuseStableRunIdentity(t *testi
 }
 
 func TestReconcileWatchRootsAiderScansOneLargeContainerOnce(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	repo := filepath.Join(root, "repo")
 	require.NoError(t, os.MkdirAll(repo, 0o755))
@@ -74,7 +76,7 @@ func TestReconcileWatchRootsAiderScansOneLargeContainerOnce(t *testing.T) {
 		[]byte(history.String()), 0o644,
 	))
 	database := dbtest.OpenTestDB(t)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentAider: {root}},
 		Machine:   "test-machine",
 	})
@@ -90,6 +92,7 @@ func TestReconcileWatchRootsAiderScansOneLargeContainerOnce(t *testing.T) {
 }
 
 func TestReconcileWatchRootsAiderTombstonesDeletedVirtualRun(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	repo := filepath.Join(root, "repo")
 	require.NoError(t, os.MkdirAll(repo, 0o755))
@@ -107,7 +110,7 @@ func TestReconcileWatchRootsAiderTombstonesDeletedVirtualRun(t *testing.T) {
 	deletedID := "aider:" + deletedRawID
 
 	database := dbtest.OpenTestDB(t)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentAider: {root}},
 		Machine:   "test-machine",
 	})
@@ -129,6 +132,7 @@ func TestReconcileWatchRootsAiderTombstonesDeletedVirtualRun(t *testing.T) {
 }
 
 func TestReconcileWatchRootsAiderTombstonesDeletedRunWhenPositionIsReused(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	repo := filepath.Join(root, "repo")
 	require.NoError(t, os.MkdirAll(repo, 0o755))
@@ -147,7 +151,7 @@ func TestReconcileWatchRootsAiderTombstonesDeletedRunWhenPositionIsReused(t *tes
 	shiftedID := "aider:" + shiftedRawID
 
 	database := dbtest.OpenTestDB(t)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentAider: {root}},
 		Machine:   "test-machine",
 	})

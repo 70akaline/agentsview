@@ -2,6 +2,7 @@ package parser
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -84,7 +85,7 @@ func (p *positronProvider) Parse(
 	}
 	path, project, ok := p.sources.pathFromSource(req.Source)
 	if !ok {
-		return ParseOutcome{}, fmt.Errorf("positron source path unavailable")
+		return ParseOutcome{}, errors.New("positron source path unavailable")
 	}
 	if req.Source.ProjectHint != "" {
 		project = req.Source.ProjectHint
@@ -149,7 +150,7 @@ func (p *positronProvider) parseSession(
 	}
 
 	// Reuse VSCode Copilot parsing logic since formats are identical.
-	sess, msgs, err := parseVSCodeCopilotData(data, path, project, machine)
+	sess, msgs, err := parseVSCodeCopilotData(data, path, project, machine, AgentPositron)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -382,7 +383,7 @@ func (s positronSourceSet) Fingerprint(
 	}
 	path, _, ok := s.pathFromSource(source)
 	if !ok {
-		return SourceFingerprint{}, fmt.Errorf("positron source path unavailable")
+		return SourceFingerprint{}, errors.New("positron source path unavailable")
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -405,7 +406,7 @@ func (s positronSourceSet) Fingerprint(
 			}
 		}
 	}
-	fingerprint.Hash, err = vscodeCopilotSourceHash(path, workspacePath)
+	fingerprint.Hash, err = vscodeCopilotSourceHash(ctx, path, workspacePath)
 	if err != nil {
 		return SourceFingerprint{}, err
 	}
@@ -595,6 +596,9 @@ func positronWorkspaceProject(root, hash string) string {
 
 func positronProviderCapabilities() Capabilities {
 	return Capabilities{
+		Sync: ProviderSyncSemantics{
+			FingerprintHashRequiredForFreshness: true,
+		},
 		Source: SourceCapabilities{
 			DiscoverSources:      CapabilitySupported,
 			StreamingDiscovery:   CapabilitySupported,
@@ -610,6 +614,7 @@ func positronProviderCapabilities() Capabilities {
 		},
 		Content: ContentCapabilities{
 			FirstMessage:         CapabilitySupported,
+			SessionName:          CapabilitySupported,
 			ToolCalls:            CapabilitySupported,
 			ToolResults:          CapabilitySupported,
 			Thinking:             CapabilitySupported,

@@ -1,6 +1,8 @@
+import { InsightsService } from "../api/generated/index";
 import { describe, it, expect, vi, beforeEach } from "vite-plus/test";
 import { insights } from "./insights.svelte.js";
-import type { Insight, Session } from "../api/types.js";
+import type { Session } from "../api/types.js";
+import type { DbInsight as Insight } from "../api/generated/index.js";
 
 const api = vi.hoisted(() => {
   class MockApiError extends Error {
@@ -22,17 +24,13 @@ const api = vi.hoisted(() => {
 
 const ApiError = api.ApiError;
 
-const runtimeMocks = vi.hoisted(() => ({
-  callGenerated: vi.fn((request: () => Promise<unknown>, _signal?: AbortSignal) => request()),
-}));
-
 vi.mock("../api/client.js", () => ({
   generateInsight: api.generateInsight,
 }));
 
 vi.mock("../api/runtime.js", () => ({
   ApiError: api.ApiError,
-  callGenerated: runtimeMocks.callGenerated,
+
   isAbortError: vi.fn(() => false),
 }));
 
@@ -62,6 +60,19 @@ function makeInsight(overrides: Partial<Insight> = {}): Insight {
 
 function makeSession(overrides: Partial<Session> = {}): Session {
   return {
+    compaction_count: 0,
+    consecutive_failure_max: 0,
+    edit_churn_count: 0,
+    ended_with_role: "",
+    final_failure_streak: 0,
+    has_peak_context_tokens: false,
+    has_total_output_tokens: false,
+    mid_task_compaction_count: 0,
+    outcome: "",
+    outcome_confidence: "",
+    secret_leak_count: 0,
+    tool_failure_signal_count: 0,
+    tool_retry_count: 0,
     id: "run:session-1",
     project: "proj-a",
     machine: "local",
@@ -85,6 +96,7 @@ beforeEach(() => {
   insights.selectedId = null;
   insights.selectedTaskId = null;
   insights.loading = false;
+  insights.error = null;
   insights.tasks = [];
   insights.setDateFrom("2025-01-15");
   insights.setDateTo("2025-01-15");
@@ -92,22 +104,14 @@ beforeEach(() => {
   insights.setCannedKind("prompt_maturity_review");
   insights.setProject("");
   insights.setAgent("claude");
+  insights.agentChosen = false;
   insights.setSessionAgent("");
   insights.setAutomatedScope("human");
   insights.promptText = "";
-  runtimeMocks.callGenerated.mockReset();
-  runtimeMocks.callGenerated.mockImplementation(
-    (request: () => Promise<unknown>, _signal?: AbortSignal) => request(),
-  );
 });
 
 describe("load", () => {
   it("aborts an obsolete list read without aborting generation", async () => {
-    const signals: AbortSignal[] = [];
-    runtimeMocks.callGenerated.mockImplementation((request, signal) => {
-      signals.push(signal as AbortSignal);
-      return request();
-    });
     vi.mocked(api.listInsights)
       .mockImplementationOnce(() => new Promise(() => {}))
       .mockResolvedValueOnce({ insights: [] });
@@ -116,23 +120,22 @@ describe("load", () => {
     await Promise.resolve();
     await insights.load();
 
-    expect(signals[0]?.aborted).toBe(true);
+    expect(vi.mocked(InsightsService.getApiV1Insights).mock.calls[0]?.[1]?.signal?.aborted).toBe(
+      true,
+    );
     expect(api.generateInsight).not.toHaveBeenCalled();
   });
 
   it("aborts the list read on page teardown", async () => {
-    const signals: AbortSignal[] = [];
-    runtimeMocks.callGenerated.mockImplementation((request, signal) => {
-      signals.push(signal as AbortSignal);
-      return request();
-    });
     vi.mocked(api.listInsights).mockImplementationOnce(() => new Promise(() => {}));
 
     void insights.load();
     await Promise.resolve();
     insights.cancelInFlightReads();
 
-    expect(signals[0]?.aborted).toBe(true);
+    expect(vi.mocked(InsightsService.getApiV1Insights).mock.calls[0]?.[1]?.signal?.aborted).toBe(
+      true,
+    );
   });
 
   it("fetches insights and updates state", async () => {
@@ -147,6 +150,22 @@ describe("load", () => {
     expect(api.listInsights).toHaveBeenCalledWith();
     expect(insights.items).toHaveLength(2);
     expect(insights.loading).toBe(false);
+  });
+
+  it("reports a failed list read, keeps saved reports, and clears the error on success", async () => {
+    const saved = makeInsight({ id: 2 });
+    insights.items = [saved];
+    vi.mocked(api.listInsights).mockRejectedValueOnce(new Error("insights table missing"));
+    await insights.load();
+
+    expect(insights.items).toEqual([saved]);
+    expect(insights.error).toBe("insights table missing");
+
+    vi.mocked(api.listInsights).mockResolvedValueOnce({ insights: [makeInsight({ id: 3 })] });
+    await insights.load();
+
+    expect(insights.error).toBeNull();
+    expect(insights.items).toHaveLength(1);
   });
 
   it("clears selectedId when insight no longer in list", async () => {
@@ -172,43 +191,7 @@ describe("load", () => {
   });
 });
 
-describe("setDateFrom / setDateTo", () => {
-  it("updates dateFrom without reloading", () => {
-    insights.setDateFrom("2025-02-01");
-
-    expect(insights.dateFrom).toBe("2025-02-01");
-    expect(api.listInsights).not.toHaveBeenCalled();
-  });
-
-  it("updates dateTo without reloading", () => {
-    insights.setDateTo("2025-02-07");
-
-    expect(insights.dateTo).toBe("2025-02-07");
-    expect(api.listInsights).not.toHaveBeenCalled();
-  });
-});
-
-describe("setType", () => {
-  it("updates type without reloading", () => {
-    insights.setType("agent_analysis");
-
-    expect(insights.type).toBe("agent_analysis");
-    expect(api.listInsights).not.toHaveBeenCalled();
-  });
-});
-
 describe("date range mode switching", () => {
-  it("syncs dateTo = dateFrom for single-day mode", () => {
-    insights.setDateFrom("2025-01-13");
-    insights.setDateTo("2025-01-17");
-    expect(insights.dateTo).toBe("2025-01-17");
-
-    // Simulate switching to single-day mode
-    insights.setDateTo(insights.dateFrom);
-    expect(insights.dateFrom).toBe("2025-01-13");
-    expect(insights.dateTo).toBe("2025-01-13");
-  });
-
   it("generates with range dates when set", async () => {
     insights.setDateFrom("2025-01-13");
     insights.setDateTo("2025-01-17");
@@ -231,37 +214,6 @@ describe("date range mode switching", () => {
       expect.any(Function),
       expect.any(Function),
     );
-  });
-
-  it("generates with same date when synced", async () => {
-    insights.setDateFrom("2025-01-15");
-    insights.setDateTo("2025-01-15");
-
-    const mockHandle = {
-      abort: vi.fn(),
-      done: Promise.resolve(makeInsight({ id: 1 })),
-    };
-    vi.mocked(api.generateInsight).mockReturnValueOnce(mockHandle);
-
-    insights.generate();
-
-    expect(api.generateInsight).toHaveBeenCalledWith(
-      expect.objectContaining({
-        date_from: "2025-01-15",
-        date_to: "2025-01-15",
-      }),
-      expect.any(Function),
-      expect.any(Function),
-    );
-  });
-});
-
-describe("setProject", () => {
-  it("updates project without reloading", () => {
-    insights.setProject("my-app");
-
-    expect(insights.project).toBe("my-app");
-    expect(api.listInsights).not.toHaveBeenCalled();
   });
 });
 
@@ -299,6 +251,64 @@ describe("selectedItem", () => {
 });
 
 describe("generate (multi-task)", () => {
+  it.each(["daily_activity", "llm_canned", "agent_analysis"] as const)(
+    "leaves the %s agent to the server until the user chooses one",
+    (type) => {
+      api.generateInsight.mockReturnValue({ abort: vi.fn(), done: new Promise(() => {}) });
+      insights.setType(type);
+      if (type === "agent_analysis") {
+        insights.generateForSession(makeSession());
+      } else {
+        insights.generate();
+      }
+
+      expect(api.generateInsight).toHaveBeenCalledOnce();
+      expect(api.generateInsight.mock.lastCall?.[0].agent).toBeUndefined();
+
+      insights.setAgent("gemini");
+      insights.generate();
+      expect(api.generateInsight.mock.lastCall?.[0].agent).toBe("gemini");
+    },
+  );
+
+  it("starts independent report and session tasks without crypto.randomUUID", () => {
+    // Non-localhost HTTP origins do not expose crypto.randomUUID.
+    vi.stubGlobal("crypto", {});
+    const abortReport = vi.fn();
+    const abortSession = vi.fn();
+    vi.mocked(api.generateInsight)
+      .mockReturnValueOnce({ abort: abortReport, done: new Promise(() => {}) })
+      .mockReturnValueOnce({ abort: abortSession, done: new Promise(() => {}) });
+
+    try {
+      insights.setType("llm_canned");
+      insights.generate();
+      insights.generateForSession(makeSession());
+
+      expect(api.generateInsight).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ type: "llm_canned", llm_opt_in: true }),
+        expect.any(Function),
+        expect.any(Function),
+      );
+      expect(api.generateInsight).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ type: "agent_analysis", session_id: "run:session-1" }),
+        expect.any(Function),
+        expect.any(Function),
+      );
+      expect(insights.tasks).toHaveLength(2);
+      insights.cancelTask(insights.tasks[0]!.clientId);
+      expect(abortReport).toHaveBeenCalledOnce();
+      expect(abortSession).not.toHaveBeenCalled();
+      insights.cancelTask(insights.tasks[1]!.clientId);
+      expect(abortSession).toHaveBeenCalledOnce();
+    } finally {
+      api.generateInsight.mockReset();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("includes the browser timezone so summaries align with the dashboard", () => {
     const mockHandle = {
       abort: vi.fn(),
@@ -403,6 +413,38 @@ describe("generate (multi-task)", () => {
       expect.any(Function),
     );
     expect(insights.selectedTaskId).toBe(insights.tasks[0]?.clientId);
+  });
+
+  it("generates and retries a tool-effectiveness report for a single session", async () => {
+    vi.mocked(api.generateInsight)
+      .mockReturnValueOnce({
+        abort: vi.fn(),
+        done: Promise.reject(new Error("report failed validation")),
+      })
+      .mockReturnValueOnce({ abort: vi.fn(), done: new Promise(() => {}) });
+
+    insights.generateForSession(makeSession(), "tool_effectiveness");
+    const expected = expect.objectContaining({
+      type: "tool_effectiveness",
+      date_from: "2026-07-05",
+      date_to: "2026-07-05",
+      session_id: "run:session-1",
+    });
+    expect(api.generateInsight).toHaveBeenLastCalledWith(
+      expected,
+      expect.any(Function),
+      expect.any(Function),
+    );
+
+    const clientId = insights.tasks[0]!.clientId;
+    await vi.waitFor(() => expect(insights.tasks[0]!.status).not.toBe("generating"));
+    insights.retryTask(clientId);
+    expect(api.generateInsight).toHaveBeenCalledTimes(2);
+    expect(api.generateInsight).toHaveBeenLastCalledWith(
+      expected,
+      expect.any(Function),
+      expect.any(Function),
+    );
   });
 
   it("sends only visible session scope for canned recommendations", async () => {
@@ -515,6 +557,7 @@ describe("generate (multi-task)", () => {
     expect(failedTask.status).toBe("error");
 
     insights.promptText = "A different current focus";
+    insights.setAgent("gemini");
     insights.setSessionAgent("claude");
     insights.retryTask(failedTask.clientId);
 
@@ -740,12 +783,25 @@ describe("deleteItem", () => {
   });
 });
 
-describe("setAgent", () => {
-  it("updates agent without reloading", () => {
-    insights.setAgent("codex");
-
+describe("applyDefaultAgent", () => {
+  it("adopts the configured default until the picker chooses an agent", () => {
+    insights.applyDefaultAgent("codex");
     expect(insights.agent).toBe("codex");
-    expect(api.listInsights).not.toHaveBeenCalled();
+
+    insights.applyDefaultAgent("gemini");
+    expect(insights.agent).toBe("gemini");
+
+    insights.setAgent("kiro");
+    insights.applyDefaultAgent("codex");
+    expect(insights.agent).toBe("kiro");
+  });
+
+  it("keeps the current agent for unknown or absent values", () => {
+    insights.applyDefaultAgent("claude-code");
+    expect(insights.agent).toBe("claude");
+
+    insights.applyDefaultAgent(undefined);
+    expect(insights.agent).toBe("claude");
   });
 });
 
@@ -790,13 +846,32 @@ describe("cancelAll", () => {
 });
 
 describe("load error handling", () => {
-  it("clears items on API error", async () => {
+  it("does not bring back a report deleted while a list read was in flight", async () => {
+    const kept = makeInsight({ id: 1 });
+    const deleted = makeInsight({ id: 2 });
+    insights.items = [kept, deleted];
+    let resolveList!: (value: { insights: Insight[] }) => void;
+    vi.mocked(api.listInsights).mockImplementationOnce(
+      () => new Promise((resolve) => (resolveList = resolve)),
+    );
+    const listing = insights.load();
+
+    await insights.deleteItem(2);
+    resolveList({ insights: [kept, deleted] });
+    await listing;
+
+    expect(insights.items.map((item) => item.id)).toEqual([1]);
+    expect(insights.loading).toBe(false);
+  });
+
+  it("keeps items and reports the error on API error", async () => {
     insights.items = [makeInsight({ id: 1 })];
     vi.mocked(api.listInsights).mockRejectedValueOnce(new Error("network error"));
 
     await insights.load();
 
-    expect(insights.items).toHaveLength(0);
+    expect(insights.items).toHaveLength(1);
+    expect(insights.error).toBe("network error");
     expect(insights.loading).toBe(false);
   });
 

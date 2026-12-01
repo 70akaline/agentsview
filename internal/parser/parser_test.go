@@ -22,28 +22,48 @@ func TestGetProjectName(t *testing.T) {
 		want string
 	}{
 		{"simple name", "my-project", "my_project"},
-		{"encoded path with code",
-			"-Users-alice-code-my-app", "my_app"},
-		{"encoded path with projects",
-			"-Users-alice-projects-api-server", "api_server"},
-		{"encoded path with repos",
-			"-home-user-repos-frontend", "frontend"},
-		{"encoded path without marker",
-			"-Users-alice", "alice"},
+		{
+			"encoded path with code",
+			"-Users-alice-code-my-app", "my_app",
+		},
+		{
+			"encoded path with projects",
+			"-Users-alice-projects-api-server", "api_server",
+		},
+		{
+			"encoded path with repos",
+			"-home-user-repos-frontend", "frontend",
+		},
+		{
+			"encoded path without marker",
+			"-Users-alice", "alice",
+		},
 		{"empty", "", ""},
 		{"no prefix", "plain_name", "plain_name"},
-		{"with src marker",
-			"-Users-alice-src-my-lib", "my_lib"},
-		{"multi-word after marker",
-			"-Users-alice-code-my-cool-project", "my_cool_project"},
-		{"deeply nested",
-			"-Users-alice-code-org-team-repo", "org_team_repo"},
-		{"unicode components",
-			"-Users-alice-code-café-app", "café_app"},
-		{"trailing dash",
-			"-Users-alice-code-myapp-", "myapp_"},
-		{"double dashes",
-			"-Users-alice-code--my-app", "_my_app"},
+		{
+			"with src marker",
+			"-Users-alice-src-my-lib", "my_lib",
+		},
+		{
+			"multi-word after marker",
+			"-Users-alice-code-my-cool-project", "my_cool_project",
+		},
+		{
+			"deeply nested",
+			"-Users-alice-code-org-team-repo", "org_team_repo",
+		},
+		{
+			"unicode components",
+			"-Users-alice-code-café-app", "café_app",
+		},
+		{
+			"trailing dash",
+			"-Users-alice-code-myapp-", "myapp_",
+		},
+		{
+			"double dashes",
+			"-Users-alice-code--my-app", "_my_app",
+		},
 	}
 
 	for _, tt := range tests {
@@ -213,8 +233,7 @@ func TestExtractTextContent(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := gjson.Parse(tt.json)
-			text, _, hasThinking, hasToolUse, tcs, _ :=
-				ExtractTextContent(result)
+			text, _, _, hasThinking, hasToolUse, tcs, _ := ExtractTextContent(t.Context(), result)
 			assert.Equal(t, tt.wantText, text, "text")
 			assert.Equal(t, tt.wantThink, hasThinking, "hasThinking")
 			assert.Equal(t, tt.wantToolUse, hasToolUse, "hasToolUse")
@@ -228,8 +247,7 @@ func TestExtractTextContent_AmpSkillNameExtraction(t *testing.T) {
 		`[{"type":"tool_use","id":"toolu_amp_skill","name":"skill","input":{"name":"walkthrough"}}]`,
 	)
 
-	text, _, hasThinking, hasToolUse, toolCalls, toolResults :=
-		ExtractTextContent(result)
+	text, _, _, hasThinking, hasToolUse, toolCalls, toolResults := ExtractTextContent(t.Context(), result)
 
 	require.Equal(t, "[Skill: walkthrough]", text, "text")
 	require.False(t, hasThinking, "hasThinking")
@@ -278,7 +296,7 @@ func TestExtractToolResults(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := gjson.Parse(tt.json)
-			_, _, _, _, _, trs := ExtractTextContent(result)
+			_, _, _, _, _, _, trs := ExtractTextContent(t.Context(), result)
 			require.Len(t, trs, len(tt.wantResults), "tool_results count")
 			for i := range tt.wantResults {
 				assert.Equalf(t, tt.wantResults[i].ToolUseID, trs[i].ToolUseID,
@@ -322,6 +340,65 @@ func TestDecodeContent(t *testing.T) {
 	}
 }
 
+func TestDecodeContent_ToolResultImages(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "anthropic base64 image only",
+			raw:  `[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAEC"}}]`,
+			want: `[{"image_url":"data:image/png;base64,AAEC","type":"input_image"}]`,
+		},
+		{
+			name: "anthropic text and base64 image preserve block order",
+			raw:  `[{"type":"text","text":"before"},{"type":"image","source":{"type":"base64","media_type":"Image/JPEG; charset=binary","data":" /9j/ "}},{"type":"result","result":"after"}]`,
+			want: `[{"text":"before","type":"text"},{"image_url":"data:image/jpeg;base64,/9j/","type":"input_image"},{"text":"after","type":"text"}]`,
+		},
+		{
+			name: "openai input_image array keeps text-only summary",
+			raw:  `[{"type":"text","text":"before"},{"type":"input_image","image_url":"data:image/png;base64,AAEC"},{"type":"text","text":"after"}]`,
+			want: "beforeafter",
+		},
+		{
+			name: "url image source stays ignored",
+			raw:  `[{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}]`,
+			want: "",
+		},
+		{
+			name: "non-image media type with text preserves plain text",
+			raw:  `[{"type":"text","text":"ok"},{"type":"image","source":{"type":"base64","media_type":"text/plain","data":"aGk="}}]`,
+			want: "ok",
+		},
+		{
+			name: "empty base64 data stays ignored",
+			raw:  `[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"   "}}]`,
+			want: "",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, DecodeContent(tt.raw))
+		})
+	}
+}
+
+func TestExtractTextContent_AnthropicToolResultImage(t *testing.T) {
+	content := `[{
+		"type":"tool_result",
+		"tool_use_id":"toolu_img_1",
+		"content":[
+			{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAEC"}}
+		]
+	}]`
+	_, _, _, _, _, _, trs := ExtractTextContent(t.Context(), gjson.Parse(content))
+	require.Len(t, trs, 1)
+	decoded := DecodeContent(trs[0].ContentRaw)
+	assert.Equal(t, `[{"image_url":"data:image/png;base64,AAEC","type":"input_image"}]`, decoded)
+	assert.Equal(t, len(decoded), trs[0].ContentLength)
+}
+
 func TestExtractTextContent_IflowToolResult(t *testing.T) {
 	// iFlow tool results use an object with nested output.
 	content := `[{
@@ -329,7 +406,7 @@ func TestExtractTextContent_IflowToolResult(t *testing.T) {
 		"tool_use_id":"tu_123",
 		"content":{"responseParts":{"functionResponse":{"response":{"output":"result text"}}}}
 	}]`
-	_, _, _, _, _, trs := ExtractTextContent(gjson.Parse(content))
+	_, _, _, _, _, _, trs := ExtractTextContent(t.Context(), gjson.Parse(content))
 	require.Len(t, trs, 1, "expected 1 tool result")
 	tr := trs[0]
 	assert.Equal(t, "tu_123", tr.ToolUseID, "ToolUseID")
@@ -344,7 +421,7 @@ func TestExtractTextContent_IflowToolResult(t *testing.T) {
 		"tool_use_id":"tu_456",
 		"content":{"other":"data"}
 	}]`
-	_, _, _, _, _, trs2 := ExtractTextContent(gjson.Parse(noOutput))
+	_, _, _, _, _, _, trs2 := ExtractTextContent(t.Context(), gjson.Parse(noOutput))
 	require.Len(t, trs2, 1, "expected 1 tool result")
 	assert.Zero(t, trs2[0].ContentLength, "ContentLength")
 	assert.Empty(t, DecodeContent(trs2[0].ContentRaw), "DecodeContent")
@@ -824,57 +901,97 @@ func TestIsClaudeSystemMessage(t *testing.T) {
 		content string
 		want    bool
 	}{
-		{"context continuation",
+		{
+			"context continuation",
 			"This session is being continued from a previous conversation.",
-			true},
-		{"request interrupted",
-			"[Request interrupted by user]", true},
-		{"task-notification",
+			true,
+		},
+		{
+			"request interrupted",
+			"[Request interrupted by user]", true,
+		},
+		{
+			"task-notification",
 			"<task-notification>some data</task-notification>",
-			true},
-		{"system-reminder",
-			"<system-reminder>some data</system-reminder>", true},
-		{"system-reminder plus prompt",
-			"<system-reminder>some data</system-reminder>\n\nreal prompt", false},
-		{"task-notification-status",
-			"<task-notification-status>some data", false},
-		{"command-message is not system",
-			"<command-message>foo</command-message>", false},
-		{"command-name is not system",
-			"<command-name>commit</command-name>", false},
-		{"command-message with args is not system",
+			true,
+		},
+		{
+			"system-reminder",
+			"<system-reminder>some data</system-reminder>", true,
+		},
+		{
+			"system-reminder plus prompt",
+			"<system-reminder>some data</system-reminder>\n\nreal prompt", false,
+		},
+		{
+			"task-notification-status",
+			"<task-notification-status>some data", false,
+		},
+		{
+			"command-message is not system",
+			"<command-message>foo</command-message>", false,
+		},
+		{
+			"command-name is not system",
+			"<command-name>commit</command-name>", false,
+		},
+		{
+			"command-message with args is not system",
 			"<command-message>roborev-fix</command-message>\n<command-name>/roborev-fix</command-name>\n<command-args>450</command-args>",
-			false},
-		{"local-command tag",
+			false,
+		},
+		{
+			"local-command tag",
 			"<local-command-result>ok</local-command-result>",
-			true},
-		{"stop hook feedback",
-			"Stop hook feedback: rejected by policy", true},
-		{"leading whitespace trimmed",
+			true,
+		},
+		{
+			"stop hook feedback",
+			"Stop hook feedback: rejected by policy", true,
+		},
+		{
+			"leading whitespace trimmed",
 			"  \n This session is being continued...",
-			true},
-		{"leading tabs trimmed",
+			true,
+		},
+		{
+			"leading tabs trimmed",
 			"\t<task-notification>data</task-notification>",
-			true},
-		{"BOM prefix trimmed",
+			true,
+		},
+		{
+			"BOM prefix trimmed",
 			"\uFEFFThis session is being continued...",
-			true},
-		{"BOM plus whitespace trimmed",
+			true,
+		},
+		{
+			"BOM plus whitespace trimmed",
 			"\uFEFF \t<task-notification>data</task-notification>",
-			true},
-		{"whitespace before BOM trimmed",
+			true,
+		},
+		{
+			"whitespace before BOM trimmed",
 			" \uFEFFThis session is being continued...",
-			true},
-		{"normal user message",
-			"Fix the login bug", false},
-		{"implement plan is not filtered",
+			true,
+		},
+		{
+			"normal user message",
+			"Fix the login bug", false,
+		},
+		{
+			"implement plan is not filtered",
 			"Implement the following plan:\n## Steps",
-			false},
+			false,
+		},
 		{"empty string", "", false},
-		{"partial prefix mismatch",
-			"This session was great", false},
-		{"assistant-like content not matched",
-			"Looking at the auth module...", false},
+		{
+			"partial prefix mismatch",
+			"This session was great", false,
+		},
+		{
+			"assistant-like content not matched",
+			"Looking at the auth module...", false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -887,6 +1004,7 @@ func TestIsClaudeSystemMessage(t *testing.T) {
 }
 
 func TestExtractCommandText(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		content string
@@ -948,6 +1066,24 @@ func TestExtractCommandText(t *testing.T) {
 			true,
 		},
 		{
+			"args containing angle brackets",
+			"<command-message>explain</command-message>\n<command-name>/explain</command-name>\n<command-args>The cert covers app.<zone> and uses Map<string, number></command-args>",
+			"/explain The cert covers app.<zone> and uses Map<string, number>",
+			true,
+		},
+		{
+			"multiline args containing a closing tag lookalike",
+			"<command-name>/review</command-name>\n<command-message>review</command-message>\n<command-args>check </div> handling\nin the template</command-args>",
+			"/review check </div> handling\nin the template",
+			true,
+		},
+		{
+			"args with angle brackets followed by prose not rewritten",
+			"<command-name>/explain</command-name>\n<command-args>a <b> c</command-args> and then some prose",
+			"",
+			false,
+		},
+		{
 			"BOM-prefixed command envelope",
 			"\uFEFF<command-name>/commit</command-name>\n<command-message>commit</command-message>",
 			"/commit",
@@ -957,6 +1093,7 @@ func TestExtractCommandText(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			got, ok := extractCommandText(tt.content)
 			assert.Equalf(t, tt.ok, ok,
 				"extractCommandText(%q) ok", tt.content)
@@ -992,6 +1129,7 @@ func TestPreprocessClaudeUserText(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			got, skip := preprocessClaudeUserText(tt.in)
 			assert.Equal(t, tt.want, got)
 			assert.Equal(t, tt.skip, skip)
@@ -1082,6 +1220,7 @@ func TestParseCodexSessionOversizedLineSkipped(t *testing.T) {
 	require.NoError(t, err, "unexpected error")
 	require.NotNil(t, sess, "session")
 	require.Len(t, msgs, 2, "messages (oversized skipped)")
+	assert.Equal(t, 1, sess.MalformedLines, "oversized line counted as lost")
 }
 
 func TestExtractCwdFromSession(t *testing.T) {

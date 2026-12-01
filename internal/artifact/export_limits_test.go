@@ -8,7 +8,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"go.kenn.io/agentsview/internal/db"
+	"go.kenn.io/agentsview/internal/parser"
 )
 
 func exportSessionToTestStoreWithLimits(
@@ -34,6 +36,7 @@ func exportSessionToTestStoreWithLimits(
 // PR2 scope; see plan hazard 6).
 func latestTestStoreManifest(t *testing.T, store ArtifactStore, origin string) manifest {
 	t.Helper()
+
 	cp := latestStoreCheckpointForTest(t, store, origin)
 	hash := cp.Sessions[origin+"~sess-1"]
 	require.NotEmpty(t, hash)
@@ -76,6 +79,7 @@ func assertFinalizedExportRejection(
 	wantError string,
 ) {
 	t.Helper()
+
 	assert.Zero(t, result.ExportedSessions)
 	assert.Equal(t, 1, result.RejectedSessions)
 	checkpoint := latestStoreCheckpointForTest(t, store, origin)
@@ -98,7 +102,7 @@ func TestExportClassifiesBoundedLoadLimit(t *testing.T) {
 	database := testExportDB(t)
 	store := newTestArtifactStore(t)
 	seedSession(t, database, "sess-1", "alpha")
-	require.NoError(t, database.ReplaceSessionMessages("sess-1", []db.Message{
+	require.NoError(t, database.ReplaceSessionMessages(ctx, "sess-1", []db.Message{
 		{SessionID: "sess-1", Ordinal: 0, Role: "user", Content: "one"},
 		{SessionID: "sess-1", Ordinal: 1, Role: "assistant", Content: "two"},
 		{SessionID: "sess-1", Ordinal: 2, Role: "user", Content: "three"},
@@ -126,6 +130,7 @@ func TestExportRejectsNativeSessionIDsImporterCannotRepresent(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			store := newTestArtifactStore(t)
 			session := &db.Session{
 				ID:               tt.sessionID,
@@ -147,6 +152,7 @@ func TestExportRejectsNativeSessionIDsImporterCannotRepresent(t *testing.T) {
 				session,
 				messages,
 				nil,
+				nil,
 				productionArtifactLimits(),
 			)
 			require.ErrorIs(t, err, ErrArtifactExportRejected)
@@ -154,6 +160,27 @@ func TestExportRejectsNativeSessionIDsImporterCannotRepresent(t *testing.T) {
 			assertNoPublishedArtifacts(t, store, contractOrigin)
 		})
 	}
+}
+
+func TestExportRejectsPlanUsageGroupsImporterRejects(t *testing.T) {
+	t.Parallel()
+
+	store := newTestArtifactStore(t)
+	limits := productionArtifactLimits()
+	limits.planUsageGroups = 2
+	session := &db.Session{ID: "sess-1", Machine: "local", MessageCount: 1, UserMessageCount: 1}
+	messages := []db.Message{{SessionID: "sess-1", Ordinal: 0, Role: "user", Content: "hello"}}
+	planUsage := &db.SessionPlanUsage{
+		HasPlanUsage: true,
+		Groups:       make([]db.SessionPlanUsageGroup, 3),
+	}
+
+	_, _, err := exportLoadedSessionToStore(
+		t.Context(), store, contractOrigin, session, messages, nil, planUsage, limits,
+	)
+	require.ErrorIs(t, err, ErrArtifactExportRejected)
+	assert.Contains(t, err.Error(), "manifest plan usage group limit exceeded for sess-1: got 3, limit 2")
+	assertNoPublishedArtifacts(t, store, contractOrigin)
 }
 
 func TestExportRejectsNestedAmplificationBeforePublication(t *testing.T) {
@@ -183,7 +210,8 @@ func TestExportRejectsNestedAmplificationBeforePublication(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
+			t.Parallel()
+			ctx := t.Context()
 			database := testExportDB(t)
 			store := newTestArtifactStore(t)
 			origin := contractOrigin
@@ -192,7 +220,7 @@ func TestExportRejectsNestedAmplificationBeforePublication(t *testing.T) {
 			message.SessionID = "sess-1"
 			message.Ordinal = 0
 			message.Role = "assistant"
-			require.NoError(t, database.ReplaceSessionMessages("sess-1", []db.Message{message}))
+			require.NoError(t, database.ReplaceSessionMessages(ctx, "sess-1", []db.Message{message}))
 
 			result, err := ExportToStore(
 				ctx, database, store, ExportOptions{Origin: origin, Full: true},
@@ -229,7 +257,9 @@ func TestExportChunksOnAggregateNestedLimitsWithSmallLimits(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
+			t.Parallel()
+
+			ctx := t.Context()
 			database := testExportDB(t)
 			store := newTestArtifactStore(t)
 			origin := contractOrigin
@@ -245,7 +275,7 @@ func TestExportChunksOnAggregateNestedLimitsWithSmallLimits(t *testing.T) {
 					}},
 				}
 			}
-			require.NoError(t, database.ReplaceSessionMessages("sess-1", msgs))
+			require.NoError(t, database.ReplaceSessionMessages(ctx, "sess-1", msgs))
 			limits := productionArtifactLimits()
 			tt.configure(&limits)
 
@@ -306,7 +336,9 @@ func TestExportRejectsMessageThatCannotFitNestedSegmentLimits(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
+			t.Parallel()
+
+			ctx := t.Context()
 			database := testExportDB(t)
 			store := newTestArtifactStore(t)
 			origin := contractOrigin
@@ -315,7 +347,7 @@ func TestExportRejectsMessageThatCannotFitNestedSegmentLimits(t *testing.T) {
 			message.SessionID = "sess-1"
 			message.Ordinal = 0
 			message.Role = "assistant"
-			require.NoError(t, database.ReplaceSessionMessages("sess-1", []db.Message{message}))
+			require.NoError(t, database.ReplaceSessionMessages(ctx, "sess-1", []db.Message{message}))
 			limits := productionArtifactLimits()
 			tt.configure(&limits)
 
@@ -356,7 +388,9 @@ func TestExportRejectsSessionNestedLimitsBeforeWritingWithSmallLimits(t *testing
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
+			t.Parallel()
+
+			ctx := t.Context()
 			database := testExportDB(t)
 			store := newTestArtifactStore(t)
 			origin := contractOrigin
@@ -372,7 +406,7 @@ func TestExportRejectsSessionNestedLimitsBeforeWritingWithSmallLimits(t *testing
 					}},
 				}
 			}
-			require.NoError(t, database.ReplaceSessionMessages("sess-1", msgs))
+			require.NoError(t, database.ReplaceSessionMessages(ctx, "sess-1", msgs))
 			limits := productionArtifactLimits()
 			tt.configure(&limits)
 
@@ -390,7 +424,7 @@ func TestExportRejectsSessionNestedLimitsBeforeWritingWithSmallLimits(t *testing
 func TestExportChunksOnMessageRecordLimit(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	database := testExportDB(t)
 	store := newTestArtifactStore(t)
 	origin := contractOrigin
@@ -399,7 +433,7 @@ func TestExportChunksOnMessageRecordLimit(t *testing.T) {
 	for i := range msgs {
 		msgs[i] = db.Message{SessionID: "sess-1", Ordinal: i, Role: "user"}
 	}
-	require.NoError(t, database.ReplaceSessionMessages("sess-1", msgs))
+	require.NoError(t, database.ReplaceSessionMessages(ctx, "sess-1", msgs))
 
 	_, err := ExportToStore(ctx, database, store, ExportOptions{Origin: origin, Full: true})
 	require.NoError(t, err)
@@ -412,7 +446,7 @@ func TestExportChunksOnMessageRecordLimit(t *testing.T) {
 func TestExportRejectsOversizedGeneratedManifestBeforePublication(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	database := testExportDB(t)
 	store := newTestArtifactStore(t)
 	origin := contractOrigin
@@ -433,7 +467,7 @@ func TestExportRejectsOversizedGeneratedManifestBeforePublication(t *testing.T) 
 func TestExportRejectsSessionMessageAmplificationBeforePublication(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	database := testExportDB(t)
 	store := newTestArtifactStore(t)
 	origin := contractOrigin
@@ -442,7 +476,7 @@ func TestExportRejectsSessionMessageAmplificationBeforePublication(t *testing.T)
 	for i := range msgs {
 		msgs[i] = db.Message{SessionID: "sess-1", Ordinal: i, Role: "user"}
 	}
-	require.NoError(t, database.ReplaceSessionMessages("sess-1", msgs))
+	require.NoError(t, database.ReplaceSessionMessages(ctx, "sess-1", msgs))
 
 	result, err := ExportToStore(
 		ctx, database, store, ExportOptions{Origin: origin, Full: true},
@@ -456,7 +490,7 @@ func TestExportRejectsSessionMessageAmplificationBeforePublication(t *testing.T)
 func TestExportRejectsUsageEventAmplificationBeforePublication(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	database := testExportDB(t)
 	store := newTestArtifactStore(t)
 	origin := contractOrigin
@@ -469,7 +503,7 @@ func TestExportRejectsUsageEventAmplificationBeforePublication(t *testing.T) {
 			DedupKey:  fmt.Sprintf("usage-%d", i),
 		}
 	}
-	require.NoError(t, database.ReplaceSessionUsageEvents("sess-1", events))
+	require.NoError(t, database.ReplaceSessionUsageEvents(ctx, "sess-1", events))
 
 	result, err := ExportToStore(
 		ctx, database, store, ExportOptions{Origin: origin, Full: true},
@@ -506,7 +540,9 @@ func TestExportSessionRejectsAggregateLimitsBeforeWritingWithSmallLimits(t *test
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
+			t.Parallel()
+
+			ctx := t.Context()
 			database := testExportDB(t)
 			store := newTestArtifactStore(t)
 			origin := contractOrigin
@@ -520,7 +556,7 @@ func TestExportSessionRejectsAggregateLimitsBeforeWritingWithSmallLimits(t *test
 			messages, err := database.GetAllMessages(ctx, "sess-1")
 			require.NoError(t, err)
 			_, _, err = exportLoadedSessionToStore(
-				ctx, store, origin, sess, messages, nil, limits,
+				ctx, store, origin, sess, messages, nil, nil, limits,
 			)
 			require.Error(t, err)
 			require.ErrorIs(t, err, ErrArtifactExportRejected)
@@ -533,7 +569,7 @@ func TestExportSessionRejectsAggregateLimitsBeforeWritingWithSmallLimits(t *test
 func TestExportChunksLargeMultiMessageSessionInOrder(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	database := testExportDB(t)
 	store := newTestArtifactStore(t)
 	origin := contractOrigin
@@ -549,7 +585,7 @@ func TestExportChunksLargeMultiMessageSessionInOrder(t *testing.T) {
 			ContentLength: len(content),
 		}
 	}
-	require.NoError(t, database.ReplaceSessionMessages("sess-1", msgs))
+	require.NoError(t, database.ReplaceSessionMessages(ctx, "sess-1", msgs))
 
 	exportResult, err := ExportToStore(ctx, database, store, ExportOptions{Origin: origin, Full: true})
 	require.NoError(t, err)
@@ -568,13 +604,13 @@ func TestExportChunksLargeMultiMessageSessionInOrder(t *testing.T) {
 func TestExportRejectsSingleEncodedRecordAboveReadableLimit(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	database := testExportDB(t)
 	store := newTestArtifactStore(t)
 	origin := contractOrigin
 	seedSession(t, database, "sess-1", "alpha")
 	content := strings.Repeat("x", 64<<20)
-	require.NoError(t, database.ReplaceSessionMessages("sess-1", []db.Message{{
+	require.NoError(t, database.ReplaceSessionMessages(ctx, "sess-1", []db.Message{{
 		SessionID:     "sess-1",
 		Ordinal:       0,
 		Role:          "user",
@@ -595,7 +631,7 @@ func TestExportRejectsSingleEncodedRecordAboveReadableLimit(t *testing.T) {
 func TestExportPreservesSmallSingleSegmentHash(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	database := testExportDB(t)
 	store := newTestArtifactStore(t)
 	origin := contractOrigin
@@ -610,4 +646,46 @@ func TestExportPreservesSmallSingleSegmentHash(t *testing.T) {
 	require.NoError(t, err)
 	m := latestTestStoreManifest(t, store, origin)
 	assert.Equal(t, []string{wantHash}, m.Segments)
+}
+
+func TestExportMixedClaudeDialogueWithinLimit(t *testing.T) {
+	ctx := t.Context()
+	database := testExportDB(t)
+	store := newTestArtifactStore(t)
+	seedSession(t, database, "sess-1", "alpha", func(s *db.Session) { s.MessageCount, s.UserMessageCount = 3, 3 })
+	first := strings.Repeat("review ", 80)
+	second := strings.Repeat("changes 🌿 ", 70)
+	third := strings.Repeat("finish ", 70)
+	blocks := gjson.Parse(fmt.Sprintf(`[{"type":"text","text":%q},{"type":"thinking","thinking":"consider"},{"type":"text","text":%q},{"type":"thinking","thinking":"reflect"},{"type":"text","text":%q}]`, first, second, third))
+	content, thinking, parsedDialogue, hasThinking, _, _, _ := parser.ExtractTextContent(ctx, blocks)
+	require.NoError(t, database.ReplaceSessionMessages(ctx, "sess-1", []db.Message{
+		{SessionID: "sess-1", Ordinal: 0, Role: "user", Content: content, ThinkingText: thinking, DialogueText: &parsedDialogue, HasThinking: hasThinking},
+		{SessionID: "sess-1", Ordinal: 1, Role: "user", Content: "[Thinking]\nprivate\n[/Thinking]", ThinkingText: "private", DialogueText: new(""), HasThinking: true},
+		{SessionID: "sess-1", Ordinal: 2, Role: "user", Content: "display text with context", DialogueText: new("display text")},
+	}))
+	limits := productionArtifactLimits()
+	limits.sessionDecodedBytes = 3000
+	result, err := exportToStoreWithLimits(ctx, database, store, ExportOptions{Origin: contractOrigin, Full: true}, limits)
+	require.NoError(t, err)
+	require.Equal(t, 1, result.ExportedSessions)
+	m := latestTestStoreManifest(t, store, contractOrigin)
+	require.Len(t, m.Segments, 1)
+	ref, err := NewRef(contractOrigin, KindSegments, m.Segments[0]+".ndjson")
+	require.NoError(t, err)
+	segment := readContractArtifact(t, store, ref)
+	assert.Contains(t, string(segment), `"dialogue_ranges"`)
+	assert.LessOrEqual(t, int64(len(segment)), limits.sessionDecodedBytes)
+}
+
+func TestDecodeSegmentRejectsInvalidDialogueRanges(t *testing.T) {
+	for name, tc := range map[string]struct{ ranges, errorText string }{
+		"out of bounds": {`[[0,4]]`, "invalid dialogue range bounds"},
+		"overlapping":   {`[[0,2],[1,3]]`, "invalid dialogue range bounds"},
+		"split rune":    {`[[1,2]]`, "invalid dialogue range text"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := decodeSegment([]byte(`{"v":5,"ordinal":0,"role":"user","content":"éx","dialogue_ranges":` + tc.ranges + `}` + "\n"))
+			require.ErrorContains(t, err, tc.errorText)
+		})
+	}
 }

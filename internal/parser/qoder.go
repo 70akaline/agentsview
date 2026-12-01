@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"context"
 	"encoding/json/v2"
 	"fmt"
 	"os"
@@ -102,7 +103,7 @@ func qoderCollectFlatProject(
 	root string, entries []os.DirEntry,
 ) []DiscoveredFile {
 	var files []DiscoveredFile
-	var any bool
+	var value bool
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
 			continue
@@ -117,9 +118,9 @@ func qoderCollectFlatProject(
 			Project: qoderFlatProjectHint(root),
 			Agent:   AgentQoder,
 		})
-		any = true
+		value = true
 	}
-	if !any {
+	if !value {
 		return nil
 	}
 	return files
@@ -181,15 +182,17 @@ func FindQoderSourceFile(projectsDir, rawID string) string {
 }
 
 func ParseQoderSession(path, project, machine string) ([]ParseResult, error) {
-	results, _, err := ParseQoderSessionWithExclusions(path, project, machine)
+	results, _, err := ParseQoderSessionWithExclusions(
+		context.Background(), path, project, machine,
+	)
 	return results, err
 }
 
 func ParseQoderSessionWithExclusions(
-	path, project, machine string,
+	ctx context.Context, path, project, machine string,
 ) ([]ParseResult, []string, error) {
 	results, excluded, err := claudeParseWithExclusions(
-		path, project, machine,
+		ctx, path, project, machine,
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("qoder parse %s: %w", path, err)
@@ -203,6 +206,12 @@ func ParseQoderSessionWithExclusions(
 		if !isSubagent {
 			applyQoderMeta(&results[i].Session, meta)
 		}
+		results[i].Session.SessionNamePresent = true
+	}
+	if !isSubagent {
+		// After the sidecar pass, so a rename in the application database
+		// outranks the title captured when the sidecar was exported.
+		applyQoderTitles(ctx, results, path, fileStem)
 	}
 	for i := range excluded {
 		excluded[i] = qoderExcludedID(
@@ -218,7 +227,7 @@ func DecodeQoderProjectDir(encoded string) string {
 		return NormalizeName(encoded)
 	}
 	parts := strings.Split(encoded, "-")
-	for i := 0; i < len(parts)-1; i++ {
+	for i := range len(parts) - 1 {
 		if isQoderProjectParentDir(parts[i]) {
 			project := strings.Join(parts[i+1:], "-")
 			if project != "" {

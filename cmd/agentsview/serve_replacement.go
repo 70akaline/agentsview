@@ -1,15 +1,16 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
-	"go.kenn.io/agentsview/internal/update"
 )
 
 type serveReplacementAction int
@@ -36,16 +37,19 @@ type serveReplacementDecision struct {
 
 var foregroundServeLaunchLocks sync.Map
 
-func prepareForegroundServeDaemon(
+func prepareForegroundServeDaemon(ctx context.Context,
 	cfg *config.Config, opts serveReplacementOptions,
 ) (bool, func(), error) {
 	noRelease := func() {}
 	if cfg == nil {
 		return false, noRelease, errors.New("nil config")
 	}
-	decision := decideServeDaemonReplacement(*cfg, opts)
+	decision := decideServeDaemonReplacement(ctx, *cfg, opts)
 	switch decision.Action {
 	case serveReplacementNone:
+		if release, ok := foregroundServeLaunchLocks.Load(backgroundLaunchLockPath(cfg.DataDir)); ok {
+			return true, release.(func()), nil
+		}
 		if runningAsBackgroundChild() {
 			return true, noRelease, nil
 		}
@@ -58,16 +62,12 @@ func prepareForegroundServeDaemon(
 		}
 		return true, releaseLaunchLock, nil
 	case serveReplacementUseExisting:
-		rt := decision.Runtime
-		if rt != nil {
-			fmt.Printf(
-				"agentsview already running at %s (pid %d)\n",
-				urlFromDaemonRuntime(rt), rt.Record.PID,
-			)
-		}
-		return false, noRelease, nil
+		return false, noRelease, fmt.Errorf(
+			"agentsview already running at %s (pid %d)",
+			urlFromDaemonRuntime(decision.Runtime), decision.Runtime.Record.PID,
+		)
 	case serveReplacementAuto, serveReplacementExplicit:
-		if err := checkForegroundReplacementDataVersion(
+		if err := checkForegroundReplacementDataVersion(ctx,
 			*cfg, decision,
 		); err != nil {
 			return false, noRelease, err
@@ -77,12 +77,11 @@ func prepareForegroundServeDaemon(
 			return false, noRelease, err
 		}
 
-		ownsStartLock, acquiredStartLock := markDaemonStarting(cfg.DataDir)
+		ownsStartLock, acquiredStartLock := markDaemonStarting(ctx, cfg.DataDir)
 		if !ownsStartLock {
 			releaseReplacementLock()
-			return false, noRelease, fmt.Errorf(
-				"agentsview serve startup is already in progress; " +
-					"wait for it to finish or run `agentsview daemon status`",
+			return false, noRelease, errors.New("agentsview serve startup is already in progress; " +
+				"wait for it to finish or run `agentsview daemon status`",
 			)
 		}
 		fmt.Println("Replacing agentsview daemon")
@@ -92,7 +91,7 @@ func prepareForegroundServeDaemon(
 		if !opts.NoSyncExplicit {
 			adoptDaemonRuntimeLaunchOptions(cfg, decision.Runtime)
 		}
-		if err := stopDaemonRuntimeForUpgrade(*cfg, decision.Runtime); err != nil {
+		if err := stopDaemonRuntimeForUpgrade(ctx, *cfg, decision.Runtime); err != nil {
 			if acquiredStartLock {
 				UnmarkDaemonStarting(cfg.DataDir)
 			}
@@ -110,23 +109,44 @@ func prepareForegroundServeDaemon(
 	}
 }
 
+var errForegroundLaunchInProgress = errors.New(
+	"agentsview serve --background is already in progress; " +
+		"wait for it to finish or run `agentsview daemon status`",
+)
+
 func acquireForegroundServeLaunchLock(cfg config.Config) (func(), error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("creating data dir: %w", err)
 	}
 	lock, ok := acquireBackgroundLaunchLock(cfg.DataDir)
 	if !ok {
-		return nil, fmt.Errorf(
-			"agentsview serve --background is already in progress; " +
-				"wait for it to finish or run `agentsview daemon status`",
-		)
+		return nil, errForegroundLaunchInProgress
 	}
 	path := backgroundLaunchLockPath(cfg.DataDir)
-	foregroundServeLaunchLocks.Store(path, struct{}{})
-	return sync.OnceFunc(func() {
+	release := sync.OnceFunc(func() {
 		foregroundServeLaunchLocks.Delete(path)
 		_ = lock.Unlock()
-	}), nil
+	})
+	foregroundServeLaunchLocks.Store(path, release)
+	return release, nil
+}
+
+// waitForegroundServeLaunchLock retries while a replacement that was just
+// started still holds the launch lock, until it publishes its runtime record.
+func waitForegroundServeLaunchLock(ctx context.Context, cfg config.Config) (func(), error) {
+	ctx, cancel := context.WithTimeout(ctx, backgroundServeReadyTimeout)
+	defer cancel()
+	for ctx.Err() == nil {
+		release, err := acquireForegroundServeLaunchLock(cfg)
+		if !errors.Is(err, errForegroundLaunchInProgress) {
+			return release, err
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	return nil, ctx.Err()
 }
 
 func ownsForegroundServeLaunchLock(dataDir string) bool {
@@ -136,7 +156,7 @@ func ownsForegroundServeLaunchLock(dataDir string) bool {
 	return ok
 }
 
-func checkForegroundReplacementDataVersion(
+func checkForegroundReplacementDataVersion(ctx context.Context,
 	cfg config.Config, decision serveReplacementDecision,
 ) error {
 	if cfg.DBPath == "" {
@@ -147,23 +167,23 @@ func checkForegroundReplacementDataVersion(
 	default:
 		return nil
 	}
-	return db.CheckDataVersion(cfg.DBPath)
+	return db.CheckDataVersion(ctx, cfg.DBPath)
 }
 
 func decideServeDaemonReplacement(
-	cfg config.Config, opts serveReplacementOptions,
+	ctx context.Context, cfg config.Config, opts serveReplacementOptions,
 ) serveReplacementDecision {
-	if rt := FindDaemonRuntime(cfg.DataDir, cfg.AuthToken); rt != nil &&
+	if rt := FindDaemonRuntime(ctx, cfg.DataDir, cfg.AuthToken); rt != nil &&
 		!rt.ReadOnly {
 		return decideCompatibleServeDaemonReplacement(rt, opts)
 	}
 
-	rt, compatErr := findIncompatibleWritableDaemonRuntime(
+	rt, compatErr := findIncompatibleWritableDaemonRuntime(ctx,
 		cfg.DataDir, cfg.AuthToken,
 	)
 	if rt == nil {
 		if opts.Replace {
-			if rt := findConfirmedUnreachableWritableDaemonRuntime(cfg); rt != nil {
+			if rt := findConfirmedUnreachableWritableDaemonRuntime(ctx, cfg); rt != nil {
 				return serveReplacementDecision{
 					Action:  serveReplacementExplicit,
 					Runtime: rt,
@@ -177,9 +197,9 @@ func decideServeDaemonReplacement(
 }
 
 func findConfirmedUnreachableWritableDaemonRuntime(
-	cfg config.Config,
+	ctx context.Context, cfg config.Config,
 ) *DaemonRuntime {
-	for _, rec := range liveDaemonRecords(cfg.DataDir) {
+	for _, rec := range liveDaemonRecords(ctx, cfg.DataDir) {
 		rt := daemonRuntimeFromRecord(rec)
 		if rt.ReadOnly {
 			continue
@@ -204,14 +224,9 @@ func decideCompatibleServeDaemonReplacement(
 		decision.Reason = "replacement requested with --replace"
 		return decision
 	}
-	if shouldUpgradeDaemonRuntime(rt, version) {
+	if shouldReplaceDaemonRuntime(rt, version) {
 		decision.Action = serveReplacementAuto
-		decision.Reason = serveDaemonOlderReason(rt)
-		return decision
-	}
-	if rt.Record.Version != version {
-		decision.Action = serveReplacementRefuse
-		decision.Reason = serveDaemonRefusalReason(rt, nil)
+		decision.Reason = serveDaemonVersionMismatchReason(rt)
 		return decision
 	}
 	decision.Action = serveReplacementUseExisting
@@ -231,9 +246,9 @@ func decideIncompatibleServeDaemonReplacement(
 		decision.Reason = "replacement requested with --replace"
 		return decision
 	}
-	if shouldUpgradeIncompatibleDaemonRuntime(rt, version) {
+	if shouldReplaceIncompatibleDaemonRuntime(rt, version) {
 		decision.Action = serveReplacementAuto
-		decision.Reason = serveDaemonOlderReason(rt)
+		decision.Reason = serveDaemonVersionMismatchReason(rt)
 		return decision
 	}
 	decision.Action = serveReplacementRefuse
@@ -241,17 +256,17 @@ func decideIncompatibleServeDaemonReplacement(
 	return decision
 }
 
-func serveDaemonOlderReason(rt *DaemonRuntime) string {
+func serveDaemonVersionMismatchReason(rt *DaemonRuntime) string {
 	daemonVersion := serveDaemonVersion(rt)
 	if rt == nil || rt.Record.Version == "" {
 		return fmt.Sprintf(
-			"daemon version is unknown and treated as older than current "+
+			"daemon version is unknown; restarting with current "+
 				"binary version %s",
 			serveCurrentVersion(),
 		)
 	}
 	return fmt.Sprintf(
-		"daemon version %s is older than current binary version %s",
+		"daemon version %s differs from current binary version %s",
 		daemonVersion, serveCurrentVersion(),
 	)
 }
@@ -267,29 +282,9 @@ func serveDaemonRefusalReason(
 			rt.API, rt.Data, daemonAPIVersion, db.CurrentDataVersion(),
 		)
 	}
-	if update.IsDevBuildVersion(version) {
-		return fmt.Sprintf(
-			"current binary version %s is a dev build; dev builds do not "+
-				"replace running daemons automatically",
-			serveCurrentVersion(),
-		)
-	}
-	if rt != nil && update.IsNewer(rt.Record.Version, version) {
-		return fmt.Sprintf(
-			"daemon version %s is newer than current binary version %s",
-			serveDaemonVersion(rt), serveCurrentVersion(),
-		)
-	}
-	if compatErr != nil {
-		return fmt.Sprintf(
-			"current binary version %s is not newer than daemon version %s "+
-				"and cannot automatically replace the incompatible daemon: %v",
-			serveCurrentVersion(), serveDaemonVersion(rt), compatErr,
-		)
-	}
 	return fmt.Sprintf(
-		"current binary version %s is not newer than daemon version %s",
-		serveCurrentVersion(), serveDaemonVersion(rt),
+		"daemon version %s cannot serve current binary version %s: %v",
+		serveDaemonVersion(rt), serveCurrentVersion(), compatErr,
 	)
 }
 
@@ -342,10 +337,10 @@ func serveDaemonDecisionLines(
 	}
 	lines := []string{
 		header,
-		fmt.Sprintf("  url:             %s", urlFromDaemonRuntime(rt)),
+		"  url:             " + urlFromDaemonRuntime(rt),
 		fmt.Sprintf("  pid:             %d", rt.Record.PID),
-		fmt.Sprintf("  daemon version:  %s", serveDaemonVersion(rt)),
-		fmt.Sprintf("  binary version:  %s", serveCurrentVersion()),
+		"  daemon version:  " + serveDaemonVersion(rt),
+		"  binary version:  " + serveCurrentVersion(),
 		fmt.Sprintf(
 			"  API version:     daemon %d, current %d",
 			rt.API, daemonAPIVersion,
@@ -361,7 +356,7 @@ func serveDaemonDecisionLines(
 		)
 	}
 	if decision.Reason != "" {
-		lines = append(lines, fmt.Sprintf("  reason:          %s", decision.Reason))
+		lines = append(lines, "  reason:          "+decision.Reason)
 	}
 	return lines
 }

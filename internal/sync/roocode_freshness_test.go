@@ -20,6 +20,7 @@ import (
 // polling work with transcript size and archive cardinality instead
 // of the changed batch.
 func TestRooCodeFreshBeforeFingerprintUsesCompositeStat(t *testing.T) {
+	t.Parallel()
 	taskDir := t.TempDir()
 	historyPath := filepath.Join(taskDir, "history_item.json")
 	messagesPath := filepath.Join(taskDir, "ui_messages.json")
@@ -47,8 +48,8 @@ func TestRooCodeFreshBeforeFingerprintUsesCompositeStat(t *testing.T) {
 		FileSize:  int64Ptr(compositeSize),
 		FileMtime: int64Ptr(compositeMtime),
 	}
-	require.NoError(t, database.UpsertSession(sess))
-	require.NoError(t, database.SetSessionDataVersion(
+	require.NoError(t, database.UpsertSession(t.Context(), sess))
+	require.NoError(t, database.SetSessionDataVersion(t.Context(),
 		sess.ID, db.CurrentDataVersion(),
 	))
 

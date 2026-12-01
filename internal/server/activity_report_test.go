@@ -1,7 +1,6 @@
 package server_test
 
 import (
-	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"net/http"
@@ -21,29 +20,29 @@ import (
 	"go.kenn.io/agentsview/internal/pricing"
 )
 
-// TestActivityProjectReclassificationCandidatesRouteRemoved confirms the
-// legacy candidates route is no longer part of the API surface. A plain GET
-// against the removed path cannot assert 404: any unregistered /api/ path
-// falls through the stdlib ServeMux to the SPA catch-all handler and
-// returns 200 with index.html (see server.go's handleSPA), which is true of
-// every never-registered path and would not distinguish a removed route
-// from a typo'd one. Asserting against the OpenAPI document instead proves
-// the operation itself is gone.
-func TestActivityProjectReclassificationCandidatesRouteRemoved(t *testing.T) {
-	te := setup(t)
-	w := te.get(t, "/api/openapi.json")
-	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
-	var spec struct {
-		Paths map[string]map[string]any `json:"paths"`
-	}
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &spec))
-	assert.NotContains(t, spec.Paths,
-		"/api/v1/activity/project-reclassification/candidates")
-}
-
 // activityDate is a fixed past calendar day so the activity report is
 // deterministic and complete (non-partial) regardless of wall clock.
 const activityDate = "2025-06-02"
+
+func TestActivityReportValidatesSizeBeforeResolvingMachine(t *testing.T) {
+	te := setup(t)
+	for _, tt := range []struct {
+		name, message string
+		filters       url.Values
+	}{
+		{"machine", "activity machine filter exceeds 1024 bytes", url.Values{"machine": {strings.Repeat("x", 1025)}}},
+		{"total", "activity filters exceed 3072 bytes total", url.Values{
+			"project": {strings.Repeat("p", 1024)}, "agent": {strings.Repeat("a", 1024)},
+			"git_branch": {strings.Repeat("b", 1024)}, "machine": {"missing"},
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := te.get(t, "/api/v1/activity/report?"+tt.filters.Encode())
+			assertStatus(t, w, http.StatusBadRequest)
+			assert.Contains(t, w.Body.String(), tt.message)
+		})
+	}
+}
 
 func TestActivityReportRejectsFilterWhoseSignedIDExceedsLimit(t *testing.T) {
 	te := setup(t)
@@ -53,11 +52,11 @@ func TestActivityReportRejectsFilterWhoseSignedIDExceedsLimit(t *testing.T) {
 		"timezone":   {"UTC"},
 		"project":    {strings.Repeat("\"", 1024)},
 		"agent":      {strings.Repeat("\"", 1024)},
-		"machine":    {strings.Repeat("\"", 1024)},
+		"git_branch": {strings.Repeat("\"", 1024)},
 		"automation": {"all"},
 	}
 
-	req := httptest.NewRequest(
+	req := httptest.NewRequestWithContext(t.Context(),
 		http.MethodGet, "/api/v1/activity/report?"+values.Encode(), nil,
 	)
 	req.Header.Set("Accept", "text/event-stream")
@@ -137,6 +136,8 @@ func TestActivityReportEndpoint_Presets(t *testing.T) {
 				"preset": "day", "date": activityDate, "timezone": "UTC",
 			},
 			check: func(t *testing.T, resp activity.Report) {
+				t.Helper()
+
 				assert.Equal(t, 2, resp.Peak.Agents)
 				assert.Equal(t, 2, resp.Totals.Sessions)
 				assert.Equal(t, "minute", resp.BucketUnit)
@@ -149,6 +150,8 @@ func TestActivityReportEndpoint_Presets(t *testing.T) {
 				"preset": "week", "date": activityDate, "timezone": "UTC",
 			},
 			check: func(t *testing.T, resp activity.Report) {
+				t.Helper()
+
 				assert.Equal(t, "hour", resp.BucketUnit, "a 7-day week auto-buckets hourly")
 				assert.Equal(t, 168, resp.BucketCount)
 			},
@@ -159,6 +162,8 @@ func TestActivityReportEndpoint_Presets(t *testing.T) {
 				"preset": "month", "date": activityDate, "timezone": "UTC",
 			},
 			check: func(t *testing.T, resp activity.Report) {
+				t.Helper()
+
 				assert.Equal(t, "day", resp.BucketUnit, "a 30-day month auto-buckets daily")
 			},
 		},
@@ -171,6 +176,8 @@ func TestActivityReportEndpoint_Presets(t *testing.T) {
 				"timezone": "UTC",
 			},
 			check: func(t *testing.T, resp activity.Report) {
+				t.Helper()
+
 				assert.Equal(t, 2, resp.Totals.Sessions)
 			},
 		},
@@ -254,7 +261,7 @@ func seedActivityReportMetadataFixture(t *testing.T, te *testEnv) {
 		})
 	cost := money.MustParseDollars("0.25")
 	ordinal := 1
-	require.NoError(t, te.db.ReplaceSessionUsageEvents(
+	require.NoError(t, te.db.ReplaceSessionUsageEvents(t.Context(),
 		"activity-meta-reported-cost", []db.UsageEvent{{
 			SessionID: "activity-meta-reported-cost", MessageOrdinal: &ordinal,
 			Source: "session", Model: "gpt-5.1", InputTokens: 100,
@@ -302,7 +309,6 @@ func seedFallbackModelPricing(t *testing.T, database *db.DB, model string) {
 // MUST appear in the report. A refactor flipping those flags to match
 // the analytics defaults would drop these sessions and fail here.
 func TestActivityReportEndpoint_IncludesOneShotAndAutomated(t *testing.T) {
-
 	te := setup(t)
 
 	// One-shot: a single user message (user_message_count = 1).
@@ -354,7 +360,6 @@ func TestActivityReportEndpoint_IncludesOneShotAndAutomated(t *testing.T) {
 }
 
 func TestActivityReportEndpoint_Validation(t *testing.T) {
-
 	te := setup(t)
 
 	ts := activityDate + "T00:00:00Z"
@@ -434,7 +439,6 @@ func TestActivityReportEndpoint_Validation(t *testing.T) {
 // "automated" drops interactive ones. It also confirms the response Totals
 // carry the automated/interactive session-count split.
 func TestActivityReportEndpoint_AutomationFilter(t *testing.T) {
-
 	te := setup(t)
 
 	// Automated: a single-turn session whose first message matches a known
@@ -515,12 +519,20 @@ func TestActivityReportEndpoint_GitBranchFilter(t *testing.T) {
 		id, branch, started, ended string
 		times                      []string
 	}{
-		{"b1", "main", activityDate + "T10:00:00Z", activityDate + "T10:08:00Z",
-			[]string{activityDate + "T10:00:00Z", activityDate + "T10:02:00Z",
-				activityDate + "T10:05:00Z", activityDate + "T10:07:00Z"}},
-		{"b2", "feature-x", activityDate + "T10:01:00Z", activityDate + "T10:09:00Z",
-			[]string{activityDate + "T10:01:00Z", activityDate + "T10:03:00Z",
-				activityDate + "T10:06:00Z", activityDate + "T10:08:00Z"}},
+		{
+			"b1", "main", activityDate + "T10:00:00Z", activityDate + "T10:08:00Z",
+			[]string{
+				activityDate + "T10:00:00Z", activityDate + "T10:02:00Z",
+				activityDate + "T10:05:00Z", activityDate + "T10:07:00Z",
+			},
+		},
+		{
+			"b2", "feature-x", activityDate + "T10:01:00Z", activityDate + "T10:09:00Z",
+			[]string{
+				activityDate + "T10:01:00Z", activityDate + "T10:03:00Z",
+				activityDate + "T10:06:00Z", activityDate + "T10:08:00Z",
+			},
+		},
 	}
 	for _, e := range seed {
 		started, ended, branch := e.started, e.ended, e.branch
@@ -653,13 +665,64 @@ func TestActivityReportEndpointNegotiatesProgressAndPagesSessions(t *testing.T) 
 	assert.Equal(t, 3, refreshed.Report.Totals.Sessions)
 	assert.NotEqual(t, report.ReportID, refreshed.Report.ReportID)
 
-	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
 	req.Header.Set("Accept", "text/event-stream")
 	recorder := httptest.NewRecorder()
 	te.handler.ServeHTTP(recorder, req)
 	assertStatus(t, recorder, http.StatusOK)
-	assert.True(t, strings.Contains(recorder.Body.String(), "event: progress\n"))
-	assert.True(t, strings.Contains(recorder.Body.String(), "event: report\n"))
+	assert.Contains(t, recorder.Body.String(), "event: progress\n")
+	assert.Contains(t, recorder.Body.String(), "event: report\n")
+}
+
+func TestActivityReportSessionPageRefreshKeepsRequestedSort(t *testing.T) {
+	te := setup(t)
+	seedActivityReportFixture(t, te)
+	initialResponse := te.get(t, "/api/v1/activity/report?preset=day&date="+
+		activityDate+"&timezone=UTC")
+	assertStatus(t, initialResponse, http.StatusOK)
+	initial := decode[activity.Report](t, initialResponse)
+	require.NotEmpty(t, initial.ReportID)
+
+	// A sync between the report load and the sort makes the report stale.
+	started, ended := activityDate+"T11:00:00Z", activityDate+"T11:03:00Z"
+	te.seedSession(t, "d3", "gamma", 2, func(s *db.Session) {
+		s.StartedAt, s.EndedAt = &started, &ended
+	})
+	te.seedMessages(t, "d3", 2, func(i int, message *db.Message) {
+		message.Timestamp = []string{started, activityDate + "T11:02:00Z"}[i]
+	})
+
+	sortResponse := te.get(t, "/api/v1/activity/report/"+initial.ReportID+
+		"/sessions?limit=2&sort=project&direction=desc")
+	assertStatus(t, sortResponse, http.StatusOK)
+	var sorted struct {
+		RefreshRequired bool             `json:"refresh_required"`
+		Report          *activity.Report `json:"report"`
+	}
+	require.NoError(t, json.Unmarshal(sortResponse.Body.Bytes(), &sorted))
+	require.True(t, sorted.RefreshRequired)
+	require.NotNil(t, sorted.Report)
+	assert.Equal(t, []string{"gamma", "beta"}, sessionProjects(sorted.Report.BySession),
+		"the replacement report's first page follows the requested sort")
+	require.NotEmpty(t, sorted.Report.SessionsNextCursor)
+
+	nextResponse := te.get(t, "/api/v1/activity/report/"+sorted.Report.ReportID+
+		"/sessions?cursor="+url.QueryEscape(sorted.Report.SessionsNextCursor))
+	assertStatus(t, nextResponse, http.StatusOK)
+	var next struct {
+		Sessions []activity.SessionRow `json:"sessions"`
+	}
+	require.NoError(t, json.Unmarshal(nextResponse.Body.Bytes(), &next))
+	assert.Equal(t, []string{"alpha"}, sessionProjects(next.Sessions),
+		"the replacement cursor continues the requested sort")
+}
+
+func sessionProjects(rows []activity.SessionRow) []string {
+	projects := make([]string, 0, len(rows))
+	for _, row := range rows {
+		projects = append(projects, row.Project)
+	}
+	return projects
 }
 
 func TestActivityReportSessionPageRefreshesAfterIdentityOnlyChange(t *testing.T) {
@@ -674,7 +737,7 @@ func TestActivityReportSessionPageRefreshesAfterIdentityOnlyChange(t *testing.T)
 	require.NotEmpty(t, initial.ReportID)
 
 	require.NoError(t, te.db.UpsertProjectIdentityObservation(
-		context.Background(), export.ProjectIdentityObservation{
+		t.Context(), export.ProjectIdentityObservation{
 			Project: "alpha", Machine: "test", RootPath: "/fixtures/alpha",
 			GitRemote:     "https://example.com/acme/alpha.git",
 			GitRemoteName: "origin",

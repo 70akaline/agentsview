@@ -2,8 +2,10 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
-	"log"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -19,79 +21,83 @@ type UpdateConfig struct {
 }
 
 type updateDaemonStopResult struct {
+	Persistent       bool
 	Stopped          bool
 	Host             string
 	Port             int
+	ExplicitPort     *int
 	RequireAuth      bool
 	RequireAuthKnown bool
 	NoSync           bool
 }
 
-func runUpdate(cfg UpdateConfig) {
+func runUpdate(ctx context.Context, cfg UpdateConfig, out io.Writer) {
 	dataDir, err := config.ResolveDataDir()
 	if err != nil {
-		log.Fatalf("resolving data dir: %v", err)
+		fatal("resolving data dir: %v", err)
 	}
 
-	info, err := update.CheckForUpdate(
+	info, err := update.CheckForUpdate(ctx,
 		version, cfg.Force, dataDir,
 	)
 	if err != nil {
-		log.Fatalf("checking for updates: %v", err)
+		fatal("checking for updates: %v", err)
 	}
 
 	if info == nil {
-		fmt.Printf(
+		fmt.Fprintf(out,
 			"agentsview %s is up to date.\n", version,
 		)
 		return
 	}
 
 	if info.IsDevBuild {
-		fmt.Printf(
+		fmt.Fprintf(out,
 			"Running dev build (%s). "+
 				"Latest release: %s\n",
 			info.CurrentVersion, info.LatestVersion,
 		)
 		if cfg.Check {
+			printPackageUpdateGuidance(out, distribution)
 			return
 		}
 		// Cache-only results lack download metadata; re-fetch.
 		if info.NeedsRefetch() {
-			info, err = update.CheckForUpdate(
+			info, err = update.CheckForUpdate(ctx,
 				version, true, dataDir,
 			)
 			if err != nil {
-				log.Fatalf("checking for updates: %v", err)
+				fatal("checking for updates: %v", err)
 			}
 			if info == nil {
-				fmt.Println("Up to date.")
+				fmt.Fprintln(out, "Up to date.")
 				return
 			}
 		}
 	} else {
-		fmt.Printf(
+		fmt.Fprintf(out,
 			"Update available: %s -> %s",
 			info.CurrentVersion, info.LatestVersion,
 		)
 		if info.Size > 0 {
-			fmt.Printf(
+			fmt.Fprintf(out,
 				" (%s)", update.FormatSize(info.Size),
 			)
 		}
-		fmt.Println()
+		fmt.Fprintln(out)
 		if cfg.Check {
+			printPackageUpdateGuidance(out, distribution)
 			return
 		}
 	}
 
 	if !cfg.Yes {
-		fmt.Print("Install update? [y/N] ")
+		fmt.Fprint(out, "Install update? [y/N] ")
 		reader := bufio.NewReader(os.Stdin)
 		answer, _ := reader.ReadString('\n')
 		answer = strings.TrimSpace(strings.ToLower(answer))
 		if answer != "y" && answer != "yes" {
-			fmt.Println("Update cancelled.")
+			fmt.Fprintln(out, "Update cancelled.")
 			return
 		}
 	}
@@ -99,7 +105,7 @@ func runUpdate(cfg UpdateConfig) {
 	progressFn := func(downloaded, total int64) {
 		if total > 0 {
 			pct := float64(downloaded) / float64(total) * 100
-			fmt.Printf(
+			fmt.Fprintf(out,
 				"\r  %s / %s (%.0f%%)",
 				update.FormatSize(downloaded),
 				update.FormatSize(total),
@@ -108,7 +114,7 @@ func runUpdate(cfg UpdateConfig) {
 		}
 	}
 
-	if err := performUpdateWithDaemonLifecycle(
+	if err := performUpdateWithDaemonLifecycle(ctx,
 		info,
 		progressFn,
 		loadDaemonConfigForUpdate,
@@ -116,27 +122,59 @@ func runUpdate(cfg UpdateConfig) {
 		update.PerformUpdate,
 		restartDaemonAfterUpdate,
 	); err != nil {
-		fmt.Println()
-		log.Fatal(err)
+		fmt.Fprintln(out)
+		fatal("%v", err)
 	}
 }
 
-func performUpdateWithDaemonLifecycle(
+// directDownloadDistribution marks official direct-download release builds.
+// They own their own updates, like builds with no distribution.
+const directDownloadDistribution = "kenn"
+
+// packageManaged reports whether a package manager owns this binary, in
+// which case the package manager, not agentsview, installs updates.
+func packageManaged(distribution string) bool {
+	return distribution != "" && distribution != directDownloadDistribution
+}
+
+// packageUpgradeHint tells the user of a package-managed binary how to
+// upgrade it through the package manager that owns it.
+func packageUpgradeHint(distribution string) string {
+	if distribution == "homebrew" {
+		return "Homebrew manages this installation; run `brew upgrade agentsview` instead"
+	}
+	return distribution +
+		" manages this installation; upgrade agentsview through it instead"
+}
+
+// managedUpdateError refuses a self-update of a package-managed binary so
+// the package manager stays the owner of its files.
+func managedUpdateError(distribution string) error {
+	return errors.New(packageUpgradeHint(distribution))
+}
+
+func printPackageUpdateGuidance(out io.Writer, distribution string) {
+	if packageManaged(distribution) {
+		fmt.Fprintln(out, packageUpgradeHint(distribution))
+	}
+}
+
+func performUpdateWithDaemonLifecycle(ctx context.Context,
 	info *update.UpdateInfo,
 	progressFn func(downloaded, total int64),
 	loadDaemonConfig func() (config.Config, error),
-	stopDaemons func(config.Config) (updateDaemonStopResult, error),
-	perform func(*update.UpdateInfo, func(int64, int64)) error,
-	restartDaemon func(config.Config, updateDaemonStopResult) error,
+	stopDaemons func(context.Context, config.Config) (updateDaemonStopResult, error),
+	perform func(context.Context, *update.UpdateInfo, func(int64, int64)) error,
+	restartDaemon func(context.Context, config.Config, updateDaemonStopResult) error,
 ) error {
 	daemonCfg, err := loadDaemonConfig()
 	if err != nil {
 		return fmt.Errorf("loading daemon config before update: %w", err)
 	}
-	stopResult, err := stopDaemons(daemonCfg)
+	stopResult, err := stopDaemons(ctx, daemonCfg)
 	if err != nil {
 		if stopResult.Stopped {
-			if restartErr := restartDaemon(daemonCfg, stopResult); restartErr != nil {
+			if restartErr := restartDaemon(ctx, daemonCfg, stopResult); restartErr != nil {
 				return fmt.Errorf(
 					"stopping daemon before update: %w "+
 						"(also failed to restart daemon: %v)",
@@ -147,11 +185,11 @@ func performUpdateWithDaemonLifecycle(
 		return fmt.Errorf("stopping daemon before update: %w", err)
 	}
 
-	if err := perform(info, progressFn); err != nil {
+	if err := perform(ctx, info, progressFn); err != nil {
 		if stopResult.Stopped {
-			if restartErr := restartDaemon(daemonCfg, stopResult); restartErr != nil {
+			if restartErr := restartDaemon(ctx, daemonCfg, stopResult); restartErr != nil {
 				return fmt.Errorf(
-					"update failed: %w (also failed to restart daemon: %v)",
+					"update failed: %w (also failed to restart daemon: %w)",
 					err, restartErr,
 				)
 			}
@@ -160,7 +198,7 @@ func performUpdateWithDaemonLifecycle(
 	}
 
 	if stopResult.Stopped {
-		if err := restartDaemon(daemonCfg, stopResult); err != nil {
+		if err := restartDaemon(ctx, daemonCfg, stopResult); err != nil {
 			return fmt.Errorf("restarting daemon after update: %w", err)
 		}
 	}
@@ -168,8 +206,11 @@ func performUpdateWithDaemonLifecycle(
 }
 
 func loadDaemonConfigForUpdate() (config.Config, error) {
-	cfg, err := config.LoadReadOnly()
+	cfg, err := config.LoadReadOnlyFor(config.ScopeLocal)
 	if err == nil {
+		if err := cfg.ApplyDeploymentAuth(); err != nil {
+			return cfg, err
+		}
 		return cfg, nil
 	}
 	dataDir, dirErr := config.ResolveDataDir()
@@ -179,15 +220,18 @@ func loadDaemonConfigForUpdate() (config.Config, error) {
 	return config.Config{DataDir: dataDir}, nil
 }
 
-func restartDaemonAfterUpdate(
+func restartDaemonAfterUpdate(ctx context.Context,
 	cfg config.Config, stopResult updateDaemonStopResult,
 ) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("finding current executable: %w", err)
 	}
-	cmd := exec.Command(exe, restartDaemonAfterUpdateArgs(cfg, stopResult)...)
+	cmd := exec.CommandContext(ctx, exe, restartDaemonAfterUpdateArgs(cfg, stopResult)...)
 	cmd.Env = append(os.Environ(), "AGENTSVIEW_DATA_DIR="+cfg.DataDir)
+	if stopResult.Persistent {
+		cmd.Env = append(cmd.Env, updateRestartPersistentEnvVar+"=true")
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("serve --background: %w: %s", err, strings.TrimSpace(string(out)))
@@ -204,9 +248,7 @@ func restartDaemonAfterUpdateArgs(
 	} else if shouldForceLoopbackUpdateRestartHost(cfg, stopResult) {
 		args = append(args, "--host", "127.0.0.1")
 	}
-	if stopResult.Port > 0 {
-		args = append(args, "--port", fmt.Sprint(stopResult.Port))
-	}
+	args = append(args, serveHandoffPortArgs(stopResult.Port, stopResult.ExplicitPort)...)
 	if stopResult.RequireAuth ||
 		(!stopResult.RequireAuthKnown && cfg.RequireAuth) {
 		args = append(args, "--require-auth")

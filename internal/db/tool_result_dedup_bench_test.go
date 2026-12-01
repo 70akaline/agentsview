@@ -1,11 +1,12 @@
 package db
 
 import (
-	"context"
 	"fmt"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // benchSummary renders the parser's summary for the seeded events without
@@ -32,10 +33,10 @@ func seedBenchToolResultSession(
 	b *testing.B, d *DB, sessionID string, msgs, callsPerMsg, eventsPerCall int,
 ) {
 	b.Helper()
-	if err := d.UpsertSession(Session{
+	if err := d.UpsertSession(b.Context(), Session{
 		ID: sessionID, Project: "bench", Machine: "local", Agent: "claude",
 	}); err != nil {
-		b.Fatalf("seed session: %v", err)
+		require.NoError(b, err, "seed session")
 	}
 	out := make([]Message, 0, msgs)
 	for i := range msgs {
@@ -79,24 +80,28 @@ func seedBenchToolResultSession(
 		}
 		out = append(out, m)
 	}
-	if err := d.InsertMessages(out); err != nil {
-		b.Fatalf("seed messages: %v", err)
+	if err := d.InsertMessages(b.Context(), out); err != nil {
+		require.NoError(b, err, "seed messages")
 	}
 }
 
 func benchGetMessagesWithEvents(b *testing.B, eventsPerCall int) {
+	b.Helper()
+
 	d := testDB(b)
 	const msgs, callsPerMsg = 200, 3
 	seedBenchToolResultSession(b, d, "bench-events", msgs, callsPerMsg, eventsPerCall)
-	ctx := context.Background()
+	ctx := b.Context()
 	b.ResetTimer()
 	for b.Loop() {
 		got, err := d.GetMessages(ctx, "bench-events", 0, msgs, true)
 		if err != nil {
-			b.Fatal(err)
+			require.NoError(b, err)
 		}
 		if len(got) != msgs || got[0].ToolCalls[0].ResultContent == "" {
-			b.Fatal("unexpected load")
+			require.NotEmpty(b, got, "unexpected load")
+			require.NotEmpty(b, got[0].ToolCalls, "unexpected load")
+			require.NotEmpty(b, got[0].ToolCalls[0].ResultContent, "unexpected load")
 		}
 	}
 }
@@ -113,15 +118,17 @@ func BenchmarkRecallEvidenceWindowFiveAgentEventCalls(b *testing.B) {
 	d := testDB(b)
 	const msgs, callsPerMsg = 200, 3
 	seedBenchToolResultSession(b, d, "bench-recall", msgs, callsPerMsg, 5)
-	ctx := context.Background()
+	ctx := b.Context()
 	b.ResetTimer()
 	for b.Loop() {
 		w, err := d.BuildRecallEvidenceWindow(ctx, "bench-recall", 0, msgs-1)
 		if err != nil {
-			b.Fatal(err)
+			require.NoError(b, err)
 		}
 		if len(w.Messages) != msgs || w.Messages[0].ToolCalls[0].ResultContent == "" {
-			b.Fatal("unexpected window")
+			require.Len(b, w.Messages, msgs, "unexpected window")
+			require.NotEmpty(b, w.Messages[0].ToolCalls, "unexpected window")
+			require.NotEmpty(b, w.Messages[0].ToolCalls[0].ResultContent, "unexpected window")
 		}
 	}
 }
@@ -130,7 +137,7 @@ func BenchmarkRecallEvidenceWindowSingleEventCallsColdPools(b *testing.B) {
 	d := testDB(b)
 	const msgs, callsPerMsg = 200, 3
 	seedBenchToolResultSession(b, d, "bench-recall-1", msgs, callsPerMsg, 1)
-	ctx := context.Background()
+	ctx := b.Context()
 	b.ResetTimer()
 	for b.Loop() {
 		// Two collections evict both the primary and victim sync.Pool
@@ -143,10 +150,95 @@ func BenchmarkRecallEvidenceWindowSingleEventCallsColdPools(b *testing.B) {
 		b.StartTimer()
 		w, err := d.BuildRecallEvidenceWindow(ctx, "bench-recall-1", 0, msgs-1)
 		if err != nil {
-			b.Fatal(err)
+			require.NoError(b, err)
 		}
 		if len(w.Messages) != msgs || w.Messages[0].ToolCalls[0].ResultContent == "" {
-			b.Fatal("unexpected window")
+			require.Len(b, w.Messages, msgs, "unexpected window")
+			require.NotEmpty(b, w.Messages[0].ToolCalls, "unexpected window")
+			require.NotEmpty(b, w.Messages[0].ToolCalls[0].ResultContent, "unexpected window")
+		}
+	}
+}
+
+func BenchmarkToolCallResultStateFixedAgent(b *testing.B) {
+	for _, mixed := range []bool{false, true} {
+		b.Run(fmt.Sprintf("sole1MiB/mixed%t", mixed), func(b *testing.B) {
+			d := testDB(b)
+			require.NoError(b, d.UpsertSession(b.Context(), Session{ID: "sole", Project: "bench", Machine: "local", Agent: "codex"}))
+			messages := []Message{{SessionID: "sole", Ordinal: 0, Role: "assistant", ToolCalls: []ToolCall{{ToolName: "Read", ResultContent: "summary", ResultEvents: []ToolResultEvent{{Content: strings.Repeat("x", 1<<20)}}}}}}
+			positions := []ToolCallPosition{{}}
+			if mixed {
+				messages = append(messages, Message{SessionID: "sole", Ordinal: 1, Role: "assistant", ToolCalls: []ToolCall{{ToolName: "Read", ResultContent: "summary", ResultEvents: []ToolResultEvent{{Content: "[image]"}, {EventIndex: 1, Content: "text"}}}}})
+				positions = append(positions, ToolCallPosition{MessageOrdinal: 1})
+			}
+			require.NoError(b, d.InsertMessages(b.Context(), messages))
+			tx, err := d.getWriter().Begin(b.Context())
+			require.NoError(b, err)
+			for _, position := range positions {
+				require.NoError(b, ensureToolCallAgentStateTx(b.Context(), tx, "sole", position))
+			}
+			require.NoError(b, tx.Commit())
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				tx, err := d.getWriter().Begin(b.Context())
+				require.NoError(b, err)
+				facts, err := (signalTxQuery{tx: tx, sessionID: "sole"}).ToolCallsByPosition(b.Context(), positions)
+				require.NoError(b, err)
+				require.Len(b, facts, len(positions))
+				for _, fact := range facts {
+					require.False(b, fact.ResultContentUnknown)
+				}
+				require.NoError(b, tx.Rollback())
+			}
+		})
+	}
+	for _, count := range []int{100, 10000} {
+		for _, blank := range []bool{false, true} {
+			firstSizes := []int{0}
+			if !blank {
+				firstSizes = append(firstSizes, 1<<20)
+			}
+			for _, firstSize := range firstSizes {
+				b.Run(fmt.Sprintf("events%d/blank%t/first%d", count, blank, firstSize), func(b *testing.B) {
+					d := testDB(b)
+					require.NoError(b, d.UpsertSession(b.Context(), Session{ID: "state", Project: "bench", Machine: "local", Agent: "codex"}))
+					events := make([]ToolResultEvent, count)
+					for i := range events {
+						events[i] = ToolResultEvent{AgentID: "agent-a", EventIndex: i}
+						if !blank {
+							events[i].Content = fmt.Sprintf("result %d", i)
+						}
+						if i == 0 && firstSize > 0 {
+							events[i].Content = strings.Repeat("x", firstSize)
+						}
+						PrepareToolResultEvent(&events[i])
+					}
+					require.NoError(b, d.InsertMessages(b.Context(), []Message{{SessionID: "state", Ordinal: 0, Role: "assistant", ToolCalls: []ToolCall{{ToolUseID: "call", ToolName: "wait_agent", ResultEvents: events}}}}))
+					tx, err := d.getWriter().Begin(b.Context())
+					require.NoError(b, err)
+					require.NoError(b, ensureToolCallAgentStateTx(b.Context(), tx, "state", ToolCallPosition{}))
+					require.NoError(b, tx.Commit())
+					content := "next result"
+					if blank {
+						content = "\t"
+					}
+					b.ReportAllocs()
+					b.ResetTimer()
+					for b.Loop() {
+						tx, err := d.getWriter().Begin(b.Context())
+						require.NoError(b, err)
+						changed, _, err := applyToolCallResultUpdateTx(b.Context(), tx, "state", ToolCallResultUpdate{ToolUseID: "call", Events: []ToolResultEvent{{AgentID: "agent-a", Content: content}}}, nil, "", "")
+						require.NoError(b, err)
+						require.True(b, changed)
+						facts, err := (signalTxQuery{tx: tx, sessionID: "state"}).ToolCallsByPosition(b.Context(), []ToolCallPosition{{}})
+						require.NoError(b, err)
+						require.Len(b, facts, 1)
+						require.False(b, facts[0].ResultContentUnknown)
+						require.NoError(b, tx.Rollback())
+					}
+				})
+			}
 		}
 	}
 }

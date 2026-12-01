@@ -69,7 +69,7 @@ esac
 printf '%s|%s\n' "$VITE_API_TARGET" "$*" > "$RECORD_DIR/npm"
 printf '%s\n' "  Local:   http://127.0.0.1:49222/"
 while :; do
-	/bin/sleep 1
+	sleep 1
 done
 `)
 
@@ -93,6 +93,7 @@ done
 
 func launcherFixture(t *testing.T, launcher string) (string, string, []string) {
 	t.Helper()
+
 	root := t.TempDir()
 	projectDir := filepath.Join(root, "project")
 	recordDir := filepath.Join(root, "records")
@@ -132,7 +133,9 @@ done
 	writeExecutable(t, filepath.Join(binDir, "osascript"), "#!/bin/sh\nexit 0\n")
 
 	env := append(os.Environ(),
-		"PATH="+binDir+":/usr/bin:/bin",
+		// Fakes shadow curl, open, osascript, and npm; the host PATH supplies
+		// the shell utilities, wherever this system installs them.
+		"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"RECORD_DIR="+recordDir,
 		"TMPDIR="+tempDir,
 	)
@@ -143,7 +146,7 @@ func runLauncher(
 	t *testing.T, projectDir, launcher string, env []string, input string,
 ) (string, error) {
 	t.Helper()
-	cmd := exec.Command("bash", filepath.Join(projectDir, launcher))
+	cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(projectDir, launcher))
 	cmd.Dir = projectDir
 	cmd.Env = env
 	cmd.Stdin = strings.NewReader(input)

@@ -1,13 +1,12 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vite-plus/test";
 import { mount, tick, unmount } from "svelte";
 // @ts-ignore
 import SessionList from "./SessionList.svelte";
-import sessionFilterControlSource from "../filters/SessionFilterControl.svelte?raw";
-import sessionItemSource from "./SessionItem.svelte?raw";
 import { readProgress } from "../../stores/read-progress.svelte.js";
 import { sessions } from "../../stores/sessions.svelte.js";
 import type { Session } from "../../api/types.js";
+import { SessionsService } from "../../api/generated/index.js";
 import { starred } from "../../stores/starred.svelte.js";
 import { ui } from "../../stores/ui.svelte.js";
 import { m, setLocale } from "../../i18n/index.js";
@@ -41,14 +40,15 @@ vi.mock("../../api/client.js", () => ({
 
 class ResizeObserverMock {
   observe = vi.fn();
+  unobserve = vi.fn();
   disconnect = vi.fn();
 }
 
 describe("SessionList filter dropdown", () => {
   let component: ReturnType<typeof mount> | undefined;
   let originalResizeObserver: typeof ResizeObserver | undefined;
-  let clientHeightSpy: ReturnType<typeof vi.spyOn> | undefined;
-  let rafSpy: ReturnType<typeof vi.spyOn> | undefined;
+  let clientHeightSpy: MockInstance<() => number> | undefined;
+  let rafSpy: MockInstance<typeof requestAnimationFrame> | undefined;
 
   beforeEach(() => {
     originalResizeObserver = globalThis.ResizeObserver;
@@ -67,6 +67,7 @@ describe("SessionList filter dropdown", () => {
         return 1;
       });
     sessions.sessions = [];
+    sessions.projects = [];
     sessions.agents = [];
     sessions.machines = [];
     sessions.activeSessionId = null;
@@ -102,23 +103,6 @@ describe("SessionList filter dropdown", () => {
     ui.sidebarOpen = true;
     ui.isMobileViewport = false;
     vi.restoreAllMocks();
-  });
-
-  it("bounds the filter menu to the viewport and lets it scroll", async () => {
-    component = mount(SessionList, { target: document.body });
-    await tick();
-
-    const filterButton = document.querySelector<HTMLButtonElement>(".filter-btn");
-    expect(filterButton).not.toBeNull();
-
-    filterButton!.click();
-    await tick();
-
-    const dropdown = document.querySelector<HTMLElement>(".filter-dropdown");
-    expect(dropdown).not.toBeNull();
-
-    expect(sessionFilterControlSource).toContain("max-height: min(560px, calc(100vh - 128px));");
-    expect(sessionFilterControlSource).toContain("overflow-y: auto;");
   });
 
   it("labels compact header controls with hover hints", async () => {
@@ -197,7 +181,7 @@ describe("SessionList filter dropdown", () => {
     expect(document.body.textContent).toContain("Machine");
     expect(document.body.textContent).toContain("最少提示数");
 
-    const row = document.querySelector<HTMLElement>(".session-item");
+    const row = document.querySelector<HTMLElement>(".session-info-link");
     expect(row).not.toBeNull();
     row!.dispatchEvent(
       new MouseEvent("contextmenu", {
@@ -210,6 +194,7 @@ describe("SessionList filter dropdown", () => {
     await tick();
 
     expect(document.body.textContent).toContain("重命名");
+    expect(document.body.textContent).toContain("更改项目");
     expect(document.body.textContent).toContain("在新标签页打开");
     expect(document.body.textContent).toContain("删除");
 
@@ -248,13 +233,88 @@ describe("SessionList filter dropdown", () => {
     const indicators = document.querySelectorAll('[aria-label="Unread messages"]');
     expect(indicators).toHaveLength(1);
   });
+
+  it("assigns an individual session from its searchable project editor", async () => {
+    sessions.projects = [{ name: "destination", session_count: 4 }];
+    sessions.sessions = [
+      makeSession({
+        id: "move-session",
+        display_name: "Move this session",
+        is_index_only: false,
+        project_assigned: false,
+      }),
+    ];
+    vi.spyOn(sessions, "hydrateVisibleSessions").mockResolvedValue(undefined);
+    vi.spyOn(sessions, "loadProjects").mockResolvedValue(undefined);
+    const assign = vi.spyOn(sessions, "assignSessionProject").mockResolvedValue("destination");
+
+    component = mount(SessionList, { target: document.body });
+    await tick();
+    document
+      .querySelector<HTMLElement>(".session-info-link")!
+      .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 12, clientY: 12 }));
+    await tick();
+    Array.from(document.querySelectorAll<HTMLButtonElement>(".context-menu-item"))
+      .find((button) => button.textContent?.includes("Change project"))!
+      .click();
+    await tick();
+
+    expect(document.body.textContent).toContain(m.data_session_assignment_automatic());
+    document
+      .querySelector<HTMLButtonElement>(`[title="${m.data_session_assignment_target()}"]`)!
+      .click();
+    await tick();
+    document
+      .querySelector<HTMLElement>('[role="option"]')!
+      .dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await tick();
+    Array.from(document.querySelectorAll<HTMLButtonElement>(".project-editor button"))
+      .find((button) => button.textContent?.includes(m.data_session_assignment_save()))!
+      .click();
+    await tick();
+
+    expect(assign).toHaveBeenCalledWith("move-session", "destination");
+  });
+
+  it("restores automatic assignment for a manually moved session", async () => {
+    sessions.sessions = [
+      makeSession({
+        id: "manual-session",
+        display_name: "Manual session",
+        is_index_only: false,
+        project_assigned: true,
+      }),
+    ];
+    vi.spyOn(sessions, "hydrateVisibleSessions").mockResolvedValue(undefined);
+    vi.spyOn(sessions, "loadProjects").mockResolvedValue(undefined);
+    const clear = vi.spyOn(sessions, "clearSessionProjectAssignment").mockResolvedValue("proj");
+
+    component = mount(SessionList, { target: document.body });
+    await tick();
+    document
+      .querySelector<HTMLElement>(".session-info-link")!
+      .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 12, clientY: 12 }));
+    await tick();
+    Array.from(document.querySelectorAll<HTMLButtonElement>(".context-menu-item"))
+      .find((button) => button.textContent?.includes("Change project"))!
+      .click();
+    await tick();
+
+    expect(document.body.textContent).toContain(m.data_session_assignment_manual());
+    Array.from(document.querySelectorAll<HTMLButtonElement>(".project-editor button"))
+      .find((button) => button.textContent?.includes(m.data_session_assignment_use_automatic()))!
+      .click();
+    await tick();
+
+    expect(clear).toHaveBeenCalledWith("manual-session");
+  });
 });
 
 describe("SessionList visible hydration", () => {
   let component: ReturnType<typeof mount> | undefined;
   let originalResizeObserver: typeof ResizeObserver | undefined;
-  let clientHeightSpy: ReturnType<typeof vi.spyOn> | undefined;
-  let rafSpy: ReturnType<typeof vi.spyOn> | undefined;
+  let clientHeightSpy: MockInstance<() => number> | undefined;
+  let rafSpy: MockInstance<typeof requestAnimationFrame> | undefined;
 
   beforeEach(() => {
     originalResizeObserver = globalThis.ResizeObserver;
@@ -273,6 +333,7 @@ describe("SessionList visible hydration", () => {
         return 1;
       });
     sessions.sessions = [];
+    sessions.details.clear();
     sessions.activeSessionId = null;
     sessions.nextCursor = null;
     sessions.loading = false;
@@ -304,7 +365,9 @@ describe("SessionList visible hydration", () => {
     vi.restoreAllMocks();
   });
 
-  it("initial hydration target uses viewport rows plus overscan", async () => {
+  it("hydrates visible viewport rows plus overscan", async () => {
+    const viewportHeight = ITEM_HEIGHT * 2.5;
+    clientHeightSpy!.mockReturnValue(viewportHeight);
     sessions.sessions = Array.from({ length: 20 }, (_, i) =>
       makeSession({ id: `s${i}`, is_index_only: true }),
     );
@@ -313,57 +376,44 @@ describe("SessionList visible hydration", () => {
     component = mount(SessionList, { target: document.body });
     await tick();
 
-    const expected = Math.ceil((ITEM_HEIGHT * 3) / ITEM_HEIGHT) + OVERSCAN;
     expect(hydrate).toHaveBeenCalledWith(
-      Array.from({ length: expected }, (_, i) => `s${i}`),
+      Array.from({ length: Math.ceil(viewportHeight / ITEM_HEIGHT) + OVERSCAN }, (_, i) => `s${i}`),
       sessions.sidebarIndexVersion,
     );
   });
 
-  it("holds first visible index-only rows until initial hydration resolves", async () => {
-    sessions.sessions = [
-      makeSession({ id: "pending", project: "placeholder", is_index_only: true }),
-    ];
-    let resolveHydration!: () => void;
-    vi.spyOn(sessions, "hydrateVisibleSessions").mockReturnValue(
-      new Promise<void>((resolve) => {
-        resolveHydration = resolve;
-      }),
-    );
+  it("paints stored titles immediately after an identical index reload", async () => {
+    const row = { ...makeSession({ id: "reload-row" }), is_teammate: false };
+    vi.spyOn(SessionsService, "getApiV1SessionsSidebarIndex").mockResolvedValue({
+      sessions: [row],
+      total: 1,
+    });
+    const getDetail = vi
+      .spyOn(SessionsService, "getApiV1SessionsById")
+      .mockResolvedValueOnce(makeSession({ id: "reload-row", first_message: "Saved title" }))
+      .mockReturnValue(new Promise(() => {}));
+    await sessions.load();
+    await sessions.hydrateVisibleSessions(["reload-row"]);
+    await sessions.load();
 
     component = mount(SessionList, { target: document.body });
     await tick();
-
-    expect(document.querySelector(".session-item")).toBeNull();
-
-    sessions.sessions = [
-      makeSession({
-        id: "pending",
-        first_message: "hydrated visible title",
-        is_index_only: false,
-      }),
-    ];
-    resolveHydration();
-    await tick();
     await tick();
 
-    expect(document.body.textContent).toContain("hydrated visible title");
+    expect(getDetail).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent).toContain("Saved title");
   });
 
-  it("renders renamed rows without waiting for hydration", async () => {
+  it("paints first visible index-only rows before hydration resolves", async () => {
     sessions.sessions = [
-      makeSession({
-        id: "renamed",
-        display_name: "Renamed sidebar title",
-        is_index_only: true,
-      }),
+      makeSession({ id: "pending", project: "placeholder", is_index_only: true }),
     ];
     vi.spyOn(sessions, "hydrateVisibleSessions").mockReturnValue(new Promise<void>(() => {}));
 
     component = mount(SessionList, { target: document.body });
     await tick();
 
-    expect(document.body.textContent).toContain("Renamed sidebar title");
+    expect(document.querySelector(".session-name")?.textContent).toBe("placeholder");
   });
 
   it("keeps long session labels intact for responsive CSS clipping", async () => {
@@ -383,6 +433,27 @@ describe("SessionList visible hydration", () => {
     const name = document.querySelector<HTMLElement>(".session-name");
     expect(name).not.toBeNull();
     expect(name?.textContent).toBe(title);
+  });
+
+  it("reveals a deep-linked child inside a collapsed group", async () => {
+    sessions.sessions = [
+      makeSession({ id: "launcher", first_message: "Launcher", is_index_only: true }),
+      makeSession({
+        id: "worker",
+        first_message: "Worker",
+        parent_session_id: "launcher",
+        relationship_type: "subagent",
+        started_at: "2024-01-01T00:00:30Z",
+        is_index_only: true,
+      }),
+    ];
+    sessions.activeSessionId = "worker";
+    vi.spyOn(sessions, "hydrateVisibleSessions").mockResolvedValue(undefined);
+
+    component = mount(SessionList, { target: document.body });
+    await tick();
+    await tick();
+    expect(document.querySelector('[data-session-id="worker"]')).not.toBeNull();
   });
 
   it("marks the active session row for assistive tech", async () => {
@@ -410,14 +481,6 @@ describe("SessionList visible hydration", () => {
     expect(active?.getAttribute("aria-current")).toBe("page");
     expect(other).not.toBeNull();
     expect(other?.hasAttribute("aria-current")).toBe(false);
-  });
-
-  it("gives active rows a persistent visual indicator distinct from hover", () => {
-    expect(sessionItemSource).toContain(".session-item.active::before");
-    expect(sessionItemSource).toContain("background: var(--accent-blue)");
-    expect(sessionItemSource).toContain(
-      "box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-blue) 28%, transparent)",
-    );
   });
 
   it("hydrates newly visible rows after scrolling", async () => {
@@ -594,12 +657,12 @@ describe("SessionList visible hydration", () => {
     expect([...sessions.selectedIds]).toEqual(["link-select-session"]);
   });
 
-  it("keeps the non-link parts of the row selectable", async () => {
+  it("activates the session link with Space as well as Enter", async () => {
     const selectSession = vi.spyOn(sessions, "selectSession").mockImplementation(() => {});
     sessions.sessions = [
       makeSession({
-        id: "row-session",
-        display_name: "Row target",
+        id: "space-session",
+        display_name: "Space target",
         is_index_only: false,
       }),
     ];
@@ -608,18 +671,19 @@ describe("SessionList visible hydration", () => {
     component = mount(SessionList, { target: document.body });
     await tick();
 
-    const sideMeta = document.querySelector<HTMLElement>(".side-meta");
-    expect(sideMeta).not.toBeNull();
-    sideMeta!.click();
+    const link = document.querySelector<HTMLAnchorElement>(".session-info-link")!;
+    const space = new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true });
+    link.dispatchEvent(space);
 
-    expect(selectSession).toHaveBeenCalledWith("row-session");
+    expect(space.defaultPrevented).toBe(true);
+    expect(selectSession).toHaveBeenCalledWith("space-session");
   });
 
-  it("keeps button-discoverable rows alongside native session links", async () => {
+  it("gives each row one focusable session link with no control nested in it", async () => {
     sessions.sessions = [
       makeSession({
-        id: "button-session",
-        display_name: "Button target",
+        id: "link-session",
+        display_name: "Link target",
         is_index_only: false,
       }),
     ];
@@ -628,13 +692,15 @@ describe("SessionList visible hydration", () => {
     component = mount(SessionList, { target: document.body });
     await tick();
 
-    const row = document.querySelector<HTMLElement>(".session-item");
-    const link = document.querySelector<HTMLAnchorElement>(".session-info-link");
-    expect(row).not.toBeNull();
-    expect(row?.getAttribute("role")).toBe("button");
-    expect(row?.getAttribute("tabindex")).toBe("0");
-    expect(link).not.toBeNull();
-    expect(link?.getAttribute("href")).toBe("/sessions/button-session");
+    const row = document.querySelector<HTMLElement>(".session-item")!;
+    const link = row.querySelector<HTMLAnchorElement>(".session-info-link")!;
+    // The row is not a control itself, so the link and the star are
+    // siblings rather than controls nested inside a button.
+    expect(row.hasAttribute("role")).toBe(false);
+    expect(row.tabIndex).toBe(-1);
+    expect(link.getAttribute("href")).toBe("/sessions/link-session");
+    expect(link.querySelector("a, button, input")).toBeNull();
+    expect(row.querySelector(".star-btn")?.closest("a")).toBeNull();
   });
 
   it("opens the same canonical href from the context menu in a new tab", async () => {
@@ -651,7 +717,7 @@ describe("SessionList visible hydration", () => {
     component = mount(SessionList, { target: document.body });
     await tick();
 
-    const row = document.querySelector<HTMLElement>(".session-item");
+    const row = document.querySelector<HTMLElement>(".session-info-link");
     expect(row).not.toBeNull();
     row!.dispatchEvent(
       new MouseEvent("contextmenu", {
@@ -671,6 +737,47 @@ describe("SessionList visible hydration", () => {
 
     expect(openSpy).toHaveBeenCalledWith("/sessions/native-open-session", "_blank", "noopener");
   });
+
+  it.each(["continuation", "subagent", "teammate"])(
+    "renders a shared %s under both expanded parent groups",
+    async (kind) => {
+      sessions.sessions = [
+        makeSession({ id: "root-a", display_name: "Parent A" }),
+        makeSession({ id: "root-b", display_name: "Parent B" }),
+        makeSession({
+          id: "shared-child",
+          display_name: "Shared child",
+          parent_session_ids: ["root-a", "root-b"],
+          relationship_type: kind === "subagent" ? "subagent" : "continuation",
+          is_teammate: kind === "teammate",
+        }),
+      ];
+      vi.spyOn(sessions, "hydrateVisibleSessions").mockResolvedValue(undefined);
+
+      component = mount(SessionList, { target: document.body });
+      await tick();
+      for (const id of ["root-a", "root-b"]) {
+        const expand = document.querySelector<HTMLButtonElement>(
+          `[data-session-id="${id}"] button[aria-label="Expand"]`,
+        );
+        expect(expand).not.toBeNull();
+        expand!.click();
+        await tick();
+      }
+
+      expect(document.querySelectorAll('[data-session-id="shared-child"]')).toHaveLength(2);
+      document
+        .querySelector<HTMLButtonElement>(
+          '[data-session-id="root-a"] button[aria-label="Collapse"]',
+        )!
+        .click();
+      await tick();
+      expect(document.querySelectorAll('[data-session-id="shared-child"]')).toHaveLength(1);
+      expect(document.querySelector('[data-session-id="shared-child"]')?.textContent).toContain(
+        "Shared child",
+      );
+    },
+  );
 
   it("uses is_teammate for the collapsed group teammate hint", async () => {
     sessions.sessions = [
@@ -831,6 +938,19 @@ describe("SessionList visible hydration", () => {
 
 function makeSession(overrides: Partial<Session> & { id: string }): Session {
   return {
+    compaction_count: 0,
+    consecutive_failure_max: 0,
+    edit_churn_count: 0,
+    ended_with_role: "",
+    final_failure_streak: 0,
+    has_peak_context_tokens: false,
+    has_total_output_tokens: false,
+    mid_task_compaction_count: 0,
+    outcome: "",
+    outcome_confidence: "",
+    secret_leak_count: 0,
+    tool_failure_signal_count: 0,
+    tool_retry_count: 0,
     project: "proj",
     machine: "local",
     agent: "claude",

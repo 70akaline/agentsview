@@ -1,9 +1,10 @@
 package parser
 
 import (
-	"context"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"image/color"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,7 +64,7 @@ func parseCodexTestSessionFrom(
 	t *testing.T, path string, offset int64, startOrdinal int, includeExec bool,
 ) ([]ParsedMessage, time.Time, int64, error) {
 	t.Helper()
-	return newCodexTestProvider(t).parseSessionFrom(path, offset, startOrdinal, includeExec)
+	return newCodexTestProvider(t).parseSessionFrom(t.Context(), path, offset, startOrdinal, includeExec)
 }
 
 // discoverCodexTestSessions discovers Codex session paths under root through
@@ -99,6 +100,7 @@ func assertToolResultEvents(
 	want []ParsedToolResultEvent,
 ) {
 	t.Helper()
+
 	require.Len(t, got, len(want))
 	for i := range want {
 		assert.Equal(t, want[i].ToolUseID, got[i].ToolUseID, "event %d tool_use_id", i)
@@ -117,8 +119,65 @@ func TestParseCodexSession_Basic(t *testing.T) {
 	require.NotNil(t, sess)
 	assert.Equal(t, "codex:abc-123", sess.ID)
 	assert.Equal(t, "/Users/alice/code/my-api", sess.Cwd)
-	assert.Equal(t, 2, len(msgs))
+	assert.Len(t, msgs, 2)
 	assertSessionMeta(t, sess, "codex:abc-123", "my_api", AgentCodex)
+}
+
+func TestParseCodexSession_GitBranchFromSessionMeta(t *testing.T) {
+	content := `{"payload":{"cwd":"/Users/alice/code/my-api","git":{"branch":"feat/123-rate-limit","commit_hash":"1188b85c","repository_url":"git@github.com:alice/my-api.git"},"id":"abc-123","originator":"user"},"timestamp":"2024-01-01T10:00:00Z","type":"session_meta"}
+{"payload":{"content":[{"text":"Add rate limiting","type":"input_text"}],"role":"user"},"timestamp":"2024-01-01T10:00:01Z","type":"response_item"}
+`
+	sess, _ := runCodexParserTest(t, "test.jsonl", content, false)
+
+	require.NotNil(t, sess)
+	assert.Equal(t, "feat/123-rate-limit", sess.GitBranch)
+}
+
+func TestParseCodexSession_GitBranchFollowsLatestCwd(t *testing.T) {
+	content := `{"payload":{"cwd":"/Users/alice/code/my-api","git":{"branch":"feat/123-rate-limit"},"id":"abc-123","originator":"user"},"timestamp":"2024-01-01T10:00:00Z","type":"session_meta"}
+{"payload":{"content":[{"text":"Add rate limiting","type":"input_text"}],"role":"user"},"timestamp":"2024-01-01T10:00:01Z","type":"response_item"}
+{"payload":{"cwd":"/Users/alice/scratch","id":"abc-123","originator":"user"},"timestamp":"2024-01-01T11:00:00Z","type":"session_meta"}
+`
+	sess, _ := runCodexParserTest(t, "test.jsonl", content, false)
+
+	require.NotNil(t, sess)
+	assert.Equal(t, "/Users/alice/scratch", sess.Cwd)
+	assert.Empty(t, sess.GitBranch)
+}
+
+func TestParseCodexSession_RecordedRepository(t *testing.T) {
+	for _, tc := range []struct {
+		name, remote, nextMeta, want string
+	}{
+		{name: "https", remote: "https://example.com/team/api.git", want: "https://example.com/team/api.git"},
+		{name: "ssh", remote: "git@example.com:team/api.git", want: "example.com:team/api.git"},
+		{name: "credentials removed", remote: "https://user:secret@example.com/team/api.git?token=secret#fragment", want: "https://example.com/team/api.git"},
+		{name: "local remote", remote: "/work/other"},
+		{name: "later meta omits git", remote: "https://example.com/team/api.git", nextMeta: `{"type":"session_meta","payload":{"id":"recorded-repository","cwd":"/work/scratch"}}`, want: "https://example.com/team/api.git"},
+		{name: "later git omits url", remote: "https://example.com/team/api.git", nextMeta: `{"type":"session_meta","payload":{"id":"recorded-repository","cwd":"/work/scratch","git":{"branch":"main"}}}`},
+		{name: "later git replaces url", remote: "https://example.com/team/api.git", nextMeta: `{"type":"session_meta","payload":{"id":"recorded-repository","cwd":"/work/api","git":{"repository_url":"https://example.com/team/web.git"}}}`, want: "https://example.com/team/web.git"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := fmt.Sprintf(`{"type":"session_meta","payload":{"id":"recorded-repository","cwd":"/work/api","git":{"repository_url":%q}}}`+"\n", tc.remote) +
+				`{"type":"response_item","timestamp":"2026-10-08T12:00:01Z","payload":{"role":"user","content":[{"type":"input_text","text":"add rate limiting"}]}}` + "\n" + tc.nextMeta + "\n"
+			sess, _ := runCodexParserTest(t, "test.jsonl", content, false)
+			require.NotNil(t, sess)
+			assert.Equal(t, tc.want, sess.GitRemote)
+		})
+	}
+}
+
+func TestParseCodexSession_GuardianReviewIssue1644(t *testing.T) {
+	content := loadFixture(t, "codex/guardian_review_session.jsonl")
+	sess, msgs := runCodexParserTest(t, "guardian_review_session.jsonl", content, false)
+
+	require.NotNil(t, sess)
+	assert.Equal(t, "codex:01a00000-0000-7000-8000-000000000002", sess.ID)
+	assert.Equal(t, "codex:01a00000-0000-7000-8000-000000000001", sess.ParentSessionID)
+	assert.Equal(t, RelSubagent, sess.RelationshipType)
+	require.Len(t, msgs, 2)
+	assert.Equal(t, "review the retry change for safety", msgs[0].Content)
+	assert.Equal(t, "No blocking issues found in the retry change.", msgs[1].Content)
 }
 
 func TestParseCodexSession_TracksMalformedMiddleRecord(t *testing.T) {
@@ -150,7 +209,7 @@ func TestParseCodexSession_SubagentLineage(t *testing.T) {
 		{
 			name: "current nested source",
 			meta: fmt.Sprintf(
-				`{"timestamp":%q,"type":"session_meta","payload":{"id":%q,"cwd":"/tmp","source":{"subagent":{"thread_spawn":{"parent_thread_id":%q,"depth":1}}}}}`,
+				`{"timestamp":%q,"type":"session_meta","payload":{"id":%q,"cwd":"/tmp","parent_thread_id":"wrong-parent","source":{"subagent":{"thread_spawn":{"parent_thread_id":%q,"depth":1}}}}}`,
 				tsEarly, childID, parentID,
 			),
 			wantParent:       "codex:" + parentID,
@@ -164,6 +223,67 @@ func TestParseCodexSession_SubagentLineage(t *testing.T) {
 			),
 			wantParent:       "codex:" + parentID,
 			wantRelationship: RelSubagent,
+		},
+		{
+			name: "guardian other source",
+			meta: testjsonl.CodexSubagentSessionMetaVariantJSON(
+				"guardian_review", map[string]any{"other": "guardian"},
+				childID, parentID, "/tmp", "user", tsEarly,
+			),
+			wantParent:       "codex:" + parentID,
+			wantRelationship: RelSubagent,
+		},
+		{
+			name: "review source unit",
+			meta: testjsonl.CodexSubagentSessionMetaVariantJSON(
+				"guardian_review", "review", childID, parentID,
+				"/tmp", "user", tsEarly,
+			),
+			wantParent:       "codex:" + parentID,
+			wantRelationship: RelSubagent,
+		},
+		{
+			name: "compact source unit",
+			meta: testjsonl.CodexSubagentSessionMetaVariantJSON(
+				"guardian_review", "compact", childID, parentID,
+				"/tmp", "user", tsEarly,
+			),
+			wantParent:       "codex:" + parentID,
+			wantRelationship: RelSubagent,
+		},
+		{
+			name: "memory consolidation source unit",
+			meta: testjsonl.CodexSubagentSessionMetaVariantJSON(
+				"guardian_review", "memory_consolidation", childID, parentID,
+				"/tmp", "user", tsEarly,
+			),
+			wantParent:       "codex:" + parentID,
+			wantRelationship: RelSubagent,
+		},
+		{
+			name: "future source label",
+			meta: testjsonl.CodexSubagentSessionMetaVariantJSON(
+				"future_label", map[string]any{"future": "variant"},
+				childID, parentID, "/tmp", "user", tsEarly,
+			),
+			wantParent:       "codex:" + parentID,
+			wantRelationship: RelSubagent,
+		},
+		{
+			name: "subagent source without parent",
+			meta: fmt.Sprintf(
+				`{"timestamp":%q,"type":"session_meta","payload":{"id":%q,"cwd":"/tmp","parent_thread_id":"","session_id":"root-session","source":{"subagent":{"other":"guardian"}},"thread_source":"guardian_review"}}`,
+				tsEarly, childID,
+			),
+			wantRelationship: RelNone,
+		},
+		{
+			name: "non subagent source with parent",
+			meta: fmt.Sprintf(
+				`{"timestamp":%q,"type":"session_meta","payload":{"id":%q,"cwd":"/tmp","parent_thread_id":%q,"session_id":"root-session","source":"vscode","thread_source":"user"}}`,
+				tsEarly, childID, parentID,
+			),
+			wantRelationship: RelNone,
 		},
 		{
 			name:             "root session",
@@ -491,8 +611,7 @@ func TestParseCodexSession_PreservesAssistantBlockquotes(t *testing.T) {
 	assert.Equal(t, RoleUser, msgs[0].Role)
 	assert.Equal(t, "blablabla?", msgs[0].Content)
 	assert.Equal(t, RoleAssistant, msgs[1].Role)
-	assert.Equal(t,
-		"blabla1\n\n> blabla2\n\nblabla3\n\n> blabla4\n\nblabla5",
+	assert.Equal(t, "blabla1\n\n> blabla2\n\nblabla3\n\n> blabla4\n\nblabla5",
 		msgs[1].Content,
 	)
 }
@@ -507,15 +626,75 @@ func TestParseCodexSession_ExecOriginator(t *testing.T) {
 		sess, msgs := runCodexParserTest(t, "test.jsonl", execContent, false)
 		require.NotNil(t, sess)
 		assert.Equal(t, "codex:abc", sess.ID)
-		assert.Equal(t, 1, len(msgs))
+		assert.Equal(t, SessionKindNonInteractive, sess.SessionKind)
+		assert.Equal(t, RelNone, sess.RelationshipType)
+		assert.Empty(t, sess.ParentSessionID)
+		assert.Len(t, msgs, 1)
 	})
 
 	t.Run("includes exec when requested", func(t *testing.T) {
 		sess, msgs := runCodexParserTest(t, "test.jsonl", execContent, true)
 		require.NotNil(t, sess)
 		assert.Equal(t, "codex:abc", sess.ID)
-		assert.Equal(t, 1, len(msgs))
+		assert.Equal(t, SessionKindNonInteractive, sess.SessionKind)
+		assert.Equal(t, RelNone, sess.RelationshipType)
+		assert.Empty(t, sess.ParentSessionID)
+		assert.Len(t, msgs, 1)
 	})
+
+	t.Run("interactive originator stays interactive", func(t *testing.T) {
+		content := testjsonl.JoinJSONL(
+			testjsonl.CodexSessionMetaJSON("abc", "/tmp", "codex-tui", tsEarly),
+			testjsonl.CodexMsgJSON("user", "test", tsEarlyS1),
+		)
+		sess, _ := runCodexParserTest(t, "test.jsonl", content, false)
+		require.NotNil(t, sess)
+		assert.Empty(t, sess.SessionKind)
+	})
+}
+
+func TestParseCodexSession_RoborevThreadSource(t *testing.T) {
+	content := testjsonl.JoinJSONL(
+		fmt.Sprintf(
+			`{"timestamp":%q,"type":"session_meta","payload":{"id":%q,"cwd":"/tmp","originator":"codex_exec","source":"exec","thread_source":"roborev"}}`,
+			tsEarly, "abc",
+		),
+		testjsonl.CodexMsgJSON("user", "test", tsEarlyS1),
+	)
+
+	sess, _ := runCodexParserTest(t, "test.jsonl", content, false)
+
+	require.NotNil(t, sess)
+	assert.Equal(t, SessionKindRoborev, sess.SessionKind)
+	assert.Empty(t, sess.ParentSessionID)
+	assert.Equal(t, RelNone, sess.RelationshipType)
+}
+
+func TestParseCodexSession_RoborevMetadataOrdering(t *testing.T) {
+	untagged := `{"type":"session_meta","payload":{"id":"abc","originator":"codex_exec"}}`
+	tagged := `{"type":"session_meta","payload":{"id":"abc","originator":"codex_exec","thread_source":"roborev"}}`
+	child := `{"type":"session_meta","payload":{"id":"abc","originator":"codex_exec","source":{"subagent":"task"},"parent_thread_id":"parent"}}`
+	taggedChild := `{"type":"session_meta","payload":{"id":"abc","originator":"codex_exec","source":{"subagent":"task"},"parent_thread_id":"parent","thread_source":"roborev"}}`
+	for _, tt := range []struct {
+		name   string
+		meta   []string
+		parent string
+		rel    RelationshipType
+	}{
+		{name: "later roborev tag", meta: []string{untagged, tagged}, rel: RelNone},
+		{name: "earlier roborev tag", meta: []string{tagged, untagged}, rel: RelNone},
+		{name: "roborev tag between exec metadata", meta: []string{untagged, tagged, untagged}, rel: RelNone},
+		{name: "Task child keeps relationship", meta: []string{child, taggedChild}, parent: "codex:parent", rel: RelSubagent},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			content := testjsonl.JoinJSONL(append(tt.meta, testjsonl.CodexMsgJSON("user", "Review this change", tsEarlyS1))...)
+			sess, _ := runCodexParserTest(t, "test.jsonl", content, false)
+			require.NotNil(t, sess)
+			assert.Equal(t, SessionKindRoborev, sess.SessionKind)
+			assert.Equal(t, tt.parent, sess.ParentSessionID)
+			assert.Equal(t, tt.rel, sess.RelationshipType)
+		})
+	}
 }
 
 func TestCodexBuilderCanUseLexicalProjectDiscovery(t *testing.T) {
@@ -533,23 +712,26 @@ func TestCodexBuilderCanUseLexicalProjectDiscovery(t *testing.T) {
 	}
 
 	ctx := WithoutFilesystemProjectDiscovery(t.Context())
-	builder := newCodexSessionBuilder(ctx, false, nil)
-	builder.handleSessionMeta(gjson.Parse(`{"id":"abc","cwd":`+
+	builder := newCodexSessionBuilder(
+		AgentCodex, false, nil, NewCodexCollectingSink(0),
+	)
+	builder.handleSessionMeta(ctx, gjson.Parse(`{"id":"abc","cwd":`+
 		fmt.Sprintf("%q", cwd)+`}`), time.Time{})
 
 	assert.Equal(t, "recorded_cwd", builder.project)
 }
 
 func TestCodexInsertMessage_PreservesChronologyOnSameOrdinal(t *testing.T) {
-	b := newCodexSessionBuilder(context.Background(), false, nil)
-	b.messages = []ParsedMessage{{
+	s := NewCodexCollectingSink(0)
+	s.messages = []ParsedMessage{{
 		Ordinal:   2,
 		Role:      RoleAssistant,
 		Content:   "later assistant message",
 		Timestamp: parseTimestamp("2024-01-01T10:01:06Z"),
 	}}
+	s.nextOrdinal = 3
 
-	idx := b.insertMessage(ParsedMessage{
+	idx := s.InsertMessage(ParsedMessage{
 		Ordinal:   2,
 		Role:      RoleUser,
 		Content:   "earlier orphan notification",
@@ -557,15 +739,82 @@ func TestCodexInsertMessage_PreservesChronologyOnSameOrdinal(t *testing.T) {
 	})
 
 	assert.Equal(t, 0, idx)
-	b.normalizeOrdinals()
-	require.Len(t, b.messages, 2)
-	assert.Equal(t, "earlier orphan notification", b.messages[0].Content)
-	assert.Equal(t, "later assistant message", b.messages[1].Content)
-	assert.Equal(t, 0, b.messages[0].Ordinal)
-	assert.Equal(t, 1, b.messages[1].Ordinal)
+	s.Finalize()
+	require.Len(t, s.messages, 2)
+	assert.Equal(t, "earlier orphan notification", s.messages[0].Content)
+	assert.Equal(t, "later assistant message", s.messages[1].Content)
+	assert.Equal(t, 0, s.messages[0].Ordinal)
+	assert.Equal(t, 1, s.messages[1].Ordinal)
 }
 
 func TestParseCodexSession_FunctionCalls(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		toolName   string
+		args       map[string]any
+		output     any
+		wantOutput string
+		wantEvents []ParsedToolResultEvent
+	}{
+		{
+			name:       "code-mode finished wait output becomes tool result",
+			toolName:   "wait",
+			args:       map[string]any{"cell_id": "6", "yield_time_ms": 30000, "max_tokens": 5000},
+			output:     jsontext.Value(testjsonl.CodexCodeModeWaitOutput),
+			wantOutput: testjsonl.CodexCodeModeWaitOutput,
+		},
+		{
+			name:       "code-mode running wait output becomes tool result",
+			toolName:   "wait",
+			args:       map[string]any{"cell_id": "6", "yield_time_ms": 30000, "max_tokens": 5000},
+			output:     "Script running with cell ID 6\nWall time 30 seconds",
+			wantOutput: "Script running with cell ID 6\nWall time 30 seconds",
+		},
+		{
+			name:     "subagent wait without ids keeps status events",
+			toolName: "wait",
+			args:     map[string]any{"timeout_ms": 300000},
+			output:   `{"status":{"dddddddd-dddd-4ddd-8ddd-dddddddddddd":{"completed":"Task complete."}}}`,
+			wantEvents: []ParsedToolResultEvent{{
+				ToolUseID:         "call_wait",
+				AgentID:           "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+				SubagentSessionID: "codex:dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+				Source:            "wait_output",
+				Status:            "completed",
+				Content:           "Task complete.",
+			}},
+		},
+		{
+			name:     "subagent wait completion adds no result",
+			toolName: "wait_agent",
+			args:     map[string]any{"timeout_ms": 300000},
+			output:   `{"message":"Wait completed.","timed_out":false}`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			content := testjsonl.JoinJSONL(
+				testjsonl.CodexSessionMetaJSON("fc-wait", "/tmp", "user", tsEarly),
+				testjsonl.CodexMsgJSON("user", "wait for the task", tsEarlyS1),
+				testjsonl.CodexFunctionCallWithCallIDJSON(tt.toolName, "call_wait", tt.args, tsEarlyS5),
+				testjsonl.CodexFunctionCallOutputJSON("call_wait", tt.output, tsLate),
+			)
+			_, msgs := runCodexParserTest(t, "test.jsonl", content, false)
+
+			require.Len(t, msgs, 2)
+			require.Len(t, msgs[1].ToolCalls, 1)
+			call := msgs[1].ToolCalls[0]
+			assert.Equal(t, tt.toolName, call.ToolName)
+			if tt.wantOutput == "" {
+				assertToolResultEvents(t, call.ResultEvents, tt.wantEvents)
+			} else {
+				assertToolResultEvents(t, call.ResultEvents, []ParsedToolResultEvent{{
+					ToolUseID: "call_wait",
+					Source:    "function_call_output",
+					Content:   tt.wantOutput,
+				}})
+			}
+		})
+	}
 
 	t.Run("function calls", func(t *testing.T) {
 		content := loadFixture(t, "codex/function_calls.jsonl")
@@ -573,7 +822,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 
 		require.NotNil(t, sess)
 		assert.Equal(t, "codex:fc-1", sess.ID)
-		assert.Equal(t, 3, len(msgs))
+		assert.Len(t, msgs, 3)
 
 		assert.Equal(t, RoleUser, msgs[0].Role)
 		assert.False(t, msgs[0].HasToolUse)
@@ -585,6 +834,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 
 		assert.True(t, msgs[2].HasToolUse)
 		assertToolCalls(t, msgs[2].ToolCalls, []ParsedToolCall{{ToolName: "apply_patch", Category: "Edit"}})
+		assert.Empty(t, msgs[2].ToolCalls[0].FilePath)
 
 		for i, m := range msgs {
 			assert.Equal(t, i, m.Ordinal)
@@ -620,6 +870,45 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		assert.Equal(t, want, msgs[1].Content)
 		assert.NotEmpty(t, msgs[1].ToolCalls[0].InputJSON)
 		assert.Contains(t, msgs[1].ToolCalls[0].InputJSON, "Begin Patch")
+		require.Len(t, msgs[1].ToolCalls, 2)
+		assert.Equal(t, "internal/parser/codex.go", msgs[1].ToolCalls[0].FilePath)
+		assert.Equal(t, "internal/parser/parser_test.go", msgs[1].ToolCalls[1].FilePath)
+	})
+
+	t.Run("apply_patch records the single edited file path", func(t *testing.T) {
+		patch := "*** Begin Patch\n" +
+			"*** Update File: internal/db/recentedits.go\n" +
+			"@@\n-old\n+new\n" +
+			"*** End Patch"
+		content := testjsonl.JoinJSONL(
+			testjsonl.CodexSessionMetaJSON("fc-patch-single", "/tmp", "user", tsEarly),
+			testjsonl.CodexMsgJSON("user", "fix the feed", tsEarlyS1),
+			testjsonl.CodexFunctionCallArgsJSON("apply_patch", map[string]any{
+				"patch": patch,
+			}, tsEarlyS5),
+		)
+
+		_, msgs := runCodexParserTest(t, "test.jsonl", content, false)
+
+		require.Len(t, msgs, 2)
+		require.Len(t, msgs[1].ToolCalls, 1)
+		assert.Equal(t, "internal/db/recentedits.go", msgs[1].ToolCalls[0].FilePath)
+	})
+
+	t.Run("apply_patch without file headers records no path", func(t *testing.T) {
+		content := testjsonl.JoinJSONL(
+			testjsonl.CodexSessionMetaJSON("fc-patch-pathless", "/tmp", "user", tsEarly),
+			testjsonl.CodexMsgJSON("user", "patch", tsEarlyS1),
+			testjsonl.CodexFunctionCallArgsJSON("apply_patch", map[string]any{
+				"patch": "*** Begin Patch\n*** End Patch",
+			}, tsEarlyS5),
+		)
+
+		_, msgs := runCodexParserTest(t, "test.jsonl", content, false)
+
+		require.Len(t, msgs, 2)
+		require.Len(t, msgs[1].ToolCalls, 1)
+		assert.Empty(t, msgs[1].ToolCalls[0].FilePath)
 	})
 
 	t.Run("custom_tool_call apply_patch input and output", func(t *testing.T) {
@@ -646,6 +935,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		}})
 		tc := msgs[1].ToolCalls[0]
 		assert.Contains(t, tc.InputJSON, "Begin Patch")
+		assert.Equal(t, "infra/scripts/with-resolved-images.sh", tc.FilePath)
 		assertToolResultEvents(t, tc.ResultEvents, []ParsedToolResultEvent{{
 			ToolUseID: "call_abc",
 			Source:    "custom_tool_call_output",
@@ -668,12 +958,17 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		assert.False(t, msgs[0].HasToolUse)
 	})
 
-	t.Run("custom_tool_call_output for a stored call requests full parse", func(t *testing.T) {
+	t.Run("custom_tool_call_output for a seeded call stays incremental", func(t *testing.T) {
+		// The late-output path merges outputs for calls recorded in the
+		// persisted prefix through toolCallUpdates, so the incremental
+		// gate must not request a full parse for them (P2 contract).
 		line := `{"timestamp":"2026-07-08T03:20:43.376Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_abc","output":"Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess."}}`
 
-		b := newCodexSessionBuilder(context.Background(), false, nil)
-		assert.True(t,
-			b.incrementalOutputNeedsFullParse(gjson.Get(line, "payload")))
+		b := newCodexSessionBuilder(
+			AgentCodex, false, nil, NewCodexCollectingSink(0),
+		)
+		b.rememberToolCall("call_abc", "exec_command", &ParsedToolCallPosition{MessageOrdinal: 1, CallIndex: 0})
+		assert.False(t, b.codexIncrementalNeedsFullParse(line))
 	})
 
 	t.Run("write_stdin formats with session and chars", func(t *testing.T) {
@@ -695,7 +990,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		)
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 		assert.Equal(t, "codex:fc-agent", sess.ID)
-		assert.Equal(t, 2, len(msgs))
+		assert.Len(t, msgs, 2)
 		assert.Contains(t, msgs[1].Content, "[Task: explore codebase (Explore)]")
 		assertToolCalls(t, msgs[1].ToolCalls, []ParsedToolCall{{ToolName: "Agent", Category: "Task"}})
 	})
@@ -725,7 +1020,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 
 		require.NotNil(t, sess)
-		assert.Equal(t, 4, len(msgs))
+		assert.Len(t, msgs, 4)
 		assert.Equal(t, RoleAssistant, msgs[1].Role)
 		assertToolCalls(t, msgs[1].ToolCalls, []ParsedToolCall{{
 			ToolUseID:         "call_spawn",
@@ -770,7 +1065,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 
 		require.NotNil(t, sess)
-		assert.Equal(t, 2, len(msgs))
+		assert.Len(t, msgs, 2)
 		assertToolCalls(t, msgs[1].ToolCalls, []ParsedToolCall{{
 			ToolUseID:         "call_spawn",
 			ToolName:          "spawn_agent",
@@ -807,7 +1102,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 
 		require.NotNil(t, sess)
-		assert.Equal(t, 3, len(msgs))
+		assert.Len(t, msgs, 3)
 		assertToolResultEvents(t, msgs[1].ToolCalls[0].ResultEvents, []ParsedToolResultEvent{{
 			ToolUseID:         "call_spawn",
 			AgentID:           childID,
@@ -845,7 +1140,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 
 		require.NotNil(t, sess)
-		assert.Equal(t, 3, len(msgs))
+		assert.Len(t, msgs, 3)
 		assertToolCalls(t, msgs[1].ToolCalls, []ParsedToolCall{{
 			ToolUseID:         "call_spawn",
 			ToolName:          "spawn_agent",
@@ -892,7 +1187,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 
 		require.NotNil(t, sess)
-		assert.Equal(t, 3, len(msgs))
+		assert.Len(t, msgs, 3)
 		assertToolCalls(t, msgs[1].ToolCalls, []ParsedToolCall{{
 			ToolUseID:         "call_spawn",
 			ToolName:          "spawn_agent",
@@ -936,7 +1231,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 
 		require.NotNil(t, sess)
-		assert.Equal(t, 3, len(msgs))
+		assert.Len(t, msgs, 3)
 		assertToolResultEvents(t, msgs[1].ToolCalls[0].ResultEvents, []ParsedToolResultEvent{{
 			ToolUseID:         "call_spawn",
 			AgentID:           childID,
@@ -971,7 +1266,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 
 		require.NotNil(t, sess)
-		assert.Equal(t, 2, len(msgs))
+		assert.Len(t, msgs, 2)
 		assertToolResultEvents(t, msgs[1].ToolCalls[0].ResultEvents, []ParsedToolResultEvent{
 			{
 				ToolUseID:         "call_spawn",
@@ -1013,7 +1308,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 
 		require.NotNil(t, sess)
-		assert.Equal(t, 3, len(msgs))
+		assert.Len(t, msgs, 3)
 		assertToolCalls(t, msgs[2].ToolCalls, []ParsedToolCall{{
 			ToolUseID: "call_wait",
 			ToolName:  "wait",
@@ -1050,7 +1345,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 
 		require.NotNil(t, sess)
-		assert.Equal(t, 3, len(msgs))
+		assert.Len(t, msgs, 3)
 		assertToolResultEvents(t, msgs[2].ToolCalls[0].ResultEvents, []ParsedToolResultEvent{{
 			ToolUseID:         "call_wait",
 			AgentID:           childID,
@@ -1082,7 +1377,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 
 		require.NotNil(t, sess)
-		assert.Equal(t, 3, len(msgs))
+		assert.Len(t, msgs, 3)
 		assertToolResultEvents(t, msgs[2].ToolCalls[0].ResultEvents, []ParsedToolResultEvent{{
 			ToolUseID:         "call_wait",
 			AgentID:           childID,
@@ -1118,7 +1413,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 
 		require.NotNil(t, sess)
-		assert.Equal(t, 3, len(msgs))
+		assert.Len(t, msgs, 3)
 		assertToolResultEvents(t, msgs[2].ToolCalls[0].ResultEvents, []ParsedToolResultEvent{{
 			ToolUseID:         "call_wait",
 			AgentID:           childID,
@@ -1150,7 +1445,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 
 		require.NotNil(t, sess)
-		assert.Equal(t, 2, len(msgs))
+		assert.Len(t, msgs, 2)
 		assertToolResultEvents(t, msgs[1].ToolCalls[0].ResultEvents, []ParsedToolResultEvent{
 			{
 				ToolUseID:         "call_wait",
@@ -1196,7 +1491,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 
 		require.NotNil(t, sess)
-		assert.Equal(t, 2, len(msgs))
+		assert.Len(t, msgs, 2)
 		assertToolResultEvents(t, msgs[1].ToolCalls[0].ResultEvents, []ParsedToolResultEvent{{
 			ToolUseID:         "call_wait",
 			AgentID:           childID,
@@ -1225,7 +1520,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 
 		require.NotNil(t, sess)
-		assert.Equal(t, 2, len(msgs))
+		assert.Len(t, msgs, 2)
 		assertToolResultEvents(t, msgs[1].ToolCalls[0].ResultEvents, []ParsedToolResultEvent{
 			{
 				ToolUseID:         "call_wait",
@@ -1259,7 +1554,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 
 		require.NotNil(t, sess)
-		assert.Equal(t, 1, len(msgs))
+		assert.Len(t, msgs, 1)
 		assert.Equal(t, "Finished successfully", msgs[0].Content)
 	})
 
@@ -1271,7 +1566,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		)
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 		assert.Equal(t, "codex:fc-2", sess.ID)
-		assert.Equal(t, 1, len(msgs))
+		assert.Len(t, msgs, 1)
 	})
 
 	t.Run("mixed content and function calls", func(t *testing.T) {
@@ -1284,7 +1579,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		)
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 		assert.Equal(t, "codex:fc-3", sess.ID)
-		assert.Equal(t, 4, len(msgs))
+		assert.Len(t, msgs, 4)
 		for i, m := range msgs {
 			assert.Equal(t, i, m.Ordinal)
 			assert.Equal(t, i == 2, m.HasToolUse)
@@ -1299,7 +1594,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		)
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 		assert.Equal(t, "codex:fc-4", sess.ID)
-		assert.Equal(t, 2, len(msgs))
+		assert.Len(t, msgs, 2)
 		assert.Equal(t, "[Bash]", msgs[1].Content)
 	})
 
@@ -1311,7 +1606,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		)
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 		assert.Equal(t, "codex:fc-empty-args", sess.ID)
-		assert.Equal(t, 2, len(msgs))
+		assert.Len(t, msgs, 2)
 		assert.Equal(t, "[Bash]\n$ ls -la", msgs[1].Content)
 	})
 
@@ -1323,7 +1618,7 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		)
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 		assert.Equal(t, "codex:fc-empty-arr", sess.ID)
-		assert.Equal(t, 2, len(msgs))
+		assert.Len(t, msgs, 2)
 		assert.Equal(t, "[Bash]\n$ echo hello", msgs[1].Content)
 	})
 }
@@ -1422,7 +1717,7 @@ func TestParseCodexSession_TurnContextModel(t *testing.T) {
 		)
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 		require.NotNil(t, sess)
-		assert.Equal(t, 2, len(msgs))
+		assert.Len(t, msgs, 2)
 		assert.Equal(t, "gpt-5-codex", msgs[0].Model)
 		assert.Equal(t, "gpt-5-codex", msgs[1].Model)
 	})
@@ -1438,7 +1733,7 @@ func TestParseCodexSession_TurnContextModel(t *testing.T) {
 			testjsonl.CodexMsgJSON("assistant", "deep thought", tsLateS5),
 		)
 		_, msgs := runCodexParserTest(t, "test.jsonl", content, false)
-		assert.Equal(t, 4, len(msgs))
+		assert.Len(t, msgs, 4)
 		assert.Equal(t, "gpt-5-codex", msgs[0].Model)
 		assert.Equal(t, "gpt-5-codex", msgs[1].Model)
 		assert.Equal(t, "o3-pro", msgs[2].Model)
@@ -1456,7 +1751,7 @@ func TestParseCodexSession_TurnContextModel(t *testing.T) {
 			testjsonl.CodexMsgJSON("assistant", "reply", tsLateS5),
 		)
 		_, msgs := runCodexParserTest(t, "test.jsonl", content, false)
-		assert.Equal(t, 4, len(msgs))
+		assert.Len(t, msgs, 4)
 		assert.Equal(t, "gpt-5-codex", msgs[0].Model)
 		assert.Equal(t, "gpt-5-codex", msgs[1].Model)
 		assert.Empty(t, msgs[2].Model)
@@ -1470,14 +1765,13 @@ func TestParseCodexSession_TurnContextModel(t *testing.T) {
 			testjsonl.CodexMsgJSON("assistant", "hi", tsEarlyS5),
 		)
 		_, msgs := runCodexParserTest(t, "test.jsonl", content, false)
-		assert.Equal(t, 2, len(msgs))
+		assert.Len(t, msgs, 2)
 		assert.Empty(t, msgs[0].Model)
 		assert.Empty(t, msgs[1].Model)
 	})
 }
 
 func TestParseCodexSession_TokenUsage(t *testing.T) {
-
 	t.Run("token_count attached to assistant message", func(t *testing.T) {
 		content := testjsonl.JoinJSONL(
 			testjsonl.CodexSessionMetaJSON("tu-1", "/tmp", "user", tsEarly),
@@ -1497,8 +1791,7 @@ func TestParseCodexSession_TokenUsage(t *testing.T) {
 		// input_tokens=10000 as the full input (cached included);
 		// after normalization the stored input_tokens is the
 		// uncached remainder (10000-6000=4000).
-		assert.Equal(t,
-			`{"cache_read_input_tokens":6000,"input_tokens":4000,"output_tokens":500}`,
+		assert.Equal(t, `{"cache_read_input_tokens":6000,"input_tokens":4000,"output_tokens":500}`,
 			string(msgs[1].TokenUsage),
 		)
 		assert.Equal(t, 500, msgs[1].OutputTokens)
@@ -1511,6 +1804,72 @@ func TestParseCodexSession_TokenUsage(t *testing.T) {
 		assert.Equal(t, 500, sess.TotalOutputTokens)
 		assert.True(t, sess.HasPeakContextTokens)
 		assert.Equal(t, 10000, sess.PeakContextTokens)
+	})
+
+	t.Run("cache writes split from uncached input", func(t *testing.T) {
+		content := testjsonl.JoinJSONL(
+			testjsonl.CodexSessionMetaJSON("tu-cw-1", "/tmp", "user", tsEarly),
+			testjsonl.CodexTurnContextJSON("gpt-5.6-luna", tsEarlyS1),
+			testjsonl.CodexMsgJSON("user", "hello", tsEarlyS1),
+			testjsonl.CodexMsgJSON("assistant", "hi there", tsEarlyS5),
+			testjsonl.CodexTokenCountWithCacheWriteJSON(tsEarlyS5, 100000, 10000, 40000, 60000),
+		)
+		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
+		require.NotNil(t, sess)
+		require.Len(t, msgs, 2)
+
+		// Codex counts writes inside input_tokens: 100000 = 40000 read + 60000 written.
+		assert.Equal(t, `{"cache_creation_input_tokens":60000,"cache_read_input_tokens":40000,"input_tokens":0,"output_tokens":10000}`,
+			string(msgs[1].TokenUsage),
+		)
+		assert.Equal(t, 10000, msgs[1].OutputTokens)
+		assert.Equal(t, 100000, msgs[1].ContextTokens)
+		assert.True(t, msgs[1].HasContextTokens)
+		assert.Equal(t, 100000, sess.PeakContextTokens)
+	})
+
+	t.Run("zero cache write keeps base shape", func(t *testing.T) {
+		tokenCount := `{"type":"event_msg","timestamp":"` + tsEarlyS5 + `","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":21052,"cached_input_tokens":11520,"cache_write_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":0,"total_tokens":21102}}}}`
+		content := testjsonl.JoinJSONL(
+			testjsonl.CodexSessionMetaJSON("tu-cw-2", "/tmp", "user", tsEarly),
+			testjsonl.CodexTurnContextJSON("gpt-5.6-luna", tsEarlyS1),
+			testjsonl.CodexMsgJSON("user", "hello", tsEarlyS1),
+			testjsonl.CodexMsgJSON("assistant", "hi there", tsEarlyS5),
+			tokenCount,
+		)
+		_, msgs := runCodexParserTest(t, "test.jsonl", content, false)
+		require.Len(t, msgs, 2)
+		assert.Equal(t, `{"cache_read_input_tokens":11520,"input_tokens":9532,"output_tokens":50}`,
+			string(msgs[1].TokenUsage),
+		)
+		assert.Equal(t, 21052, msgs[1].ContextTokens)
+		assert.Equal(t, 50, msgs[1].OutputTokens)
+	})
+
+	t.Run("cache write clamped to uncached input", func(t *testing.T) {
+		tests := []struct {
+			name       string
+			cacheWrite int
+			want       string
+		}{
+			{"write above uncached input", 90, `{"cache_creation_input_tokens":60,"cache_read_input_tokens":40,"input_tokens":0,"output_tokens":10}`},
+			{"negative write", -5, `{"cache_read_input_tokens":40,"input_tokens":60,"output_tokens":10}`},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				content := testjsonl.JoinJSONL(
+					testjsonl.CodexSessionMetaJSON("tu-cw-3", "/tmp", "user", tsEarly),
+					testjsonl.CodexTurnContextJSON("gpt-5.6-luna", tsEarlyS1),
+					testjsonl.CodexMsgJSON("user", "hello", tsEarlyS1),
+					testjsonl.CodexMsgJSON("assistant", "hi there", tsEarlyS5),
+					testjsonl.CodexTokenCountWithCacheWriteJSON(tsEarlyS5, 100, 10, 40, tt.cacheWrite),
+				)
+				_, msgs := runCodexParserTest(t, "test.jsonl", content, false)
+				require.Len(t, msgs, 2)
+				assert.Equal(t, tt.want, string(msgs[1].TokenUsage))
+				assert.Equal(t, 100, msgs[1].ContextTokens)
+			})
+		}
 	})
 
 	t.Run("duplicate token_count events deduplicated", func(t *testing.T) {
@@ -1737,6 +2096,106 @@ func TestParseCodexSession_ForkedSessionSkipsReplayedHistory(t *testing.T) {
 	})
 }
 
+func TestParseCodexSessionForkLineage(t *testing.T) {
+	const (
+		parentID = "a1000000-0000-4000-8000-000000000001"
+		childID  = "a1000000-0000-4000-8000-000000000002"
+	)
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(
+		filepath.Join(root, "rollout-2026-01-10T10-00-00-"+parentID+".jsonl"),
+		[]byte(testjsonl.JoinJSONL(
+			testjsonl.CodexSessionMetaJSON(parentID, "/tmp", "user", tsEarly),
+			testjsonl.CodexTurnContextWithIDJSON("gpt-5", "parent-turn", tsEarly),
+			testjsonl.CodexMsgJSON("user", "parent question", tsEarly),
+		)), 0o600,
+	))
+	forkMeta := testjsonl.CodexForkedSessionMetaJSON(childID, parentID, "/tmp", "user", tsEarly)
+	subagentFork := testjsonl.CodexSessionMetaWithFieldsJSON(childID, "/tmp", "user", tsEarly, map[string]any{
+		"forked_from_id": parentID,
+		"source": map[string]any{"subagent": map[string]any{
+			"thread_spawn": map[string]any{"parent_thread_id": "spawner"},
+		}},
+	})
+	tests := []struct {
+		name         string
+		meta         string
+		wantParent   string
+		wantRelation RelationshipType
+	}{
+		{"ordinary fork links its source thread", forkMeta, "codex:" + parentID, RelFork},
+		{"subagent parent wins over fork source", subagentFork, "codex:spawner", RelSubagent},
+		{"plain session has no parent", testjsonl.CodexSessionMetaJSON(childID, "/tmp", "user", tsEarly), "", RelNone},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(root, "rollout-2026-01-10T10-00-01-"+childID+".jsonl")
+			require.NoError(t, os.WriteFile(path, []byte(testjsonl.JoinJSONL(
+				tt.meta,
+				testjsonl.CodexTurnContextWithIDJSON("gpt-5", "child-turn", tsEarlyS1),
+				testjsonl.CodexMsgJSON("user", "child question", tsEarlyS1),
+				testjsonl.CodexMsgJSON("assistant", "child answer", tsEarlyS5),
+			)), 0o600))
+			sess, msgs, err := newCodexTestProvider(t, root).parseSession(path, "local", false)
+			require.NoError(t, err)
+			require.NotNil(t, sess)
+			assert.Equal(t, "codex:"+childID, sess.ID)
+			assert.Equal(t, tt.wantParent, sess.ParentSessionID)
+			assert.Equal(t, tt.wantRelation, sess.RelationshipType)
+			require.Len(t, msgs, 2)
+			assert.Equal(t, "child question", msgs[0].Content)
+			assert.Equal(t, "child answer", msgs[1].Content)
+		})
+	}
+}
+
+func TestParseCodexSessionWithCursorActiveForkGateNeverPersistsCheckpoint(
+	t *testing.T,
+) {
+	forkCreatedMs := time.Date(2024, 1, 1, 10, 0, 0, 0, time.UTC).UnixMilli()
+	forkID := testUUIDv7(forkCreatedMs, 1)
+	parentID := testUUIDv7(forkCreatedMs-7200_000, 0)
+	parentTurnID := testUUIDv7(forkCreatedMs-3600_000, 2)
+	root := t.TempDir()
+	parent := testjsonl.JoinJSONL(
+		testjsonl.CodexSessionMetaJSON(parentID, "/tmp", "user", tsEarly),
+		testjsonl.CodexTurnContextWithIDJSON("gpt-5.4", parentTurnID, tsEarly),
+	)
+	require.NoError(t, os.WriteFile(
+		filepath.Join(root, "rollout-2024-01-01T08-00-00-"+parentID+".jsonl"),
+		[]byte(parent), 0o600,
+	))
+
+	// The fork ends while the replay gate is still open: only the copied
+	// parent meta and a replayed parent turn have arrived so far. Such a
+	// snapshot must not persist a resume cursor, or a later append would
+	// import the remaining replayed parent records as child content.
+	content := testjsonl.JoinJSONL(
+		testjsonl.CodexForkedSessionMetaJSON(
+			forkID, parentID, "/tmp", "user", tsEarly,
+		),
+		testjsonl.CodexSessionMetaJSON(parentID, "/tmp", "user", tsEarly),
+		testjsonl.CodexTurnContextWithIDJSON(
+			"gpt-5.4", parentTurnID, tsEarly,
+		),
+	)
+	path := filepath.Join(
+		root, "rollout-2024-01-01T10-00-00-"+forkID+".jsonl",
+	)
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+
+	provider := newCodexTestProvider(t, root)
+	source := requireCodexProviderSource(t, provider, forkID)
+	outcome, err := provider.Parse(t.Context(), ParseRequest{
+		Source: source,
+	})
+	require.NoError(t, err)
+	require.Len(t, outcome.Results, 1)
+	assert.Empty(t, outcome.Results[0].Result.Checkpoint,
+		"a snapshot ending inside replayed parent history must not "+
+			"persist a checkpoint")
+}
+
 func TestParseCodexSession_ForkBoundaryTreatsTurnIDsAsOpaque(t *testing.T) {
 	t.Parallel()
 
@@ -1820,6 +2279,13 @@ func TestParseCodexSession_SubagentSessionSkipsReplayedHistory(t *testing.T) {
 			meta: fmt.Sprintf(
 				`{"timestamp":%q,"type":"session_meta","payload":{"id":%q,"cwd":"/tmp/project","thread_source":"subagent","parent_thread_id":%q}}`,
 				tsEarly, childID, parentID,
+			),
+		},
+		{
+			name: "guardian source metadata",
+			meta: testjsonl.CodexSubagentSessionMetaVariantJSON(
+				"guardian_review", map[string]any{"other": "guardian"},
+				childID, parentID, "/tmp/project", "user", tsEarly,
 			),
 		},
 	}
@@ -1942,7 +2408,7 @@ func TestParseCodexSessionFrom_ForkReplaySpansOffset(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 
-	newMsgs, _, _, err := provider.parseSessionFrom(path, offset, 0, false)
+	newMsgs, _, _, err := provider.parseSessionFrom(t.Context(), path, offset, 0, false)
 	require.NoError(t, err)
 
 	// Only the genuine turn survives; the replayed assistant answer
@@ -1999,7 +2465,7 @@ func TestParseCodexSessionFrom_ForkReplayOpaqueTurnSpansOffset(t *testing.T) {
 		testjsonl.CodexTokenCountJSON(tsEarlyS5, 10_000, 500, 6_000),
 	))
 
-	newMessages, _, _, err := provider.parseSessionFrom(
+	newMessages, _, _, err := provider.parseSessionFrom(t.Context(),
 		childPath, offset, 0, false,
 	)
 	require.NoError(t, err)
@@ -2080,7 +2546,7 @@ func TestParseCodexSessionFrom_SubagentReplaySpansOffset(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 
-	newMsgs, _, _, err := provider.parseSessionFrom(path, offset, 0, false)
+	newMsgs, _, _, err := provider.parseSessionFrom(t.Context(), path, offset, 0, false)
 	require.NoError(t, err)
 	require.Len(t, newMsgs, 2)
 	assert.Equal(t, "genuine child task", newMsgs[0].Content)
@@ -2089,7 +2555,6 @@ func TestParseCodexSessionFrom_SubagentReplaySpansOffset(t *testing.T) {
 }
 
 func TestParseCodexSession_EdgeCases(t *testing.T) {
-
 	t.Run("skips system messages", func(t *testing.T) {
 		content := testjsonl.JoinJSONL(
 			testjsonl.CodexSessionMetaJSON("abc", "/tmp", "user", tsEarly),
@@ -2100,7 +2565,7 @@ func TestParseCodexSession_EdgeCases(t *testing.T) {
 		)
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 		require.NotNil(t, sess)
-		assert.Equal(t, 1, len(msgs))
+		assert.Len(t, msgs, 1)
 		assert.Equal(t, "Actual user message", msgs[0].Content)
 	})
 
@@ -2369,7 +2834,7 @@ func TestParseCodexSession_EdgeCases(t *testing.T) {
 		)
 		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
 		assert.Equal(t, "codex:multi", sess.ID)
-		assert.Equal(t, 1, len(msgs))
+		assert.Len(t, msgs, 1)
 		assert.Equal(t, "unknown", sess.Project)
 	})
 }
@@ -2561,7 +3026,7 @@ func TestCodexCursorWarmColdParity(t *testing.T) {
 	prefixInfo, err := os.Stat(path)
 	require.NoError(t, err)
 	prefixOffset := prefixInfo.Size()
-	inode, device := sourceFileIdentity(prefixInfo)
+	inode, device := sourceFileIdentityForPath(path, prefixInfo)
 	_, cursorHit := warmProvider.cursorCache.Get(
 		path, prefixOffset, inode, device,
 	)
@@ -2580,12 +3045,12 @@ func TestCodexCursorWarmColdParity(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 
-	warm, err := warmProvider.parseSessionFromDetailed(
+	warm, err := warmProvider.parseSessionFromDetailed(t.Context(),
 		path, prefixOffset, 2, false,
 	)
 	require.NoError(t, err)
 	coldProvider := newCodexTestProvider(t)
-	cold, err := coldProvider.parseSessionFromDetailed(
+	cold, err := coldProvider.parseSessionFromDetailed(t.Context(),
 		path, prefixOffset, 2, false,
 	)
 	require.NoError(t, err)
@@ -2630,7 +3095,7 @@ func TestCodexPromptReplayDigestParity(t *testing.T) {
 	prefixInfo, err := os.Stat(path)
 	require.NoError(t, err)
 	prefixOffset := prefixInfo.Size()
-	inode, device := sourceFileIdentity(prefixInfo)
+	inode, device := sourceFileIdentityForPath(path, prefixInfo)
 	seed, cursorHit := warmProvider.cursorCache.Get(
 		path, prefixOffset, inode, device,
 	)
@@ -2651,12 +3116,12 @@ func TestCodexPromptReplayDigestParity(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 
-	warm, err := warmProvider.parseSessionFromDetailed(
+	warm, err := warmProvider.parseSessionFromDetailed(t.Context(),
 		path, prefixOffset, 2, false,
 	)
 	require.NoError(t, err)
 	coldProvider := newCodexTestProvider(t)
-	cold, err := coldProvider.parseSessionFromDetailed(
+	cold, err := coldProvider.parseSessionFromDetailed(t.Context(),
 		path, prefixOffset, 2, false,
 	)
 	require.NoError(t, err)
@@ -2689,7 +3154,7 @@ func TestParseCodexSessionFrom_Incremental(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, sess)
 	assert.Equal(t, "codex:inc-1", sess.ID)
-	assert.Equal(t, 1, len(msgs))
+	assert.Len(t, msgs, 1)
 	assert.Equal(t, 0, msgs[0].Ordinal)
 
 	// Record the file size as the incremental offset.
@@ -2719,7 +3184,7 @@ func TestParseCodexSessionFrom_Incremental(t *testing.T) {
 		path, offset, 1, false,
 	)
 	require.NoError(t, err)
-	assert.Equal(t, 2, len(newMsgs))
+	assert.Len(t, newMsgs, 2)
 
 	// Ordinals start from startOrdinal=1.
 	assert.Equal(t, 1, newMsgs[0].Ordinal)
@@ -2772,7 +3237,7 @@ func TestParseCodexSessionFrom_LateTokenCountRequiresFullParse(t *testing.T) {
 	assert.True(t, IsIncrementalFullParseFallback(err))
 }
 
-func TestParseCodexSessionFrom_FunctionCallOutputRequiresFullParse(t *testing.T) {
+func TestParseCodexSessionFrom_FunctionCallOutputUpdatesStoredCall(t *testing.T) {
 	t.Parallel()
 
 	initial := testjsonl.JoinJSONL(
@@ -2802,9 +3267,21 @@ func TestParseCodexSessionFrom_FunctionCallOutputRequiresFullParse(t *testing.T)
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 
-	_, _, _, err = parseCodexTestSessionFrom(t, path, offset, 2, false)
-	require.Error(t, err)
-	assert.True(t, IsIncrementalFullParseFallback(err))
+	result, err := newCodexTestProvider(t).parseSessionFromDetailed(t.Context(),
+		path, offset, 2, false,
+	)
+	require.NoError(t, err)
+	assert.Empty(t, result.messages)
+	require.Len(t, result.toolCallUpdates, 1)
+	assert.Equal(t, "call_cmd", result.toolCallUpdates[0].ToolUseID)
+	assertToolResultEvents(t,
+		result.toolCallUpdates[0].ResultEvents,
+		[]ParsedToolResultEvent{{
+			ToolUseID: "call_cmd",
+			Source:    "function_call_output",
+			Content:   "done",
+		}},
+	)
 }
 
 // A tool call and its output that both arrive in the same appended
@@ -2843,8 +3320,7 @@ func TestParseCodexSessionFrom_InChunkFunctionCallOutputParsesIncrementally(
 	require.NoError(t, f.Close())
 
 	msgs, _, _, err := parseCodexTestSessionFrom(t, path, offset, 1, false)
-	require.NoError(t,
-		err, "an in-chunk call and output pair must parse incrementally")
+	require.NoError(t, err, "an in-chunk call and output pair must parse incrementally")
 	require.Len(t, msgs, 1)
 	require.Len(t, msgs[0].ToolCalls, 1)
 	assert.Equal(t, "call_cmd", msgs[0].ToolCalls[0].ToolUseID)
@@ -2863,10 +3339,12 @@ func TestParseCodexSessionFrom_InChunkFunctionCallOutputParsesIncrementally(
 // incremental parser must recover the prior context and drop the
 // replay, mirroring a full parse.
 func TestParseCodexSessionFrom_DedupsReemittedPrompt(t *testing.T) {
+	t.Parallel()
 	const prompt = "You are a code reviewer. Review the code changes shown below."
 
 	appendLines := func(t *testing.T, path, content string) {
 		t.Helper()
+
 		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
 		require.NoError(t, err)
 		_, err = f.WriteString(content)
@@ -2875,6 +3353,8 @@ func TestParseCodexSessionFrom_DedupsReemittedPrompt(t *testing.T) {
 	}
 
 	t.Run("keeps repeated prompt appended without replay signal", func(t *testing.T) {
+		t.Parallel()
+
 		initial := testjsonl.JoinJSONL(
 			testjsonl.CodexSessionMetaJSON("inc-rev", "/tmp", "codex_cli_rs", tsEarly),
 			testjsonl.CodexMsgJSON("user", prompt, tsEarlyS1),
@@ -2904,6 +3384,8 @@ func TestParseCodexSessionFrom_DedupsReemittedPrompt(t *testing.T) {
 	})
 
 	t.Run("drops a re-emitted prompt appended after turn_aborted", func(t *testing.T) {
+		t.Parallel()
+
 		initial := testjsonl.JoinJSONL(
 			testjsonl.CodexSessionMetaJSON("inc-rev", "/tmp", "codex_cli_rs", tsEarly),
 			testjsonl.CodexMsgJSON("user", prompt, tsEarlyS1),
@@ -2935,6 +3417,8 @@ func TestParseCodexSessionFrom_DedupsReemittedPrompt(t *testing.T) {
 	})
 
 	t.Run("dedups replay after stripped recommended plugins", func(t *testing.T) {
+		t.Parallel()
+
 		initial := testjsonl.JoinJSONL(
 			testjsonl.CodexSessionMetaJSON("inc-plugins", "/tmp", "codex_cli_rs", tsEarly),
 			testjsonl.CodexMsgJSON(
@@ -2968,6 +3452,8 @@ func TestParseCodexSessionFrom_DedupsReemittedPrompt(t *testing.T) {
 	})
 
 	t.Run("keeps a re-emitted prompt when the prefix already had a distinct turn", func(t *testing.T) {
+		t.Parallel()
+
 		initial := testjsonl.JoinJSONL(
 			testjsonl.CodexSessionMetaJSON("inc-chat", "/tmp", "codex_cli_rs", tsEarly),
 			testjsonl.CodexMsgJSON("user", prompt, tsEarlyS1),
@@ -3049,7 +3535,7 @@ func TestParseCodexSessionFrom_NoNewData(t *testing.T) {
 		path, offset, 10, false,
 	)
 	require.NoError(t, err)
-	assert.Equal(t, 0, len(newMsgs))
+	assert.Empty(t, newMsgs)
 	assert.True(t, endedAt.IsZero())
 }
 
@@ -3114,42 +3600,115 @@ func TestParseCodexSessionFrom_CollabAgentSpawnEndRequiresFullParse(t *testing.T
 	assert.Contains(t, err.Error(), "full parse")
 }
 
+func TestParseCodexSessionFrom_CodeModeWaitStaysIncremental(t *testing.T) {
+	t.Parallel()
+
+	args := `{"cell_id":"g1","yield_time_ms":100000,"max_tokens":3000}`
+	initial := testjsonl.JoinJSONL(
+		testjsonl.CodexSessionMetaJSON("inc-cell-wait", "/tmp", "codex_cli_rs", tsEarly),
+		testjsonl.CodexMsgJSON("user", "run code", tsEarlyS1),
+		testjsonl.CodexFunctionCallWithCallIDJSON("exec", "call_exec", `{"code":"await run()"}`, tsEarlyS5),
+		testjsonl.CodexFunctionCallOutputJSON("call_exec", "Script running with cell ID g1", tsLate),
+	)
+	path := createTestFile(t, "codex-cell-wait-inc.jsonl", initial)
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+
+	appendCodexProviderContent(t, path, testjsonl.JoinJSONL(
+		testjsonl.CodexFunctionCallWithCallIDJSON("wait", "call_wait", args, tsLateS5),
+	))
+
+	msgs, _, consumed, err := parseCodexTestSessionFrom(t, path, info.Size(), 2, false)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	require.Len(t, msgs[0].ToolCalls, 1)
+	assert.Equal(t, "wait", msgs[0].ToolCalls[0].ToolName)
+	offset := info.Size() + consumed
+
+	appendCodexProviderContent(t, path, testjsonl.JoinJSONL(
+		testjsonl.CodexFunctionCallOutputJSON("call_wait", []map[string]any{
+			{"type": "input_text", "text": "Script completed\nWall time 4.7 seconds\nOutput:\n"},
+		}, "2024-01-01T10:01:06Z"),
+	))
+
+	msgs, _, consumed, err = parseCodexTestSessionFrom(t, path, offset, 3, false)
+	require.NoError(t, err)
+	assert.Empty(t, msgs, "the output append must not replay earlier tool calls")
+	info, err = os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, info.Size()-offset, consumed)
+}
+
+func TestParseCodexSessionFrom_WaitOutputRequiresFullParse(t *testing.T) {
+	t.Parallel()
+
+	childID := "019c9c96-6ee7-77c0-ba4c-380f844289d5"
+	output := `{"status":{},"timed_out":true}`
+	initial := testjsonl.JoinJSONL(
+		testjsonl.CodexSessionMetaJSON("inc-wait-output", "/tmp", "codex_cli_rs", tsEarly),
+		testjsonl.CodexMsgJSON("user", "run child", tsEarlyS1),
+		testjsonl.CodexFunctionCallWithCallIDJSON("spawn_agent", "call_spawn", `{"agent_type":"awaiter","message":"run it"}`, tsEarlyS5),
+		testjsonl.CodexFunctionCallOutputJSON("call_spawn", `{"agent_id":"`+childID+`","nickname":"Fennel"}`, tsLate),
+		testjsonl.CodexFunctionCallWithCallIDJSON("wait", "call_wait", `{"ids":["`+childID+`"]}`, tsLateS5),
+	)
+	path := createTestFile(t, "codex-wait-output-inc.jsonl", initial)
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+
+	appendCodexProviderContent(t, path, testjsonl.JoinJSONL(
+		testjsonl.CodexFunctionCallOutputJSON("call_wait", output, "2024-01-01T10:01:06Z"),
+	))
+
+	_, _, _, err = parseCodexTestSessionFrom(t, path, info.Size(), 3, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "full parse")
+}
+
 func TestParseCodexSessionFrom_WaitCallRequiresFullParse(t *testing.T) {
 	t.Parallel()
 
 	childID := "019c9c96-6ee7-77c0-ba4c-380f844289d5"
-	notification := "<subagent_notification>\n" +
-		"{\"agent_id\":\"" + childID + "\",\"status\":{\"completed\":\"Finished successfully\"}}\n" +
-		"</subagent_notification>"
-	initial := testjsonl.JoinJSONL(
-		testjsonl.CodexSessionMetaJSON("inc-wait", "/tmp", "codex_cli_rs", tsEarly),
-		testjsonl.CodexMsgJSON("user", "run child", tsEarlyS1),
-		testjsonl.CodexFunctionCallWithCallIDJSON("spawn_agent", "call_spawn", map[string]any{
-			"agent_type": "awaiter",
-			"message":    "run it",
-		}, tsEarlyS5),
-		testjsonl.CodexFunctionCallOutputJSON("call_spawn", `{"agent_id":"`+childID+`","nickname":"Fennel"}`, tsLate),
-		testjsonl.CodexMsgJSON("user", notification, tsLateS5),
-	)
-	path := createTestFile(t, "codex-wait-inc.jsonl", initial)
+	for _, tt := range []struct {
+		name string
+		args string
+	}{
+		{"ids only", `{"ids":["` + childID + `"]}`},
+		{"cell and ids", `{"cell_id":"g1","ids":["` + childID + `"]}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			notification := "<subagent_notification>\n" +
+				"{\"agent_id\":\"" + childID + "\",\"status\":{\"completed\":\"Finished successfully\"}}\n" +
+				"</subagent_notification>"
+			initial := testjsonl.JoinJSONL(
+				testjsonl.CodexSessionMetaJSON("inc-wait", "/tmp", "codex_cli_rs", tsEarly),
+				testjsonl.CodexMsgJSON("user", "run child", tsEarlyS1),
+				testjsonl.CodexFunctionCallWithCallIDJSON("spawn_agent", "call_spawn", map[string]any{
+					"agent_type": "awaiter",
+					"message":    "run it",
+				}, tsEarlyS5),
+				testjsonl.CodexFunctionCallOutputJSON("call_spawn", `{"agent_id":"`+childID+`","nickname":"Fennel"}`, tsLate),
+				testjsonl.CodexMsgJSON("user", notification, tsLateS5),
+			)
+			path := createTestFile(t, "codex-wait-inc.jsonl", initial)
 
-	info, err := os.Stat(path)
-	require.NoError(t, err)
-	offset := info.Size()
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			offset := info.Size()
 
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
-	require.NoError(t, err)
-	_, err = f.WriteString(testjsonl.JoinJSONL(
-		testjsonl.CodexFunctionCallWithCallIDJSON("wait", "call_wait", map[string]any{
-			"ids": []string{childID},
-		}, "2024-01-01T10:01:06Z"),
-	))
-	require.NoError(t, err)
-	require.NoError(t, f.Close())
+			f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+			require.NoError(t, err)
+			_, err = f.WriteString(testjsonl.JoinJSONL(
+				testjsonl.CodexFunctionCallWithCallIDJSON("wait", "call_wait", tt.args, "2024-01-01T10:01:06Z"),
+			))
+			require.NoError(t, err)
+			require.NoError(t, f.Close())
 
-	_, _, _, err = parseCodexTestSessionFrom(t, path, offset, 4, false)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "full parse")
+			_, _, _, err = parseCodexTestSessionFrom(t, path, offset, 4, false)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "full parse")
+		})
+	}
 }
 
 func TestParseCodexSessionFrom_WaitAgentCallRequiresFullParse(t *testing.T) {
@@ -3213,7 +3772,7 @@ func TestParseCodexSessionFrom_SystemMessageDoesNotRequireFullParse(t *testing.T
 
 	newMsgs, endedAt, _, err := parseCodexTestSessionFrom(t, path, offset, 1, false)
 	require.NoError(t, err)
-	assert.Equal(t, 0, len(newMsgs))
+	assert.Empty(t, newMsgs)
 	assert.False(t, endedAt.IsZero())
 }
 
@@ -3313,7 +3872,7 @@ func TestParseCodexSessionFrom_SeedsModelFromTurnContext(
 		path, offset, 2, false,
 	)
 	require.NoError(t, err)
-	require.Equal(t, 1, len(newMsgs2))
+	require.Len(t, newMsgs2, 1)
 	assert.Equal(t, "gpt-5.4", newMsgs2[0].Model,
 		"incremental parse should seed model from "+
 			"prior turn_context via file scan")
@@ -3360,7 +3919,7 @@ func TestParseCodexSessionFrom_SeedsBoundaryAfterTurnContext(
 		path, offset, 0, false,
 	)
 	require.NoError(t, err)
-	require.Equal(t, 2, len(newMsgs))
+	require.Len(t, newMsgs, 2)
 	assert.Equal(t, "gpt-5.4", newMsgs[0].Model,
 		"user message after turn_context boundary")
 	assert.Equal(t, "gpt-5.4", newMsgs[1].Model,
@@ -3409,8 +3968,8 @@ func TestParseCodexSessionFrom_EmptyModelReset(
 		path, offset, 2, false,
 	)
 	require.NoError(t, err)
-	require.Equal(t, 1, len(newMsgs))
-	assert.Equal(t, "", newMsgs[0].Model,
+	require.Len(t, newMsgs, 1)
+	assert.Empty(t, newMsgs[0].Model,
 		"empty-model turn_context should reset model")
 }
 
@@ -3438,7 +3997,7 @@ func TestSeedCodexIncrementalState_SkipsInvalidJSON(
 
 	info, err := os.Stat(path)
 	require.NoError(t, err)
-	seed, err := newCodexTestProvider(t).seedCodexIncrementalState(path, info.Size())
+	seed, err := newCodexTestProvider(t).seedCodexIncrementalState(t.Context(), path, info.Size())
 	require.NoError(t, err)
 	got := seed.model
 	assert.Equal(t, "gpt-5.4", got,
@@ -3467,23 +4026,26 @@ func TestSeedCodexIncrementalState_Model(t *testing.T) {
 	)
 
 	t.Run("full file returns last model", func(t *testing.T) {
+		t.Parallel()
 		info, err := os.Stat(path)
 		require.NoError(t, err)
-		seed, err := newCodexTestProvider(t).seedCodexIncrementalState(path, info.Size())
+		seed, err := newCodexTestProvider(t).seedCodexIncrementalState(t.Context(), path, info.Size())
 		require.NoError(t, err)
 		got := seed.model
 		assert.Equal(t, "gpt-5.4", got)
 	})
 
 	t.Run("zero offset returns empty", func(t *testing.T) {
-		seed, err := newCodexTestProvider(t).seedCodexIncrementalState(path, 0)
+		t.Parallel()
+		seed, err := newCodexTestProvider(t).seedCodexIncrementalState(t.Context(), path, 0)
 		require.NoError(t, err)
 		got := seed.model
-		assert.Equal(t, "", got)
+		assert.Empty(t, got)
 	})
 
 	t.Run("nonexistent file returns error", func(t *testing.T) {
-		_, err := newCodexTestProvider(t).seedCodexIncrementalState("/no/such/file", 100)
+		t.Parallel()
+		_, err := newCodexTestProvider(t).seedCodexIncrementalState(t.Context(), "/no/such/file", 100)
 		require.Error(t, err)
 	})
 }
@@ -3491,12 +4053,39 @@ func TestSeedCodexIncrementalState_Model(t *testing.T) {
 func TestSeedCodexIncrementalStatePropagatesReaderError(t *testing.T) {
 	wantErr := errors.New("prefix read failed")
 
-	_, err := seedCodexIncrementalStateFromReader(
+	_, err := seedCodexIncrementalStateFromReader(t.Context(), AgentCodex,
 		iotest.ErrReader(wantErr),
 		nil,
 	)
 
 	require.ErrorIs(t, err, wantErr)
+}
+
+func TestParseCodexSession_OrphanToolResultsAreNotPrompts(t *testing.T) {
+	prompt := "You are a code reviewer. Review the diff."
+	notification := `<subagent_notification>{"agent_id":"child-orphan","status":{"completed":"Finished successfully"}}</subagent_notification>`
+	for _, prompts := range [][]string{nil, {prompt}, {prompt, "Please explain the result."}} {
+		t.Run(fmt.Sprintf("%d-prompts", len(prompts)), func(t *testing.T) {
+			lines := []string{
+				testjsonl.CodexSessionMetaJSON("orphan-prompts", "/workspace/project", "user", tsEarly),
+				testjsonl.CodexMsgJSON("user", notification, tsEarlyS1),
+			}
+			for _, text := range prompts {
+				lines = append(lines, testjsonl.CodexMsgJSON("user", text, tsEarlyS5))
+			}
+			sess, msgs := runCodexParserTest(t, "test.jsonl", testjsonl.JoinJSONL(lines...), false)
+			require.NotNil(t, sess)
+			require.Len(t, msgs, len(prompts)+1)
+			assert.Equal(t, SourceSubtypeToolResult, msgs[0].SourceSubtype)
+			assert.Equal(t, len(prompts), sess.UserMessageCount)
+			assert.Equal(t, len(prompts), codexProviderUserMessageCount(msgs))
+			if len(prompts) == 0 {
+				assert.Empty(t, sess.FirstMessage)
+			} else {
+				assert.Equal(t, prompt, sess.FirstMessage)
+			}
+		})
+	}
 }
 
 // TestParseCodexSession_TurnAbortedNotCountedAsUser pins the
@@ -3524,4 +4113,232 @@ func TestParseCodexSession_TurnAbortedNotCountedAsUser(t *testing.T) {
 		assert.NotContains(t, m.Content, "<turn_aborted>",
 			"<turn_aborted> synthetic must be filtered from message list")
 	}
+}
+
+func TestCodexDuplicateCallIDsAttachOutputsToLatestCall(t *testing.T) {
+	const callID = "reused-call"
+	content := testjsonl.JoinJSONL(
+		testjsonl.CodexSessionMetaJSON(
+			"duplicate-call-ids", "/tmp", "user", tsEarly,
+		),
+		testjsonl.CodexMsgJSON("user", "run both", tsEarlyS1),
+		testjsonl.CodexFunctionCallWithCallIDJSON(
+			"exec_command", callID, nil, tsEarlyS5,
+		),
+		testjsonl.CodexFunctionCallWithCallIDJSON(
+			"apply_patch", callID, nil, tsLate,
+		),
+		testjsonl.CodexFunctionCallOutputJSON(
+			callID, "first result", tsLateS5,
+		),
+		testjsonl.CodexFunctionCallOutputJSON(
+			callID, "second result", "2024-01-01T10:01:06Z",
+		),
+	)
+
+	_, msgs := runCodexParserTest(t, "duplicate-call-ids.jsonl", content, false)
+	require.Len(t, msgs, 3)
+	require.Len(t, msgs[1].ToolCalls, 1)
+	require.Len(t, msgs[2].ToolCalls, 1)
+	assert.Empty(t, msgs[1].ToolCalls[0].ResultEvents)
+	require.Len(t, msgs[2].ToolCalls[0].ResultEvents, 2)
+	assert.Equal(t, "first result", msgs[2].ToolCalls[0].ResultEvents[0].Content)
+	assert.Equal(t, "second result", msgs[2].ToolCalls[0].ResultEvents[1].Content)
+}
+
+func TestParseCodexSession_ArrayOutputKeepsRawJSON(t *testing.T) {
+	const output = `[{"type":"text","text":"Result"},{"type":"output_text","text":" text"}]`
+	content := testjsonl.JoinJSONL(
+		testjsonl.CodexSessionMetaJSON("array-output", "/workspace/project", "codex-tui", tsEarly),
+		testjsonl.CodexMsgJSON("user", "Inspect", tsEarlyS1),
+		testjsonl.CodexFunctionCallWithCallIDJSON("shell", "call-array", `{}`, tsEarlyS5),
+		`{"type":"response_item","payload":{"type":"function_call_output","call_id":"call-array","output":`+output+`}}`,
+	)
+	_, msgs := runCodexParserTest(t, "test.jsonl", content, false)
+	require.Len(t, msgs, 2)
+	require.Len(t, msgs[1].ToolCalls, 1)
+	require.Len(t, msgs[1].ToolCalls[0].ResultEvents, 1)
+	assert.Equal(t, output, msgs[1].ToolCalls[0].ResultEvents[0].Content)
+}
+
+func TestCodexServiceTierMessages(t *testing.T) {
+	settings := func(provider, tier string) string {
+		return `{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model_provider_id":"` + provider + `","service_tier":"` + tier + `"}}}`
+	}
+	turn := func(id string) string {
+		return `{"type":"turn_context","payload":{"turn_id":"` + id + `","model":"gpt-6.1-sol"}}`
+	}
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		want  []string
+	}{
+		{"tier changes", []string{
+			testjsonl.CodexSessionMetaJSON("tier-1", "/tmp", "user", tsEarly),
+			settings("openai", "priority"),
+			testjsonl.CodexMsgJSON("user", "hello", tsEarlyS1),
+			testjsonl.CodexMsgJSON("assistant", "answer", tsEarlyS5),
+			testjsonl.CodexFunctionCallJSON("shell", "run command", tsLate),
+			settings("openai", "ultrafast"),
+			testjsonl.CodexMsgJSON("assistant", "after tier change", tsLate),
+			settings("openai", "priority"),
+			testjsonl.CodexMsgJSON("assistant", "Fast again", tsLateS5),
+			settings("azure", "priority"),
+			testjsonl.CodexMsgJSON("assistant", "other provider", tsLateS5),
+			`{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model_provider_id":"openai"}}}`,
+			testjsonl.CodexMsgJSON("assistant", "missing tier", tsLateS5),
+		}, []string{"", "openai-priority", "openai-priority", "", "openai-priority", "", ""}},
+		{"fork replay", []string{
+			`{"type":"session_meta","payload":{"id":"child","forked_from_id":"parent","cwd":"/workspace"}}`,
+			testjsonl.CodexSessionMetaJSON("parent", "/workspace", "user", tsEarly),
+			turn("parent-turn"), settings("openai", "priority"), turn("child-turn"),
+			testjsonl.CodexMsgJSON("assistant", "child answer", tsEarlyS5),
+		}, []string{"openai-priority"}},
+		{"image generation", []string{
+			testjsonl.CodexSessionMetaJSON("image-tier", "/workspace", "user", tsEarly),
+			settings("openai", "priority"),
+			testjsonl.CodexImageGenerationCallJSON(
+				"call-image", "draw an image",
+				testjsonl.SolidPNGBase64(1, 1, color.RGBA{A: 255}), tsEarlyS5,
+			),
+		}, []string{"openai-priority"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newCodexSessionBuilder(AgentCodex, false, func(string) (map[string]struct{}, bool) {
+				return map[string]struct{}{"parent-turn": {}}, true
+			}, NewCodexCollectingSink(0))
+			for _, line := range tc.lines {
+				_, err := b.processLine(t.Context(), line)
+				require.NoError(t, err)
+			}
+			var got []string
+			for _, message := range b.sink.Messages() {
+				got = append(got, message.ProviderID)
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// A token_count that no assistant message in its turn can take becomes a
+// hidden usage-only row. A cold resume rebuilds the prefix with the seed sink,
+// so the seed must emit that row at the same ordinal as the full parse, or a
+// tool result in the tail targets the wrong message.
+func TestCodexUsageOnlyRowKeepsResumeOrdinals(t *testing.T) {
+	prefix := testjsonl.JoinJSONL(
+		testjsonl.CodexSessionMetaJSON(
+			"usage-only-seed", "/workspace/project-a", "codex_cli_rs", tsEarly,
+		),
+		testjsonl.CodexTurnContextJSON("gpt-5.4", tsEarlyS1),
+		testjsonl.CodexMsgJSON("user", "Run the check", "2024-01-01T10:00:02Z"),
+		testjsonl.CodexMsgJSON("assistant", "Checking", "2024-01-01T10:00:03Z"),
+		testjsonl.CodexTokenCountJSON("2024-01-01T10:00:04Z", 1_000, 50, 400),
+		// A second model call with no message of its own, such as a
+		// reasoning-only response.
+		testjsonl.CodexTokenCountJSON("2024-01-01T10:00:05Z", 2_000, 80, 900),
+		// A rate-limit update resends the same usage; it adds no row.
+		testjsonl.CodexTokenCountJSON("2024-01-01T10:00:05Z", 2_000, 80, 900),
+		testjsonl.CodexFunctionCallWithCallIDJSON(
+			"shell", "call_usage_seed", map[string]any{"command": "make check"},
+			"2024-01-01T10:00:06Z",
+		),
+	)
+	path := createTestFile(t, "usage-only-seed.jsonl", prefix)
+	warmProvider := newCodexTestProvider(t)
+	_, prefixMessages, err := warmProvider.parseSession(path, "local", false)
+	require.NoError(t, err)
+	require.Len(t, prefixMessages, 4)
+	assert.Equal(t, 50, prefixMessages[1].OutputTokens)
+	hidden := prefixMessages[2]
+	assert.Equal(t, RoleAssistant, hidden.Role)
+	assert.True(t, hidden.IsSystem)
+	assert.Empty(t, hidden.Content)
+	assert.Equal(t, "gpt-5.4", hidden.Model)
+	assert.Equal(t, 2_000, hidden.ContextTokens)
+	assert.Equal(t, 80, hidden.OutputTokens)
+	assert.JSONEq(t,
+		`{"input_tokens":1100,"output_tokens":80,"cache_read_input_tokens":900}`,
+		string(hidden.TokenUsage))
+	require.Len(t, prefixMessages[3].ToolCalls, 1)
+
+	prefixInfo, err := os.Stat(path)
+	require.NoError(t, err)
+	tail := testjsonl.JoinJSONL(
+		testjsonl.CodexFunctionCallOutputJSON(
+			"call_usage_seed", "ok", "2024-01-01T10:00:07Z",
+		),
+		testjsonl.CodexMsgJSON("assistant", "Done", "2024-01-01T10:00:08Z"),
+	)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	require.NoError(t, err)
+	_, err = f.WriteString(tail)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	warm, err := warmProvider.parseSessionFromDetailed(t.Context(),
+		path, prefixInfo.Size(), len(prefixMessages), false,
+	)
+	require.NoError(t, err)
+	cold, err := newCodexTestProvider(t).parseSessionFromDetailed(t.Context(),
+		path, prefixInfo.Size(), len(prefixMessages), false,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, warm.toolCallUpdates, cold.toolCallUpdates)
+	assert.Equal(t, warm.messages, cold.messages)
+	require.Len(t, cold.toolCallUpdates, 1)
+	assert.Equal(t, 3, cold.toolCallUpdates[0].MessageOrdinal)
+	assert.True(t, cold.toolCallUpdates[0].TargetKnown)
+	require.Len(t, cold.messages, 1)
+	assert.Equal(t, 4, cold.messages[0].Ordinal)
+}
+
+// A reasoning row takes usage only while no newer response has passed it. The
+// seed sink must apply the same rule: here the second call skips the older
+// reasoning row and becomes a hidden row, so the pending call sits at ordinal
+// 4. Attaching that call to the reasoning row would put it at ordinal 3.
+func TestCodexUsageOnlyRowAfterReasoningKeepsResumeOrdinals(t *testing.T) {
+	prefix := testjsonl.JoinJSONL(
+		testjsonl.CodexSessionMetaJSON(
+			"usage-only-reasoning-seed", "/workspace/project-a", "codex_cli_rs", tsEarly,
+		),
+		testjsonl.CodexTurnContextJSON("gpt-5.4", tsEarlyS1),
+		testjsonl.CodexMsgJSON("user", "Run the check", "2024-01-01T10:00:02Z"),
+		codexReasoningLine(t, "2024-01-01T10:00:03Z", []string{"Looking."}, nil, true),
+		testjsonl.CodexMsgJSON("assistant", "Checking", "2024-01-01T10:00:03Z"),
+		testjsonl.CodexTokenCountJSON("2024-01-01T10:00:04Z", 1_000, 50, 400),
+		testjsonl.CodexTokenCountJSON("2024-01-01T10:00:05Z", 2_000, 80, 900),
+		testjsonl.CodexFunctionCallWithCallIDJSON(
+			"shell", "call_reasoning_seed", map[string]any{"command": "make check"},
+			"2024-01-01T10:00:06Z",
+		),
+	)
+	path := createTestFile(t, "usage-only-reasoning-seed.jsonl", prefix)
+	warmProvider := newCodexTestProvider(t)
+	_, prefixMessages, err := warmProvider.parseSession(path, "local", false)
+	require.NoError(t, err)
+	require.Len(t, prefixMessages, 5)
+	assert.True(t, prefixMessages[1].HasThinking)
+	assert.Empty(t, prefixMessages[1].TokenUsage)
+	assert.Equal(t, 50, prefixMessages[2].OutputTokens)
+	assert.True(t, prefixMessages[3].IsSystem)
+	assert.Equal(t, 80, prefixMessages[3].OutputTokens)
+	require.Len(t, prefixMessages[4].ToolCalls, 1)
+
+	prefixInfo, err := os.Stat(path)
+	require.NoError(t, err)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	require.NoError(t, err)
+	_, err = f.WriteString(testjsonl.CodexFunctionCallOutputJSON(
+		"call_reasoning_seed", "ok", "2024-01-01T10:00:07Z",
+	) + "\n")
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	cold, err := newCodexTestProvider(t).parseSessionFromDetailed(t.Context(),
+		path, prefixInfo.Size(), len(prefixMessages), false,
+	)
+	require.NoError(t, err)
+	require.Len(t, cold.toolCallUpdates, 1)
+	assert.Equal(t, 4, cold.toolCallUpdates[0].MessageOrdinal)
+	assert.True(t, cold.toolCallUpdates[0].TargetKnown)
 }

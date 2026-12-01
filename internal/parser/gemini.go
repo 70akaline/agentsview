@@ -140,7 +140,7 @@ func parseGeminiJSONObject(
 	return buildGeminiSession(
 		path, project, machine, info,
 		sessionID, startTime, lastUpdated,
-		firstMessage, messages,
+		firstMessage, root.Get("summary").Str, messages,
 	), messages, nil
 }
 
@@ -154,6 +154,7 @@ func parseGeminiJSONL(
 		startTime    time.Time
 		lastUpdated  time.Time
 		firstMessage string
+		summary      string
 		records      = make([]gjson.Result, 0)
 		recordIDs    = make(map[string]int)
 	)
@@ -186,11 +187,18 @@ func parseGeminiJSONL(
 			); ts.After(lastUpdated) {
 				lastUpdated = ts
 			}
+			if value := rec.Get("summary"); value.Exists() {
+				summary = value.Str
+			}
 		}
 		if ts := parseTimestamp(
 			rec.Get("$set.lastUpdated").Str,
 		); ts.After(lastUpdated) {
 			lastUpdated = ts
+		}
+		// saveSummary appends {"$set":{"summary":...}}; the latest wins.
+		if value := rec.Get("$set.summary"); value.Exists() {
+			summary = value.Str
 		}
 
 		msgType := rec.Get("type").Str
@@ -234,7 +242,7 @@ func parseGeminiJSONL(
 	return buildGeminiSession(
 		path, project, machine, info,
 		sessionID, startTime, lastUpdated,
-		firstMessage, messages,
+		firstMessage, summary, messages,
 	), messages, nil
 }
 
@@ -250,9 +258,8 @@ func parseGeminiMessage(
 	if msgType == "gemini" {
 		role = RoleAssistant
 	}
-	content, hasThinking, hasToolUse, tcs, trs :=
-		extractGeminiContent(msg)
-	if strings.TrimSpace(content) == "" {
+	content, hasThinking, hasToolUse, tcs, trs := extractGeminiContent(msg)
+	if strings.TrimSpace(content) == "" && role != RoleAssistant {
 		return ParsedMessage{}, false
 	}
 
@@ -262,7 +269,7 @@ func parseGeminiMessage(
 	if tokResult.Exists() {
 		tokenUsage = normalizedGeminiTokenUsage(tok)
 	}
-	return ParsedMessage{
+	parsed := ParsedMessage{
 		Ordinal:       ordinal,
 		Role:          role,
 		Content:       content,
@@ -281,7 +288,11 @@ func parseGeminiMessage(
 		HasOutputTokens: tokResult.Get("output").Exists() ||
 			tokResult.Get("thoughts").Exists(),
 		tokenPresenceKnown: true,
-	}, true
+	}
+	if strings.TrimSpace(content) == "" {
+		return usageOnlyMessage(parsed)
+	}
+	return parsed, true
 }
 
 func applyGeminiCumulativeDeltas(messages []ParsedMessage) {
@@ -332,10 +343,15 @@ func buildGeminiSession(
 	info os.FileInfo,
 	sessionID string,
 	startTime, lastUpdated time.Time,
-	firstMessage string,
+	firstMessage, summary string,
 	messages []ParsedMessage,
 ) *ParsedSession {
 	applyGeminiCumulativeDeltas(messages)
+	// Gemini CLI shows its generated summary as the session's name.
+	sessionName := strings.TrimSpace(summary)
+	if firstMessage == "" {
+		firstMessage = truncate(sessionName, 300)
+	}
 	var userCount int
 	for _, m := range messages {
 		if m.Role == RoleUser && m.Content != "" {
@@ -349,6 +365,7 @@ func buildGeminiSession(
 		Machine:          machine,
 		Agent:            AgentGemini,
 		FirstMessage:     firstMessage,
+		SessionName:      sessionName,
 		StartedAt:        startTime,
 		EndedAt:          lastUpdated,
 		MessageCount:     len(messages),
@@ -423,12 +440,14 @@ func extractGeminiContent(
 			hasToolUse = true
 			name := tc.Get("name").Str
 			tcID := tc.Get("id").Str
+			rendering := formatGeminiToolCall(tc)
 			if name != "" {
 				parsed = append(parsed, ParsedToolCall{
 					ToolName:  name,
 					Category:  NormalizeToolCategory(name),
 					ToolUseID: tcID,
 					InputJSON: tc.Get("args").Raw,
+					Rendering: rendering,
 				})
 				// Extract inline tool results from
 				// result[].functionResponse.response.output
@@ -453,7 +472,7 @@ func extractGeminiContent(
 					},
 				)
 			}
-			parts = append(parts, formatGeminiToolCall(tc))
+			parts = append(parts, rendering)
 			return true
 		})
 	}
@@ -482,7 +501,7 @@ func formatGeminiToolCall(tc gjson.Result) string {
 		)
 	case "run_command", "execute_command", "run_shell_command":
 		cmd := args.Get("command").Str
-		return fmt.Sprintf("[Bash]\n$ %s", cmd)
+		return "[Bash]\n$ " + cmd
 	case "list_directory":
 		return fmt.Sprintf(
 			"[List: %s]", args.Get("dir_path").Str,

@@ -3,13 +3,13 @@
  */
 import type {
   PostApiV1SyncParams,
-  PostApiV1SyncRemotes200One,
   RemoteSyncRequest,
   ServiceSessionDetail,
   ServiceSyncInput,
   SyncStatusResponse,
 } from "../models";
 
+import { orvalRequest } from "../../runtime.ts";
 import { orvalFetch } from "../../runtime.ts";
 
 export const getPostApiV1ResyncUrl = () => {
@@ -17,12 +17,13 @@ export const getPostApiV1ResyncUrl = () => {
 };
 
 /**
+ * Streams progress and done events. An error event preserves the error text and may include code sync_running when a sync is already running, or archive_busy when another connection holds a read transaction on the archive. Other errors omit code.
  * @summary Trigger full resync
  */
 export const postApiV1Resync = async (
-  options?: Parameters<typeof orvalFetch>[1],
-): Promise<string> => {
-  return orvalFetch<string>(getPostApiV1ResyncUrl(), {
+  options?: Parameters<typeof orvalRequest>[1],
+): Promise<Response> => {
+  return orvalRequest<Response>(getPostApiV1ResyncUrl(), {
     ...options,
     method: "POST",
   });
@@ -33,6 +34,7 @@ export const getPostApiV1SessionsSyncUrl = () => {
 };
 
 /**
+ * A usage refresh refused before acquiring the parent sync lock returns HTTP 409 with code session_refresh_not_started. Other conflicts do not carry this code.
  * @summary Sync a session
  */
 export const postApiV1SessionsSync = async (
@@ -44,8 +46,19 @@ export const postApiV1SessionsSync = async (
   ): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(
+          h as Iterable<Iterable<string>>,
+          (entry) => Array.from(entry) as [string, string],
+        ),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<ServiceSessionDetail>(getPostApiV1SessionsSyncUrl(), {
     ...options,
@@ -70,13 +83,14 @@ export const getPostApiV1SyncUrl = (params?: PostApiV1SyncParams) => {
 };
 
 /**
+ * Streams progress and done events. An error event preserves the error text and may include code sync_running when a sync is already running, or archive_busy when another connection holds a read transaction on the archive. Other errors omit code.
  * @summary Trigger sync
  */
 export const postApiV1Sync = async (
   params?: PostApiV1SyncParams,
-  options?: Parameters<typeof orvalFetch>[1],
-): Promise<string> => {
-  return orvalFetch<string>(getPostApiV1SyncUrl(params), {
+  options?: Parameters<typeof orvalRequest>[1],
+): Promise<Response> => {
+  return orvalRequest<Response>(getPostApiV1SyncUrl(params), {
     ...options,
     method: "POST",
   });
@@ -91,17 +105,28 @@ export const getPostApiV1SyncRemotesUrl = () => {
  */
 export const postApiV1SyncRemotes = async (
   remoteSyncRequest: RemoteSyncRequest,
-  options?: Parameters<typeof orvalFetch>[1],
-): Promise<PostApiV1SyncRemotes200One | string> => {
+  options?: Parameters<typeof orvalRequest>[1],
+): Promise<Response> => {
   const getHeaders = (
     h?: NonNullable<RequestInit["headers"]>,
   ): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(
+          h as Iterable<Iterable<string>>,
+          (entry) => Array.from(entry) as [string, string],
+        ),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
-  return orvalFetch<PostApiV1SyncRemotes200One | string>(getPostApiV1SyncRemotesUrl(), {
+  return orvalRequest<Response>(getPostApiV1SyncRemotesUrl(), {
     ...options,
     method: "POST",
     headers: { "Content-Type": "application/json", ...getHeaders(options?.headers) },

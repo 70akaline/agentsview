@@ -7,10 +7,12 @@ import (
 	"html"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/parser"
+	"go.kenn.io/agentsview/internal/stringutil"
 )
 
 type exportMarkdownOptions struct {
@@ -52,6 +54,7 @@ func (s *Server) loadExportSessionTree(
 	ctx context.Context,
 	sessionID string,
 	depth string,
+	reveal bool,
 	visited map[string]bool,
 	level int,
 ) (*exportSessionTree, error) {
@@ -73,7 +76,7 @@ func (s *Server) loadExportSessionTree(
 	}
 	tree := &exportSessionTree{
 		Session:          sess,
-		Messages:         msgs,
+		Messages:         exportMessages(msgs, reveal),
 		AnchoredChildren: map[string]*exportSessionTree{},
 	}
 	if !shouldLoadMarkdownChildren(depth, level) {
@@ -85,7 +88,7 @@ func (s *Server) loadExportSessionTree(
 	}
 	anchored := markdownAnchoredChildIDs(msgs)
 	for _, child := range children {
-		childTree, err := s.loadExportSessionTree(ctx, child.ID, depth, visited, level+1)
+		childTree, err := s.loadExportSessionTree(ctx, child.ID, depth, reveal, visited, level+1)
 		if err != nil {
 			return nil, err
 		}
@@ -268,13 +271,16 @@ func renderMarkdownMessage(
 ) {
 	attrs := map[string]string{
 		"role":    msg.Role,
-		"ordinal": fmt.Sprintf("%d", msg.Ordinal),
+		"ordinal": strconv.Itoa(msg.Ordinal),
 	}
 	if msg.Timestamp != "" {
 		attrs["timestamp"] = msg.Timestamp
 	}
 	if msg.IsSystem {
 		attrs["is_system"] = "true"
+	}
+	if label := exportHookLabel(*msg); label != "" {
+		attrs["label"] = label
 	}
 	if msg.HasThinking {
 		attrs["has_thinking"] = "true"
@@ -563,19 +569,19 @@ func firstString(params map[string]any, keys ...string) string {
 	return ""
 }
 
-func truncateMarkdownFallback(s string, max int) string {
-	if len(s) <= max {
+func truncateMarkdownFallback(s string, maximum int) string {
+	if len(s) <= maximum {
 		return s
 	}
-	return s[:max] + "…"
+	return stringutil.SafeTruncate(s, maximum) + "…"
 }
 
-func capLines(text string, max int) string {
+func capLines(text string, maximum int) string {
 	lines := strings.Split(text, "\n")
-	if len(lines) <= max {
+	if len(lines) <= maximum {
 		return text
 	}
-	return strings.Join(lines[:max], "\n") + fmt.Sprintf("\n... (%d lines total)", len(lines))
+	return strings.Join(lines[:maximum], "\n") + fmt.Sprintf("\n... (%d lines total)", len(lines))
 }
 
 func sortedJSONKeys(m map[string]any) []string {
@@ -606,7 +612,7 @@ func markdownSessionAttrs(s *db.Session, root bool) map[string]string {
 		attrs["ended_at"] = *s.EndedAt
 	}
 	if s.MessageCount > 0 {
-		attrs["message_count"] = fmt.Sprintf("%d", s.MessageCount)
+		attrs["message_count"] = strconv.Itoa(s.MessageCount)
 	}
 	return attrs
 }
@@ -638,6 +644,9 @@ func markdownAgentDisplay(agent string) string {
 }
 
 func parseMarkdownSegments(msg db.Message) []markdownSegment {
+	if exportHookLabel(msg) != "" {
+		return []markdownSegment{{Type: markdownSegmentText, Content: msg.Content}}
+	}
 	matches := extractMarkdownMatches(msg.Content, msg.HasToolUse)
 	segments := buildMarkdownSegments(msg.Content, matches)
 	segments = mergeThinkingSegments(segments)

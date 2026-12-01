@@ -1,7 +1,6 @@
 package importer
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,11 +14,11 @@ import (
 
 const sanitizedGeminiAppsImportHTML = `<!doctype html>
 <html><head><title>My Activity History</title></head><body>
-<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Prompted</p><p>Jan 2, 2025, 3:04:05 PM EDT</p></div><div class="content-cell"><p>first prompt</p><p>first answer</p></div></div>
-<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Canvas</p><p>Jan 3, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>canvas</p></div></div>
-<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Feedback</p><p>Jan 4, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>feedback</p></div></div>
-<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Prompted</p><p>Jan 5, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>second prompt</p><p>second answer</p></div></div>
-<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Unknown</p><p>Jan 6, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>unknown</p></div></div>
+<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Prompted&nbsp;first prompt<br>Jan 2, 2025, 3:04:05 PM EDT<br><p>first answer</p></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>
+<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Created a canvas<br>Jan 3, 2025, 3:04:05 PM PST<br><p>canvas</p></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>
+<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Gave feedback: Good response<br>Jan 4, 2025, 3:04:05 PM PST<br></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>
+<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Prompted&nbsp;second prompt<br>Jan 5, 2025, 3:04:05 PM PST<br><p>second answer</p></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>
+<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Unknown activity<br>Jan 6, 2025, 3:04:05 PM PST<br><p>unknown</p></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>
 </body></html>`
 
 func TestImportGeminiApps(t *testing.T) {
@@ -31,7 +30,7 @@ func TestImportGeminiApps(t *testing.T) {
 
 	d := testDB(t)
 	stats, err := ImportGeminiApps(
-		context.Background(), d, root, nil, "test-machine",
+		t.Context(), d, root, nil, "test-machine",
 	)
 	require.NoError(t, err)
 	assert.Equal(t, 2, stats.Imported)
@@ -39,7 +38,7 @@ func TestImportGeminiApps(t *testing.T) {
 	assert.Equal(t, 3, stats.Skipped)
 	assert.Zero(t, stats.Errors)
 
-	sessions, err := d.ListSessions(context.Background(), db.SessionFilter{Agent: "gemini-apps"})
+	sessions, err := d.ListSessions(t.Context(), db.SessionFilter{Agent: "gemini-apps"})
 	require.NoError(t, err)
 	assert.Len(t, sessions.Sessions, 2)
 	assert.Equal(t, "test-machine", sessions.Sessions[0].Machine)
@@ -47,8 +46,11 @@ func TestImportGeminiApps(t *testing.T) {
 
 func TestImportGeminiAppsIgnoresOtherProductsThroughPublicPath(t *testing.T) {
 	root := t.TempDir()
-	gemini := `<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Prompted</p><p>Jan 2, 2025, 3:04:05 PM EDT</p></div><div class="content-cell"><p>See <a href="https://example.invalid">source</a> for details</p></div></div>`
-	other := `<div class="outer-cell"><div class="header-cell"><h3>YouTube</h3><p>Watched</p><p>Jan 2, 2025, 3:04:05 PM XYZ</p></div><div class="content-cell"><p>video title</p></div></div>`
+	gemini := geminiAppsImportPromptedCell("Jan 2, 2025, 3:04:05 PM EDT", `See <a href="https://example.invalid">source</a> for details`)
+	other := strings.ReplaceAll(
+		geminiAppsImportPromptedCell("Jan 2, 2025, 3:04:05 PM XYZ", "video title"),
+		"Gemini Apps", "YouTube",
+	)
 	path := filepath.Join(root, "activity.html")
 	require.NoError(t, os.WriteFile(
 		path,
@@ -57,16 +59,16 @@ func TestImportGeminiAppsIgnoresOtherProductsThroughPublicPath(t *testing.T) {
 	))
 
 	d := testDB(t)
-	stats, err := ImportGeminiApps(context.Background(), d, root, nil)
+	stats, err := ImportGeminiApps(t.Context(), d, root, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, stats.Imported)
 	assert.Zero(t, stats.Skipped)
 	assert.Zero(t, stats.Errors)
 
-	page, err := d.ListSessions(context.Background(), db.SessionFilter{Agent: "gemini-apps"})
+	page, err := d.ListSessions(t.Context(), db.SessionFilter{Agent: "gemini-apps"})
 	require.NoError(t, err)
 	require.Len(t, page.Sessions, 1)
-	messages, err := d.GetAllMessages(context.Background(), page.Sessions[0].ID)
+	messages, err := d.GetAllMessages(t.Context(), page.Sessions[0].ID)
 	require.NoError(t, err)
 	require.Len(t, messages, 1)
 	assert.Equal(t, "See source for details", messages[0].Content)
@@ -77,53 +79,61 @@ func TestImportGeminiAppsReimportUpdatesResponseWithStableID(t *testing.T) {
 	path := filepath.Join(root, "activity.html")
 	initial := strings.ReplaceAll(
 		sanitizedGeminiAppsImportHTML,
-		`<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Canvas</p><p>Jan 3, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>canvas</p></div></div>`,
+		`<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Created a canvas<br>Jan 3, 2025, 3:04:05 PM PST<br><p>canvas</p></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>`,
 		"",
 	)
 	initial = strings.ReplaceAll(initial,
-		`<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Feedback</p><p>Jan 4, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>feedback</p></div></div>`,
+		`<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Gave feedback: Good response<br>Jan 4, 2025, 3:04:05 PM PST<br></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>`,
 		"",
 	)
 	initial = strings.ReplaceAll(initial,
-		`<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Prompted</p><p>Jan 5, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>second prompt</p><p>second answer</p></div></div>`,
+		`<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Prompted&nbsp;second prompt<br>Jan 5, 2025, 3:04:05 PM PST<br><p>second answer</p></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>`,
 		"",
 	)
 	initial = strings.ReplaceAll(initial,
-		`<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Unknown</p><p>Jan 6, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>unknown</p></div></div>`,
+		`<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Unknown activity<br>Jan 6, 2025, 3:04:05 PM PST<br><p>unknown</p></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>`,
 		"",
 	)
 	require.NoError(t, os.WriteFile(path, []byte(initial), 0o644))
 
 	d := testDB(t)
-	first, err := ImportGeminiApps(context.Background(), d, root, nil)
+	first, err := ImportGeminiApps(t.Context(), d, root, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, first.Imported)
-	initialPage, err := d.ListSessions(context.Background(), db.SessionFilter{Agent: "gemini-apps"})
+	initialPage, err := d.ListSessions(t.Context(), db.SessionFilter{Agent: "gemini-apps"})
 	require.NoError(t, err)
 	require.Len(t, initialPage.Sessions, 1)
 	initialID := initialPage.Sessions[0].ID
 
 	updated := strings.ReplaceAll(initial, "first answer", "updated answer")
 	require.NoError(t, os.WriteFile(path, []byte(updated), 0o644))
-	second, err := ImportGeminiApps(context.Background(), d, root, nil)
+	second, err := ImportGeminiApps(t.Context(), d, root, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 0, second.Imported)
 	assert.Equal(t, 1, second.Updated)
 	assert.Zero(t, second.Skipped)
 
-	page, err := d.ListSessions(context.Background(), db.SessionFilter{Agent: "gemini-apps"})
+	page, err := d.ListSessions(t.Context(), db.SessionFilter{Agent: "gemini-apps"})
 	require.NoError(t, err)
 	require.Len(t, page.Sessions, 1)
 	assert.Equal(t, initialID, page.Sessions[0].ID)
-	messages, err := d.GetAllMessages(context.Background(), page.Sessions[0].ID)
+	messages, err := d.GetAllMessages(t.Context(), page.Sessions[0].ID)
 	require.NoError(t, err)
-	require.Len(t, messages, 1)
-	assert.Equal(t, "first prompt\n\nupdated answer", messages[0].Content)
+	require.Len(t, messages, 2)
+	assert.Equal(t, "first prompt", messages[0].Content)
+	assert.Equal(t, "user", messages[0].Role)
+	assert.Equal(t, "updated answer", messages[1].Content)
+	assert.Equal(t, "assistant", messages[1].Role)
 }
 
-func geminiAppsImportPromptedCell(timestamp, content string) string {
-	return `<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Prompted</p><p>` + timestamp +
-		`</p></div><div class="content-cell"><p>` + content + `</p></div></div>`
+// geminiAppsImportPromptedCell renders one Prompted record in the cell layout
+// Google Takeout writes.
+func geminiAppsImportPromptedCell(timestamp, prompt string) string {
+	return `<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid">` +
+		`<div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div>` +
+		`<div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Prompted&nbsp;` + prompt + `<br>` + timestamp + `<br></div>` +
+		`<div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div>` +
+		`</div></div>`
 }
 
 func geminiAppsImportDocument(cells ...string) string {
@@ -133,7 +143,7 @@ func geminiAppsImportDocument(cells ...string) string {
 
 func geminiAppsSessionIDs(t *testing.T, d *db.DB) map[string]bool {
 	t.Helper()
-	page, err := d.ListSessions(context.Background(), db.SessionFilter{Agent: "gemini-apps"})
+	page, err := d.ListSessions(t.Context(), db.SessionFilter{Agent: "gemini-apps"})
 	require.NoError(t, err)
 	ids := make(map[string]bool, len(page.Sessions))
 	for _, session := range page.Sessions {
@@ -151,20 +161,20 @@ func TestImportGeminiAppsReimportAfterPrependKeepsExistingSessions(t *testing.T)
 	require.NoError(t, os.WriteFile(path, []byte(geminiAppsImportDocument(first, second)), 0o644))
 
 	d := testDB(t)
-	initial, err := ImportGeminiApps(context.Background(), d, root, nil)
+	initial, err := ImportGeminiApps(t.Context(), d, root, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 2, initial.Imported)
 	initialIDs := geminiAppsSessionIDs(t, d)
 
 	require.NoError(t, os.WriteFile(path, []byte(geminiAppsImportDocument(prepended, first, second)), 0o644))
-	secondImport, err := ImportGeminiApps(context.Background(), d, root, nil)
+	secondImport, err := ImportGeminiApps(t.Context(), d, root, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, secondImport.Imported)
 	assert.Zero(t, secondImport.Updated)
 	assert.Equal(t, 2, secondImport.Skipped)
 	assert.Zero(t, secondImport.Errors)
 
-	page, err := d.ListSessions(context.Background(), db.SessionFilter{Agent: "gemini-apps"})
+	page, err := d.ListSessions(t.Context(), db.SessionFilter{Agent: "gemini-apps"})
 	require.NoError(t, err)
 	assert.Len(t, page.Sessions, 3)
 	finalIDs := geminiAppsSessionIDs(t, d)
@@ -181,20 +191,20 @@ func TestImportGeminiAppsReimportAfterReorderKeepsExistingSessions(t *testing.T)
 	require.NoError(t, os.WriteFile(path, []byte(geminiAppsImportDocument(first, second)), 0o644))
 
 	d := testDB(t)
-	initial, err := ImportGeminiApps(context.Background(), d, root, nil)
+	initial, err := ImportGeminiApps(t.Context(), d, root, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 2, initial.Imported)
 	initialIDs := geminiAppsSessionIDs(t, d)
 
 	require.NoError(t, os.WriteFile(path, []byte(geminiAppsImportDocument(second, first)), 0o644))
-	reordered, err := ImportGeminiApps(context.Background(), d, root, nil)
+	reordered, err := ImportGeminiApps(t.Context(), d, root, nil)
 	require.NoError(t, err)
 	assert.Zero(t, reordered.Imported)
 	assert.Zero(t, reordered.Updated)
 	assert.Equal(t, 2, reordered.Skipped)
 	assert.Zero(t, reordered.Errors)
 
-	page, err := d.ListSessions(context.Background(), db.SessionFilter{Agent: "gemini-apps"})
+	page, err := d.ListSessions(t.Context(), db.SessionFilter{Agent: "gemini-apps"})
 	require.NoError(t, err)
 	assert.Len(t, page.Sessions, 2)
 	finalIDs := geminiAppsSessionIDs(t, d)
@@ -211,28 +221,28 @@ func TestImportGeminiAppsUnknownZoneDoesNotWriteSession(t *testing.T) {
 		"EDT", "XYZ",
 	)
 	html = strings.ReplaceAll(html,
-		`<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Canvas</p><p>Jan 3, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>canvas</p></div></div>`,
+		`<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Created a canvas<br>Jan 3, 2025, 3:04:05 PM PST<br><p>canvas</p></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>`,
 		"",
 	)
 	html = strings.ReplaceAll(html,
-		`<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Feedback</p><p>Jan 4, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>feedback</p></div></div>`,
+		`<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Gave feedback: Good response<br>Jan 4, 2025, 3:04:05 PM PST<br></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>`,
 		"",
 	)
 	html = strings.ReplaceAll(html,
-		`<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Prompted</p><p>Jan 5, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>second prompt</p><p>second answer</p></div></div>`,
+		`<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Prompted&nbsp;second prompt<br>Jan 5, 2025, 3:04:05 PM PST<br><p>second answer</p></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>`,
 		"",
 	)
 	html = strings.ReplaceAll(html,
-		`<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Unknown</p><p>Jan 6, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>unknown</p></div></div>`,
+		`<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Unknown activity<br>Jan 6, 2025, 3:04:05 PM PST<br><p>unknown</p></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>`,
 		"",
 	)
 	require.NoError(t, os.WriteFile(path, []byte(html), 0o644))
 
 	d := testDB(t)
-	stats, err := ImportGeminiApps(context.Background(), d, root, nil)
-	assert.Error(t, err)
+	stats, err := ImportGeminiApps(t.Context(), d, root, nil)
+	require.Error(t, err)
 	assert.Zero(t, stats.Errors)
-	page, listErr := d.ListSessions(context.Background(), db.SessionFilter{Agent: "gemini-apps"})
+	page, listErr := d.ListSessions(t.Context(), db.SessionFilter{Agent: "gemini-apps"})
 	require.NoError(t, listErr)
 	assert.Empty(t, page.Sessions)
 }
@@ -249,31 +259,31 @@ func TestImportGeminiAppsWholeHourZonePersistsCorrectTimestamp(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte(geminiAppsImportDocument(valid)), 0o644))
 
 	d := testDB(t)
-	stats, err := ImportGeminiApps(context.Background(), d, root, nil)
+	stats, err := ImportGeminiApps(t.Context(), d, root, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, stats.Imported)
 
-	page, err := d.ListSessions(context.Background(), db.SessionFilter{Agent: "gemini-apps"})
+	page, err := d.ListSessions(t.Context(), db.SessionFilter{Agent: "gemini-apps"})
 	require.NoError(t, err)
 	require.Len(t, page.Sessions, 1)
-	stored, err := d.GetSessionFull(context.Background(), page.Sessions[0].ID)
+	stored, err := d.GetSessionFull(t.Context(), page.Sessions[0].ID)
 	require.NoError(t, err)
 	require.NotNil(t, stored.StartedAt)
 	require.NotNil(t, stored.EndedAt)
 	assert.Equal(t, "2025-01-02T07:04:05Z", *stored.StartedAt)
 	assert.Equal(t, *stored.StartedAt, *stored.EndedAt)
-	messages, err := d.GetAllMessages(context.Background(), page.Sessions[0].ID)
+	messages, err := d.GetAllMessages(t.Context(), page.Sessions[0].ID)
 	require.NoError(t, err)
 	require.Len(t, messages, 1)
 	assert.Equal(t, *stored.StartedAt, messages[0].Timestamp)
 
 	require.NoError(t, os.WriteFile(path, []byte(geminiAppsImportDocument(malformed)), 0o644))
-	stats, err = ImportGeminiApps(context.Background(), d, root, nil)
-	assert.Error(t, err)
+	stats, err = ImportGeminiApps(t.Context(), d, root, nil)
+	require.Error(t, err)
 	assert.Zero(t, stats.Imported)
 	assert.Zero(t, stats.Updated)
 	assert.Zero(t, stats.Errors)
-	page, err = d.ListSessions(context.Background(), db.SessionFilter{Agent: "gemini-apps"})
+	page, err = d.ListSessions(t.Context(), db.SessionFilter{Agent: "gemini-apps"})
 	require.NoError(t, err)
 	assert.Len(t, page.Sessions, 1)
 }
@@ -284,63 +294,63 @@ func TestImportGeminiAppsPersistenceGuards(t *testing.T) {
 		path := filepath.Join(root, "activity.html")
 		initial := strings.ReplaceAll(
 			sanitizedGeminiAppsImportHTML,
-			`<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Canvas</p><p>Jan 3, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>canvas</p></div></div>`,
+			`<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Created a canvas<br>Jan 3, 2025, 3:04:05 PM PST<br><p>canvas</p></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>`,
 			"",
 		)
 		initial = strings.ReplaceAll(initial,
-			`<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Feedback</p><p>Jan 4, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>feedback</p></div></div>`,
+			`<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Gave feedback: Good response<br>Jan 4, 2025, 3:04:05 PM PST<br></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>`,
 			"",
 		)
 		initial = strings.ReplaceAll(initial,
-			`<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Prompted</p><p>Jan 5, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>second prompt</p><p>second answer</p></div></div>`,
+			`<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Prompted&nbsp;second prompt<br>Jan 5, 2025, 3:04:05 PM PST<br><p>second answer</p></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>`,
 			"",
 		)
 		initial = strings.ReplaceAll(initial,
-			`<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Unknown</p><p>Jan 6, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>unknown</p></div></div>`,
+			`<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Unknown activity<br>Jan 6, 2025, 3:04:05 PM PST<br><p>unknown</p></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>`,
 			"",
 		)
 		require.NoError(t, os.WriteFile(path, []byte(initial), 0o644))
 		d := testDB(t)
-		require.True(t, d.HasFTS())
+		require.True(t, d.HasFTS(t.Context()))
 		indexing := 0
-		first, err := ImportGeminiApps(context.Background(), d, root, &ImportCallbacks{
+		first, err := ImportGeminiApps(t.Context(), d, root, &ImportCallbacks{
 			OnIndexing: func() { indexing++ },
 		})
 		require.NoError(t, err)
 		assert.Equal(t, 1, first.Imported)
 		assert.Equal(t, 1, indexing)
 
-		page, err := d.ListSessions(context.Background(), db.SessionFilter{Agent: "gemini-apps"})
+		page, err := d.ListSessions(t.Context(), db.SessionFilter{Agent: "gemini-apps"})
 		require.NoError(t, err)
 		require.Len(t, page.Sessions, 1)
 		id := page.Sessions[0].ID
-		stored, err := d.GetSessionFull(context.Background(), id)
+		stored, err := d.GetSessionFull(t.Context(), id)
 		require.NoError(t, err)
 		require.NotNil(t, stored.TranscriptRevision)
 		revision := *stored.TranscriptRevision
 
 		indexing = 0
-		unchanged, err := ImportGeminiApps(context.Background(), d, root, &ImportCallbacks{
+		unchanged, err := ImportGeminiApps(t.Context(), d, root, &ImportCallbacks{
 			OnIndexing: func() { indexing++ },
 		})
 		require.NoError(t, err)
 		assert.Equal(t, 1, unchanged.Skipped)
 		assert.Zero(t, indexing)
-		stored, err = d.GetSessionFull(context.Background(), id)
+		stored, err = d.GetSessionFull(t.Context(), id)
 		require.NoError(t, err)
 		require.NotNil(t, stored.TranscriptRevision)
 		assert.Equal(t, revision, *stored.TranscriptRevision)
 
 		require.NoError(t, os.WriteFile(path, []byte(sanitizedGeminiAppsImportHTML), 0o644))
 		indexing = 0
-		superset, err := ImportGeminiApps(context.Background(), d, root, &ImportCallbacks{
+		superset, err := ImportGeminiApps(t.Context(), d, root, &ImportCallbacks{
 			OnIndexing: func() { indexing++ },
 		})
 		require.NoError(t, err)
 		assert.Equal(t, 1, superset.Imported)
 		assert.Equal(t, 4, superset.Skipped)
 		assert.Equal(t, 1, indexing)
-		stored, err = d.GetSessionFull(context.Background(), id)
+		stored, err = d.GetSessionFull(t.Context(), id)
 		require.NoError(t, err)
 		require.NotNil(t, stored.TranscriptRevision)
 		assert.Equal(t, revision, *stored.TranscriptRevision)
@@ -349,44 +359,104 @@ func TestImportGeminiAppsPersistenceGuards(t *testing.T) {
 	t.Run("excluded sessions stay excluded", func(t *testing.T) {
 		root := t.TempDir()
 		path := filepath.Join(root, "activity.html")
-		fixture := strings.ReplaceAll(
-			sanitizedGeminiAppsImportHTML,
-			`<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Canvas</p><p>Jan 3, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>canvas</p></div></div>`,
-			"",
-		)
-		fixture = strings.ReplaceAll(fixture,
-			`<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Feedback</p><p>Jan 4, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>feedback</p></div></div>`,
-			"",
-		)
-		fixture = strings.ReplaceAll(fixture,
-			`<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Prompted</p><p>Jan 5, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>second prompt</p><p>second answer</p></div></div>`,
-			"",
-		)
-		fixture = strings.ReplaceAll(fixture,
-			`<div class="outer-cell"><div class="header-cell"><h3>Gemini Apps</h3><p>Unknown</p><p>Jan 6, 2025, 3:04:05 PM PST</p></div><div class="content-cell"><p>unknown</p></div></div>`,
-			"",
-		)
+		fixture := geminiAppsSinglePromptHTML()
 		require.NoError(t, os.WriteFile(path, []byte(fixture), 0o644))
 		d := testDB(t)
-		_, err := ImportGeminiApps(context.Background(), d, root, nil)
+		_, err := ImportGeminiApps(t.Context(), d, root, nil)
 		require.NoError(t, err)
-		page, err := d.ListSessions(context.Background(), db.SessionFilter{Agent: "gemini-apps"})
+		page, err := d.ListSessions(t.Context(), db.SessionFilter{Agent: "gemini-apps"})
 		require.NoError(t, err)
 		require.Len(t, page.Sessions, 1)
 		id := page.Sessions[0].ID
-		require.NoError(t, d.DeleteSession(id))
-		assert.True(t, d.IsSessionExcluded(id))
+		require.NoError(t, d.DeleteSession(t.Context(), id))
+		assert.True(t, d.IsSessionExcluded(t.Context(), id))
 
 		indexing := 0
-		stats, err := ImportGeminiApps(context.Background(), d, root, &ImportCallbacks{
+		stats, err := ImportGeminiApps(t.Context(), d, root, &ImportCallbacks{
 			OnIndexing: func() { indexing++ },
 		})
 		require.NoError(t, err)
 		assert.Equal(t, 1, stats.Skipped)
 		assert.Zero(t, stats.Errors)
+		assert.Empty(t, stats.Refusals)
 		assert.Zero(t, indexing)
-		page, err = d.ListSessions(context.Background(), db.SessionFilter{Agent: "gemini-apps"})
+		page, err = d.ListSessions(t.Context(), db.SessionFilter{Agent: "gemini-apps"})
 		require.NoError(t, err)
 		assert.Empty(t, page.Sessions)
 	})
+}
+
+// geminiAppsSinglePromptHTML keeps only the first Prompted record of the sanitized fixture.
+func geminiAppsSinglePromptHTML() string {
+	fixture := strings.ReplaceAll(
+		sanitizedGeminiAppsImportHTML,
+		`<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Created a canvas<br>Jan 3, 2025, 3:04:05 PM PST<br><p>canvas</p></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>`,
+		"",
+	)
+	fixture = strings.ReplaceAll(fixture,
+		`<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Gave feedback: Good response<br>Jan 4, 2025, 3:04:05 PM PST<br></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>`,
+		"",
+	)
+	fixture = strings.ReplaceAll(fixture,
+		`<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Prompted&nbsp;second prompt<br>Jan 5, 2025, 3:04:05 PM PST<br><p>second answer</p></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>`,
+		"",
+	)
+	fixture = strings.ReplaceAll(fixture,
+		`<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid"><div class="header-cell mdl-cell mdl-cell--12-col"><p class="mdl-typography--title">Gemini Apps<br></p></div><div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">Unknown activity<br>Jan 6, 2025, 3:04:05 PM PST<br><p>unknown</p></div><div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption"><b>Products:</b><br>&emsp;Gemini Apps<br></div></div></div>`,
+		"",
+	)
+	return fixture
+}
+
+func TestImportGeminiAppsReportsTrashedSession(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(
+		filepath.Join(root, "activity.html"), []byte(geminiAppsSinglePromptHTML()), 0o644,
+	))
+	d := testDB(t)
+	_, err := ImportGeminiApps(t.Context(), d, root, nil)
+	require.NoError(t, err)
+	page, err := d.ListSessions(t.Context(), db.SessionFilter{Agent: "gemini-apps"})
+	require.NoError(t, err)
+	require.Len(t, page.Sessions, 1)
+	id := page.Sessions[0].ID
+	require.NoError(t, d.SoftDeleteSession(t.Context(), id))
+
+	stats, err := ImportGeminiApps(t.Context(), d, root, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 1, stats.Errors)
+	assert.Equal(t, []ImportRefusal{{SessionID: id, Reason: RefusalTrashed}}, stats.Refusals)
+}
+
+func TestImportGeminiAppsTakeoutFixture(t *testing.T) {
+	fixture, err := os.ReadFile(filepath.Join("..", "parser", "testdata", "gemini-apps", "MyActivity.html"))
+	require.NoError(t, err)
+	root := t.TempDir()
+	activityDir := filepath.Join(root, "Takeout", "My Activity", "Gemini Apps")
+	require.NoError(t, os.MkdirAll(activityDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(activityDir, "MyActivity.html"), fixture, 0o644))
+
+	d := testDB(t)
+	stats, err := ImportGeminiApps(t.Context(), d, root, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 3, stats.Imported)
+	assert.Equal(t, 1, stats.Skipped)
+	assert.Zero(t, stats.Errors)
+
+	page, err := d.ListSessions(t.Context(), db.SessionFilter{Agent: "gemini-apps"})
+	require.NoError(t, err)
+	require.Len(t, page.Sessions, 3)
+	var haiku *db.Session
+	for i := range page.Sessions {
+		if page.Sessions[i].FirstMessage != nil && *page.Sessions[i].FirstMessage == "Write a haiku about rain.\nKeep it short." {
+			haiku = &page.Sessions[i]
+		}
+	}
+	require.NotNil(t, haiku)
+	messages, err := d.GetAllMessages(t.Context(), haiku.ID)
+	require.NoError(t, err)
+	require.Len(t, messages, 2)
+	assert.Equal(t, "user", messages[0].Role)
+	assert.Equal(t, "assistant", messages[1].Role)
+	assert.Equal(t, "Soft rain on the roof\nthe gutters hum their one song\nmorning smells of earth", messages[1].Content)
 }

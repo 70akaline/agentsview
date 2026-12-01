@@ -3,7 +3,7 @@ package export
 import (
 	"crypto/sha256"
 	"encoding/binary"
-	"fmt"
+	"encoding/hex"
 	"net"
 	"net/url"
 	"os"
@@ -153,6 +153,23 @@ func SanitizeGitRemoteForStorage(raw string) string {
 		return ""
 	}
 	return sanitized
+}
+
+// WithRecordedGitRemote applies a repository URL that the session source
+// recorded at session time. The source names no git config remote.
+func WithRecordedGitRemote(
+	obs ProjectIdentityObservation, remote string,
+) ProjectIdentityObservation {
+	remote = SanitizeGitRemoteForStorage(remote)
+	if remote == "" {
+		return obs
+	}
+	obs.GitRemote = remote
+	obs.GitRemoteName = ""
+	obs.RemoteResolution = ProjectResolutionResolved
+	obs.RemoteCandidateCount = 1
+	obs.SourceRecorded = true
+	return obs
 }
 
 func SanitizeStoredProjectIdentityObservation(
@@ -377,7 +394,7 @@ func AggregateIdentityScope(scopes []IdentityScope) IdentityScope {
 }
 
 // LegacySharedStoreIdentityScope provides a deterministic response scope for
-// PostgreSQL and DuckDB stores populated before source archive identities were
+// PostgreSQL and ClickHouse stores populated before source archive identities were
 // published. Shared-store catalog keys are response-scoped selectors, not
 // durable project identities; this fallback prevents unrelated labels from
 // collapsing without scanning or mutating legacy session rows.
@@ -430,7 +447,7 @@ func scopedProjectKey(prefix string, parts ...string) string {
 		_, _ = h.Write(size[:])
 		_, _ = h.Write([]byte(part))
 	}
-	return prefix + ":sha256:" + fmt.Sprintf("%x", h.Sum(nil))
+	return prefix + ":sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
 func projectLabelKey(scope IdentityScope, label string) string {
@@ -633,11 +650,11 @@ func ProjectCatalogIdentity(identity *ProjectIdentity) *ProjectIdentity {
 	if identity == nil {
 		return nil
 	}
-	copy := *identity
-	if copy.Kind == ProjectKindGitRemote {
-		copy.RootKey = ""
+	copied := *identity
+	if copied.Kind == ProjectKindGitRemote {
+		copied.RootKey = ""
 	}
-	return &copy
+	return &copied
 }
 
 func BuildProjectsMapWithScope(
@@ -729,7 +746,7 @@ func BuildProjectsMapWithScope(
 
 func projectIdentityKey(source, normalized string) string {
 	sum := sha256.Sum256([]byte(source + "\n" + normalized))
-	return "sha256:" + fmt.Sprintf("%x", sum)
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 func looksRemotePrefixed(path string) bool {
@@ -753,8 +770,7 @@ func looksWindowsDrivePath(path string) bool {
 }
 
 func splitSCPGitRemote(raw string) (host, repoPath string, ok bool) {
-	if at := strings.LastIndex(raw, "@"); at >= 0 {
-		rest := raw[at+1:]
+	if _, rest, found := strings.CutLast(raw, "@"); found {
 		colon := strings.Index(rest, ":")
 		if colon <= 0 || colon == len(rest)-1 {
 			return "", "", false
@@ -951,6 +967,29 @@ func IsProtectedUserDataPath(goos, home, p string) bool {
 	return false
 }
 
+// mountedVolumesRoot is where macOS mounts removable and network volumes.
+// Reading a file on one makes macOS ask for Removable Volumes or Network
+// Volumes access. A process started by launchd on a machine with nobody at
+// the console blocks in that read indefinitely, because the prompt is never
+// answered.
+const mountedVolumesRoot = "/Volumes"
+
+// IsMountedVolumePath reports whether p lies on a volume mounted under
+// /Volumes on macOS. /Volumes itself is a plain directory on the startup
+// volume and stays unguarded; only /Volumes/<name> and below count. The
+// startup volume's own entry there (a symlink to /) is matched too: telling
+// it apart would need an Lstat, and a session recorded under that spelling
+// only loses Git detail. Comparison is lexical and folds case like
+// IsProtectedUserDataPath.
+func IsMountedVolumePath(goos, p string) bool {
+	if goos != "darwin" || !filepath.IsAbs(p) {
+		return false
+	}
+	cleaned := strings.ToLower(trimDataVolumePrefix(filepath.Clean(p)))
+	prefix := strings.ToLower(mountedVolumesRoot) + string(filepath.Separator)
+	return len(cleaned) > len(prefix) && strings.HasPrefix(cleaned, prefix)
+}
+
 // maxProtectedPathLinkHops bounds symlink resolution in
 // ResolvesIntoProtectedUserDataPath. Hitting the bound treats the path as
 // protected, so a link loop fails toward skipping the probe rather than
@@ -959,7 +998,8 @@ const maxProtectedPathLinkHops = 40
 
 // LocalPathProbeClass classifies whether passive discovery may touch a local
 // path on disk. Safe paths may be probed. Protected paths raise a macOS TCC
-// consent prompt and may only be probed under an explicit user opt-in.
+// consent prompt and may only be probed under an explicit user opt-in; they
+// cover the guarded folders under home and volumes mounted under /Volumes.
 // Automount-namespace paths wake automountd on any stat and must never be
 // probed, opt-in or not — the two unsafe classes exist so callers cannot
 // treat one override as permission for the other.
@@ -1084,7 +1124,12 @@ func resolvePathAvoidingAutomount(
 	return current, true
 }
 
-func protectedUnderAnyHome(goos string, homes []string, p string) bool {
+// consentGatedPath reports whether reading p raises a macOS consent prompt:
+// a protected folder under any of homes, or a volume mounted under /Volumes.
+func consentGatedPath(goos string, homes []string, p string) bool {
+	if IsMountedVolumePath(goos, p) {
+		return true
+	}
 	for _, home := range homes {
 		if IsProtectedUserDataPath(goos, home, p) {
 			return true
@@ -1111,7 +1156,7 @@ func classifyLocalPathProbe(
 	if IsAutomountNamespacePath(goos, cleaned) {
 		return LocalPathProbeAutomountNamespace
 	}
-	if !scanProtected && protectedUnderAnyHome(goos, homes, cleaned) {
+	if !scanProtected && consentGatedPath(goos, homes, cleaned) {
 		return LocalPathProbeProtectedUserData
 	}
 	// Walk raw components in traversal order. current never contains a
@@ -1135,7 +1180,7 @@ func classifyLocalPathProbe(
 		if IsAutomountNamespacePath(goos, next) {
 			return LocalPathProbeAutomountNamespace
 		}
-		if protectedUnderAnyHome(goos, homes, next) {
+		if consentGatedPath(goos, homes, next) {
 			if !scanProtected {
 				return LocalPathProbeProtectedUserData
 			}
@@ -1215,4 +1260,34 @@ func resolveLiveRootPath(cleaned string) (string, bool) {
 		return "", false
 	}
 	return filepath.ToSlash(filepath.Clean(abs)), true
+}
+
+// LocalRepositoryLabel names a repository without a usable remote, so its
+// checkout path never leaves the machine.
+const LocalRepositoryLabel = "Local repository"
+
+// RepositoryTouchReference resolves a touched checkout into a catalog-safe
+// reference: no project key, worktree, or checkout details. A checkout whose
+// remote is missing or ambiguous is labeled LocalRepositoryLabel and keeps an
+// opaque checkout identity, so distinct checkouts stay distinct.
+func RepositoryTouchReference(obs ProjectIdentityObservation, scope IdentityScope) (ProjectReference, bool) {
+	label := SafeProjectDisplayLabel(obs.Project)
+	ref := ResolveProjectReferenceFromObservation(obs, scope)
+	if _, ok := NormalizeGitRemote(obs.GitRemote); !ok || ref.Resolution == ProjectResolutionAmbiguous {
+		label = LocalRepositoryLabel
+		obs.GitRemote = ""
+		obs.RemoteResolution = ProjectResolutionUnknown
+		if obs.RepositoryPath == "" {
+			obs.RepositoryPath = obs.RootPath
+		}
+		local := ResolveProjectReferenceFromObservation(obs, scope)
+		ref.Identity = local.Identity
+		if ref.Resolution != ProjectResolutionAmbiguous {
+			ref.Resolution = local.Resolution
+		}
+	}
+	if ref.Identity == nil || label == "" {
+		return ProjectReference{}, false
+	}
+	return ProjectReference{DisplayLabel: label, Resolution: ref.Resolution, Identity: ProjectCatalogIdentity(ref.Identity)}, true
 }

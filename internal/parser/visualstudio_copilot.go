@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -167,7 +168,7 @@ type vsCopilotTraceValue struct {
 // is recorded against the conversation's virtual path so that each conversation
 // in a shared trace file is tracked independently.
 func parseVisualStudioCopilotConversation(
-	tracePath, conversationID, project, machine string,
+	ctx context.Context, tracePath, conversationID, project, machine string,
 ) (*ParsedSession, []ParsedMessage, error) {
 	conversationID = canonicalVisualStudioCopilotConversationID(conversationID)
 	if conversationID == "" {
@@ -180,7 +181,7 @@ func parseVisualStudioCopilotConversation(
 		return nil, nil, fmt.Errorf("stat %s: %w", tracePath, err)
 	}
 
-	spans, err := visualStudioCopilotConversationSpans(tracePath, conversationID)
+	spans, err := visualStudioCopilotConversationSpans(ctx, tracePath, conversationID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -244,17 +245,17 @@ func buildVisualStudioCopilotConversationFromSpans(
 // the readable subset would overwrite an indexed conversation with a partial
 // transcript, so a transient unreadable sibling must fail the parse instead.
 func visualStudioCopilotConversationSpans(
-	tracePath, conversationID string,
+	ctx context.Context, tracePath, conversationID string,
 ) ([]vsCopilotSpan, error) {
 	own, err := readVisualStudioCopilotConversationTraceSpans(
-		tracePath, conversationID,
+		ctx, tracePath, conversationID,
 	)
 	if err != nil {
 		return nil, err
 	}
 	spans := own
 	siblingSpans, err := visualStudioCopilotSiblingTraceSpans(
-		tracePath, conversationID,
+		ctx, tracePath, conversationID,
 	)
 	if err != nil {
 		return nil, err
@@ -326,7 +327,7 @@ func forEachVisualStudioCopilotTraceSpan(
 			}
 			encoded, marshalErr := json.Marshal(SourceFingerprint{
 				Size: info.Size(), MTimeNS: info.ModTime().UnixNano(),
-				Hash: fmt.Sprintf("%x", hasher.Sum(nil)),
+				Hash: hex.EncodeToString(hasher.Sum(nil)),
 			})
 			if marshalErr != nil {
 				return marshalErr
@@ -385,7 +386,7 @@ func decodeVisualStudioCopilotSpanArray(
 		return err
 	}
 	if open.Kind() != jsontext.KindBeginArray {
-		return fmt.Errorf("spans: expected array")
+		return errors.New("spans: expected array")
 	}
 	var decoderRetained int64
 	defer func() { observeStreamingRetainedBytes(ctx, -decoderRetained) }()
@@ -713,11 +714,11 @@ func visualStudioCopilotSpanConversationID(span jsontext.Value) string {
 }
 
 func readVisualStudioCopilotConversationTraceSpans(
-	path, conversationID string,
+	ctx context.Context, path, conversationID string,
 ) ([]vsCopilotSpan, error) {
 	var spans []vsCopilotSpan
 	err := forEachVisualStudioCopilotTraceSpan(
-		context.Background(), path, func(span vsCopilotSpan) error {
+		ctx, path, func(span vsCopilotSpan) error {
 			prepareVisualStudioCopilotSpan(&span)
 			if sameVisualStudioCopilotConversationID(
 				span.attrMap["gen_ai.conversation.id"], conversationID,
@@ -746,7 +747,7 @@ func prepareVisualStudioCopilotSpan(span *vsCopilotSpan) {
 // appears in the listing, so the next parse succeeds and archive preservation in
 // the sync engine guards the stored transcript.
 func visualStudioCopilotSiblingTraceSpans(
-	path, conversationID string,
+	ctx context.Context, path, conversationID string,
 ) ([]vsCopilotSpan, error) {
 	siblings, err := visualStudioCopilotSiblingTraceFiles(path)
 	if err != nil {
@@ -758,7 +759,7 @@ func visualStudioCopilotSiblingTraceSpans(
 			continue
 		}
 		candidateSpans, err := readVisualStudioCopilotConversationTraceSpans(
-			sibling, conversationID,
+			ctx, sibling, conversationID,
 		)
 		if err != nil {
 			return nil, err
@@ -1274,8 +1275,7 @@ func visualStudioCopilotApplyUsage(
 	if model := visualStudioCopilotTraceModel(span); model != "" {
 		msg.Model = model
 	}
-	usage, contextTokens, outputTokens, hasContext, hasOutput :=
-		visualStudioCopilotTraceUsage(span)
+	usage, contextTokens, outputTokens, hasContext, hasOutput := visualStudioCopilotTraceUsage(span)
 	if len(usage) == 0 {
 		return
 	}
@@ -1359,8 +1359,11 @@ func visualStudioCopilotTraceContent(
 				Timestamp: span.end,
 			})
 		}
-		content := formatVSCodeCopilotToolCalls([]ParsedToolCall{call})
-		return content, []ParsedToolCall{call}
+		// Format the slice that is returned so the rendering recorded on the
+		// call is the text that lands in the message.
+		calls := []ParsedToolCall{call}
+		content := formatVSCodeCopilotToolCalls(calls)
+		return content, calls
 	}
 
 	if strings.HasPrefix(span.Name, "invoke_agent") {

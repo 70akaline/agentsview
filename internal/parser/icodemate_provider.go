@@ -2,7 +2,7 @@ package parser
 
 import (
 	"context"
-	"fmt"
+	"errors"
 )
 
 // Icodemate hosts two storage families under one provider and one agent ID:
@@ -25,6 +25,7 @@ var (
 	_ StreamingDiscoverer               = (*icodemateProvider)(nil)
 	_ ChangedPathRelevanceProvider      = (*icodemateProvider)(nil)
 	_ ReconciliationSourceStateResolver = (*icodemateProvider)(nil)
+	_ ParseSourceSizer                  = (*icodemateProvider)(nil)
 )
 
 type icodemateProviderFactory struct {
@@ -49,7 +50,7 @@ func (f icodemateProviderFactory) NewProvider(cfg ProviderConfig) Provider {
 	opencodeCfg := cfg
 	opencodeCfg.Roots = opencodeRoots
 	provider := &icodemateProvider{
-		opencode: &openCodeFormatProvider{
+		opencode: &SourceSetProvider{
 			sources: newOpenCodeFormatSourceSet(
 				opencodeRoots,
 				openCodeProviderSpecForAgent(AgentIcodemate),
@@ -120,7 +121,7 @@ func splitIcodemateRoots(roots []string) (opencodeRoots, cliRoots []string) {
 
 type icodemateProvider struct {
 	ProviderBase
-	opencode *openCodeFormatProvider
+	opencode *SourceSetProvider
 	cli      *icodemateCLISourceSet
 	// allRoots carries every configured root so reconciliation validates and
 	// walks the full configured scope, not just the OpenCode subset the inner
@@ -222,7 +223,21 @@ func (p *icodemateProvider) Fingerprint(
 	case claudeSource, *claudeSource, MaterializedFileSource:
 		return p.cli.Fingerprint(ctx, source)
 	default:
-		return SourceFingerprint{}, fmt.Errorf("icodemate source path unavailable")
+		return SourceFingerprint{}, errors.New("icodemate source path unavailable")
+	}
+}
+
+func (p *icodemateProvider) ParseSourceSize(
+	ctx context.Context,
+	source SourceRef,
+) (int64, error) {
+	switch source.Opaque.(type) {
+	case openCodeFormatSource, *openCodeFormatSource:
+		return 0, ErrUseDefaultParseSourceSize
+	case claudeSource, *claudeSource, MaterializedFileSource:
+		return p.cli.ParseSourceSize(ctx, source)
+	default:
+		return 0, errors.New("icodemate source path unavailable")
 	}
 }
 
@@ -237,7 +252,7 @@ func (p *icodemateProvider) Parse(
 		req.Machine = firstNonEmptyJSONLString(req.Machine, p.Config.Machine)
 		return p.cli.Parse(ctx, req)
 	default:
-		return ParseOutcome{}, fmt.Errorf("icodemate source path unavailable")
+		return ParseOutcome{}, errors.New("icodemate source path unavailable")
 	}
 }
 
@@ -273,16 +288,16 @@ func (p *icodemateProvider) SourceForReconciliationWithState(
 	)
 }
 
-func (p *icodemateProvider) ReconciliationSourceState(
+func (p *icodemateProvider) ReconciliationSourceState(ctx context.Context,
 	source SourceRef,
 ) (ReconciliationSourceState, bool) {
-	return p.allSources.reconciliationSourceState(source)
+	return p.allSources.ReconciliationSourceState(ctx, source)
 }
 
-func (p *icodemateProvider) ApplyReconciliationSourceState(
+func (p *icodemateProvider) ApplyReconciliationSourceState(ctx context.Context,
 	source *SourceRef, state ReconciliationSourceState,
 ) error {
-	return p.allSources.applyReconciliationSourceState(source, state)
+	return p.allSources.ApplyReconciliationSourceState(ctx, source, state)
 }
 
 // ResolveReconciliationScopes preserves the OpenCode container topology for
@@ -300,6 +315,6 @@ func (p *icodemateProvider) ResolveReconciliationScopes(
 		return ReconciliationScopePlan{}, err
 	}
 	return containerAwareReconciliationScopePlan(
-		p.allRoots, req.Roots, p.allSources.reconciliationContainer,
+		p.allRoots, req.Roots, p.allSources.ReconciliationContainer,
 	), nil
 }

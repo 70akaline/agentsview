@@ -1,5 +1,7 @@
 import katex from "katex";
+// kit-ui-check-ignore: math renderer sanitizes KaTeX HTML for direct math code fences and marked extensions.
 import DOMPurify from "dompurify";
+// kit-ui-check-ignore: math tokenizer extensions target the app's marked instance in markdown.ts.
 import type { TokenizerAndRendererExtension } from "marked";
 
 interface MathToken {
@@ -9,12 +11,19 @@ interface MathToken {
   displayMode: boolean;
 }
 
+const MATH_MACROS: Record<string, string> = {
+  "\\mat": "\\operatorname{mat}",
+  "\\ten": "\\operatorname{ten}",
+  "\\bigtimes": "\\operatorname*{\\times}",
+};
+
 export function renderMath(text: string, displayMode: boolean): string {
   return DOMPurify.sanitize(
     katex.renderToString(text, {
       displayMode,
       throwOnError: false,
       trust: false,
+      macros: { ...MATH_MACROS },
     }),
   );
 }

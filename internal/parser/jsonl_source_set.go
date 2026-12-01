@@ -3,6 +3,7 @@ package parser
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"go.kenn.io/agentsview/internal/ctxio"
 )
 
 // JSONLSource is the in-memory payload JSONLSourceSet stores in SourceRef.
@@ -25,6 +28,9 @@ type JSONLSourceSetOptions struct {
 	// Recursive enables traversal and changed-path classification below each
 	// configured root. When false, only direct child files are sources.
 	Recursive bool
+	// PrepareDiscovery refreshes metadata for one selected configured root
+	// before full or scoped traversal begins.
+	PrepareDiscovery func(context.Context, JSONLDiscoveryPreparation) error
 	// Extensions defaults to .jsonl. Matching is case-sensitive to mirror
 	// legacy parser discovery.
 	Extensions []string
@@ -111,6 +117,14 @@ type JSONLSourceSetOptions struct {
 	// providers describe companions once as transcript->companions and the base
 	// drives watch, freshness, and changed-path mapping from that single hook.
 	CompanionFiles func(transcriptPath string) []string
+	// OptionalCompanion lets unreadable companions contribute a marker.
+	OptionalCompanion func(companionPath string) bool
+	// OptionalCompanionDirectories names companions whose directory entries contribute metadata.
+	OptionalCompanionDirectories []string
+	// RejectSymlinkCompanions makes companion freshness use Lstat and ignore
+	// symlinked companions. The default preserves legacy followed-symlink
+	// behavior for existing JSONL providers.
+	RejectSymlinkCompanions bool
 
 	// CompanionTranscript is the inverse of CompanionFiles: it derives the
 	// owning transcript path from a changed sidecar path so companion events
@@ -121,9 +135,8 @@ type JSONLSourceSetOptions struct {
 // JSONLSourceSet discovers, watches, locates, and fingerprints JSONL-like
 // transcript files. With a ParseFile option it is also a full SourceSet;
 // without one it is a discovery helper that providers compose as a named field
-// and forward the methods they support. Missing or unreadable roots and
-// subdirectories are treated as empty, matching legacy discovery's lenient
-// local-filesystem behavior.
+// and forward the methods they support. Missing paths are absent; inaccessible
+// paths report incomplete discovery with their unexamined filesystem scope.
 type JSONLSourceSet struct {
 	provider   AgentType
 	roots      []string
@@ -169,39 +182,7 @@ func (s JSONLSourceSet) Discover(ctx context.Context) ([]SourceRef, error) {
 func (s JSONLSourceSet) DiscoverEach(
 	ctx context.Context, yield func(SourceRef) error,
 ) error {
-	var incomplete error
-	for _, root := range s.roots {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		info, err := os.Stat(root)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			incomplete = errors.Join(incomplete, incompleteDiscoveryError(
-				s.provider, "stat JSONL root "+root, err,
-			))
-			continue
-		}
-		if !info.IsDir() {
-			err := fmt.Errorf("not a directory")
-			incomplete = errors.Join(incomplete, incompleteDiscoveryError(
-				s.provider, "stat JSONL root "+root, err,
-			))
-			continue
-		}
-		if err := s.discoverDirEach(ctx, root, root, yield); err != nil {
-			if cause, ok := discoveryYieldCause(err); ok {
-				return cause
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			incomplete = errors.Join(incomplete, err)
-		}
-	}
-	return incomplete
+	return s.discoverEach(ctx, func(root string) []string { return []string{root} }, yield)
 }
 
 // WatchPlan returns one watch root for each configured JSONL root. When a
@@ -338,7 +319,7 @@ func (s JSONLSourceSet) SourceForReconciliation(
 	path = filepath.Clean(path)
 	info, err := s.sourcePathInfo(path)
 	if err != nil || !info.Mode().IsRegular() {
-		return SourceRef{}, false, nil
+		return SourceRef{}, false, nil //nolint:nilerr // Unavailable source paths are represented by the found=false outcome.
 	}
 	for _, root := range s.roots {
 		if !s.pathAllowedByRoot(root, path) ||
@@ -433,7 +414,7 @@ func (s JSONLSourceSet) Fingerprint(
 		return SourceFingerprint{}, err
 	}
 	if !ok {
-		return SourceFingerprint{}, fmt.Errorf("jsonl source path unavailable")
+		return SourceFingerprint{}, errors.New("jsonl source path unavailable")
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -455,13 +436,13 @@ func (s JSONLSourceSet) Fingerprint(
 		Device:  device,
 	}
 	if s.options.Hash {
-		hash, err := hashJSONLSourceFile(path)
+		hash, err := hashJSONLSourceFileContext(ctx, path)
 		if err != nil {
 			return SourceFingerprint{}, err
 		}
 		fingerprint.Hash = hash
 	}
-	if err := s.foldCompanionFingerprint(path, &fingerprint); err != nil {
+	if err := s.foldCompanionFingerprint(ctx, path, &fingerprint); err != nil {
 		return SourceFingerprint{}, err
 	}
 	return fingerprint, nil
@@ -473,6 +454,7 @@ func (s JSONLSourceSet) Fingerprint(
 // companion change is reflected in the source's freshness identity. Missing
 // companions are ignored, matching sibling-metadata behavior.
 func (s JSONLSourceSet) foldCompanionFingerprint(
+	ctx context.Context,
 	transcriptPath string,
 	fingerprint *SourceFingerprint,
 ) error {
@@ -495,8 +477,32 @@ func (s JSONLSourceSet) foldCompanionFingerprint(
 		hasher = h
 	}
 	folded := false
+	companionInfo := siblingMetadataFileInfo
+	if s.options.RejectSymlinkCompanions {
+		companionInfo = siblingMetadataFileInfoStrict
+	}
 	for _, companion := range companions {
-		info, err := siblingMetadataFileInfo(companion)
+		optional := s.options.OptionalCompanion != nil && s.options.OptionalCompanion(companion)
+		var info os.FileInfo
+		var err error
+		if optional && !s.options.RejectSymlinkCompanions {
+			info, err = os.Stat(companion)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err == nil && !info.Mode().IsRegular() && !info.IsDir() {
+				err = fmt.Errorf("companion is not a regular file: %s", companion)
+			}
+		} else {
+			info, err = companionInfo(companion)
+		}
+		if err != nil && optional {
+			if hasher != nil {
+				_, _ = fmt.Fprintf(hasher, "companion:%s:unreadable\n", filepath.Base(companion))
+				folded = true
+			}
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -508,16 +514,23 @@ func (s JSONLSourceSet) foldCompanionFingerprint(
 			fingerprint.MTimeNS = mtime
 		}
 		if hasher != nil {
-			if err := addSiblingMetadataFingerprintPart(
-				hasher, "companion", companion, info,
-			); err != nil {
-				return err
+			var err error
+			if optional && info.IsDir() && slices.Contains(s.options.OptionalCompanionDirectories, filepath.Base(companion)) {
+				err = addSiblingMetadataDirectoryFingerprintPart(hasher, "companion", companion)
+			} else {
+				err = addSiblingMetadataFingerprintPart(ctx, hasher, "companion", companion, info)
+			}
+			if err != nil {
+				if !optional {
+					return err
+				}
+				_, _ = fmt.Fprintf(hasher, "companion:%s:unreadable\n", filepath.Base(companion))
 			}
 		}
 		folded = true
 	}
 	if hasher != nil && folded {
-		fingerprint.Hash = fmt.Sprintf("%x", hasher.Sum(nil))
+		fingerprint.Hash = hex.EncodeToString(hasher.Sum(nil))
 	}
 	return nil
 }
@@ -589,10 +602,15 @@ func (s JSONLSourceSet) discoverDirEach(
 	var incomplete error
 	err := streamDirectoryEntries(ctx, dir, func(entry os.DirEntry) error {
 		path := filepath.Join(dir, entry.Name())
+		if (entry.IsDir() || entry.Type()&os.ModeSymlink != 0 && !s.matchesExtension(path)) &&
+			!s.descendPathIncluded(root, path) {
+			return nil
+		}
 		descend, descendErr := s.shouldDescend(entry, dir)
 		if descendErr != nil {
-			incomplete = errors.Join(incomplete, incompleteDiscoveryError(
-				s.provider, "resolve symlinked JSONL directory "+path, descendErr,
+			incomplete = errors.Join(incomplete, incompleteDiscoveryScope(
+				s.provider, DiscoveryScope{Root: root, Path: path, Subtree: true},
+				"resolve symlinked JSONL directory "+path, descendErr,
 			))
 			return nil
 		}
@@ -607,10 +625,13 @@ func (s JSONLSourceSet) discoverDirEach(
 			}
 			return nil
 		}
+		if !s.matchesExtension(path) || !s.pathIncluded(root, path) {
+			return nil
+		}
 		info, err := s.sourceFileInfo(entry, path)
 		if err != nil {
-			incomplete = errors.Join(incomplete, incompleteDiscoveryError(
-				s.provider, "stat JSONL source "+path, err,
+			incomplete = errors.Join(incomplete, incompleteDiscoveryScope(
+				s.provider, DiscoveryScope{Root: root, Path: path}, "stat JSONL source "+path, err,
 			))
 			return nil
 		}
@@ -633,8 +654,9 @@ func (s JSONLSourceSet) discoverDirEach(
 		if _, ok := discoveryYieldCause(err); ok {
 			return err
 		}
-		incomplete = errors.Join(incomplete, incompleteDiscoveryError(
-			s.provider, "read JSONL directory "+dir, err,
+		incomplete = errors.Join(incomplete, incompleteDiscoveryScope(
+			s.provider, DiscoveryScope{Root: root, Path: dir, Subtree: true},
+			"read JSONL directory "+dir, err,
 		))
 	}
 	return incomplete
@@ -677,7 +699,7 @@ func (s JSONLSourceSet) sourceForPath(
 	path = filepath.Clean(path)
 	info, err := s.sourcePathInfo(path)
 	if err != nil || !info.Mode().IsRegular() {
-		return SourceRef{}, false, nil
+		return SourceRef{}, false, nil //nolint:nilerr // Unavailable source paths are represented by the found=false outcome.
 	}
 	for _, root := range s.roots {
 		if !s.pathAllowedByRoot(root, path) {
@@ -757,7 +779,9 @@ func (s JSONLSourceSet) sourceForCompanionPath(
 		// not claim as a companion must not remap to it.
 		if !slices.ContainsFunc(
 			s.options.CompanionFiles(transcript),
-			func(companion string) bool { return samePath(companion, path) },
+			func(companion string) bool {
+				return samePath(companion, path) || (s.options.OptionalCompanion != nil && s.options.OptionalCompanion(companion) && pathWithinDir(path, companion))
+			},
 		) {
 			return SourceRef{}, false, nil
 		}
@@ -1057,10 +1081,6 @@ func firstNonEmptyJSONLString(values ...string) string {
 	return ""
 }
 
-func hashJSONLSourceFile(path string) (string, error) {
-	return hashJSONLSourceFileContext(context.Background(), path)
-}
-
 func hashJSONLSourceFileContext(
 	ctx context.Context, path string,
 ) (string, error) {
@@ -1074,20 +1094,10 @@ func hashJSONLSourceFileContext(
 	defer f.Close()
 
 	h := sha256.New()
-	if _, err := io.Copy(h, checkedContextReader{ctx: ctx, reader: f}); err != nil {
+	n, err := io.Copy(h, ctxio.Reader{Context: ctx, Reader: f})
+	recordContentRead(ctx, n)
+	if err != nil {
 		return "", fmt.Errorf("hash %s: %w", path, err)
 	}
-	return fmt.Sprintf("%x", h.Sum(nil)), nil
-}
-
-type checkedContextReader struct {
-	ctx    context.Context
-	reader io.Reader
-}
-
-func (r checkedContextReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.reader.Read(p)
+	return hex.EncodeToString(h.Sum(nil)), nil
 }

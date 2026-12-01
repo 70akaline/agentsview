@@ -1,9 +1,10 @@
 package db
 
 import (
-	"context"
 	"fmt"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // Pre-change baseline for content-search page fetches. CI's bench-gate
@@ -44,7 +45,7 @@ func seedContentSearchBench(b *testing.B, d *DB) {
 	b.Helper()
 	for i := range benchContentSessions {
 		sessionID := fmt.Sprintf("bench-search-%03d", i)
-		if err := d.UpsertSession(Session{
+		if err := d.UpsertSession(b.Context(), Session{
 			ID: sessionID, Project: "bench", Machine: "local", Agent: "claude",
 			// MessageCount > 0 so buildSessionFilter's base
 			// "message_count > 0" predicate keeps the session; UserMessageCount
@@ -53,11 +54,11 @@ func seedContentSearchBench(b *testing.B, d *DB) {
 			MessageCount:     benchContentMessages,
 			UserMessageCount: 2,
 		}); err != nil {
-			b.Fatalf("seed session %s: %v", sessionID, err)
+			require.NoErrorf(b, err, "seed session %s", sessionID)
 		}
 		msgs := benchContentSearchMessages(sessionID)
-		if err := d.InsertMessages(msgs); err != nil {
-			b.Fatalf("seed messages for %s: %v", sessionID, err)
+		if err := d.InsertMessages(b.Context(), msgs); err != nil {
+			require.NoErrorf(b, err, "seed messages for %s", sessionID)
 		}
 	}
 }
@@ -139,9 +140,10 @@ func BenchmarkSearchContentSubstringPage(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		page, err := d.SearchContent(context.Background(), f)
+		page, err := d.SearchContent(b.Context(), f)
 		if err != nil || len(page.Matches) != 50 {
-			b.Fatalf("search: %v (%d matches, want a full 50-hit page)", err, len(page.Matches))
+			require.NoError(b, err, "search")
+			require.Len(b, page.Matches, 50, "search matches")
 		}
 	}
 }
@@ -153,7 +155,7 @@ func BenchmarkSearchContentSubstringPage(b *testing.B) {
 // derivation shape this benchmark exists to measure.
 func BenchmarkSearchContentFTSPage(b *testing.B) {
 	d := testDB(b)
-	if !d.HasFTS() {
+	if !d.HasFTS(b.Context()) {
 		b.Skip("fts5 not available")
 	}
 	seedContentSearchBench(b, d)
@@ -161,9 +163,113 @@ func BenchmarkSearchContentFTSPage(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		page, err := d.SearchContent(context.Background(), f)
+		page, err := d.SearchContent(b.Context(), f)
 		if err != nil || len(page.Matches) != 50 {
-			b.Fatalf("search: %v (%d matches, want a full 50-hit page)", err, len(page.Matches))
+			require.NoError(b, err, "search")
+			require.Len(b, page.Matches, 50, "search matches")
 		}
+	}
+}
+
+// BenchmarkSearchContentTermsCommonWord searches terms mode for a word that
+// appears in one user message of 800 of 2,000 sessions. Each session holds
+// 30 exchanges of 1-3 KB messages, so most exchange text in the matching
+// sessions does not contain the word.
+func BenchmarkSearchContentTermsCommonWord(b *testing.B) {
+	d := testDB(b)
+	for _, stmt := range []string{
+		`WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i + 1 FROM n WHERE i < 1999)
+		INSERT INTO sessions(id, project, agent, started_at, ended_at, created_at,
+			message_count, user_message_count)
+		SELECT printf('terms-%04d', i), 'project-' || (i % 20), 'claude',
+			strftime('%Y-%m-%dT%H:%M:%SZ', '2026-01-01T00:00:00Z', printf('+%d minutes', i * 240)),
+			strftime('%Y-%m-%dT%H:%M:%SZ', '2026-01-01T01:00:00Z', printf('+%d minutes', i * 240)),
+			strftime('%Y-%m-%dT%H:%M:%SZ', '2026-01-01T00:00:00Z', printf('+%d minutes', i * 240)),
+			60, 30
+		FROM n`,
+		`WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i + 1 FROM n WHERE i < 59)
+		INSERT INTO messages(session_id, ordinal, role, content, content_length, timestamp)
+		SELECT s.id, n.i,
+			CASE WHEN n.i % 2 = 0 THEN 'user' ELSE 'assistant' END,
+			CASE WHEN n.i = 10 AND CAST(substr(s.id, 7) AS INTEGER) % 5 < 2
+				THEN 'please deploy the service ' ELSE 'turn text ' END
+				|| printf('%.*c', 1000 + (n.i * 397) % 2000, 'x'),
+			1000 + (n.i * 397) % 2000,
+			strftime('%Y-%m-%dT%H:%M:%SZ', s.started_at, printf('+%d seconds', n.i * 30))
+		FROM sessions s CROSS JOIN n`,
+		`ANALYZE`,
+	} {
+		_, err := d.getWriter().Exec(b.Context(), stmt)
+		require.NoError(b, err)
+	}
+	f := ContentSearchFilter{Pattern: "deploy", Mode: "terms", Limit: 50}
+	b.ReportAllocs()
+	for b.Loop() {
+		page, err := d.SearchContent(b.Context(), f)
+		require.NoError(b, err)
+		require.Len(b, page.Matches, 50)
+	}
+}
+
+// BenchmarkSearchContentWordsInScope ranks a three-word search inside one of
+// 20 projects. Across 4,000 sessions of 12 messages of about 4 KB, three in
+// four messages hold one or two of the words. One session in five outside the
+// chosen project holds a message with all three, so the archive has many
+// all-words matches, the project has none, and word counts decide its page.
+func BenchmarkSearchContentWordsInScope(b *testing.B) {
+	d := testDB(b)
+	if !d.HasFTS(b.Context()) {
+		b.Skip("fts5 not available")
+	}
+	for _, stmt := range []string{
+		`WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i + 1 FROM n WHERE i < 3999)
+		INSERT INTO sessions(id, project, agent, started_at, ended_at, created_at,
+			message_count, user_message_count)
+		SELECT printf('words-%04d', i), 'project-' || (i % 20), 'claude',
+			strftime('%Y-%m-%dT%H:%M:%SZ', '2026-01-01T00:00:00Z', printf('+%d minutes', i * 60)),
+			strftime('%Y-%m-%dT%H:%M:%SZ', '2026-01-01T00:30:00Z', printf('+%d minutes', i * 60)),
+			strftime('%Y-%m-%dT%H:%M:%SZ', '2026-01-01T00:00:00Z', printf('+%d minutes', i * 60)),
+			12, 6
+		FROM n`,
+		`WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i + 1 FROM n WHERE i < 11)
+		INSERT INTO messages(session_id, ordinal, role, content, content_length, timestamp)
+		SELECT s.id, n.i,
+			CASE WHEN n.i % 2 = 0 THEN 'user' ELSE 'assistant' END,
+			CASE
+				WHEN n.i = 3 AND CAST(substr(s.id, 7) AS INTEGER) % 5 = 1
+					THEN 'the invoice ledger needed rounding fixes'
+				WHEN n.i % 4 = 0 THEN 'checked the invoice totals against the export'
+				WHEN n.i % 4 = 1 THEN 'rounding drift showed up in the ledger again'
+				WHEN n.i % 4 = 2 THEN 'the ledger export finished'
+				ELSE 'turn text about something else'
+			END || printf(' %.*c', 4000, 'x'),
+			4040,
+			strftime('%Y-%m-%dT%H:%M:%SZ', s.started_at, printf('+%d seconds', n.i * 30))
+		FROM sessions s CROSS JOIN n`,
+		`ANALYZE`,
+	} {
+		_, err := d.getWriter().Exec(b.Context(), stmt)
+		require.NoError(b, err)
+	}
+	for _, tc := range []struct {
+		mode    string
+		sources []string
+	}{
+		{"substring", []string{"messages"}},
+		{"fts", []string{"messages"}},
+		{"hybrid", nil},
+	} {
+		b.Run(tc.mode, func(b *testing.B) {
+			f := ContentSearchFilter{
+				Pattern: "invoice rounding ledger", Mode: tc.mode, Sources: tc.sources,
+				Project: "project-0", Limit: 20, KeywordOnly: tc.mode == "hybrid",
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				page, err := d.SearchContent(b.Context(), f)
+				require.NoError(b, err)
+				require.Len(b, page.Matches, 20)
+			}
+		})
 	}
 }

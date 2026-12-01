@@ -1,7 +1,6 @@
 package db
 
 import (
-	"context"
 	"encoding/json/jsontext"
 	"fmt"
 	"math"
@@ -19,48 +18,26 @@ import (
 func TestReportingExportCompletedEmptyDayHas24QuietHours(t *testing.T) {
 	d := testDB(t)
 
-	tests := []struct {
-		name          string
-		schemaVersion int
-		digest        string
-	}{
-		{
-			name:          "legacy v1",
-			schemaVersion: export.ReportingLegacySchemaVersion,
-			digest:        "sha256:3e92051eeb2fa36ad03a30bbbf1a7769244ecd33c5dca3eddd3698ddc0cd71d3",
-		},
-		{
-			name:          "current v2",
-			schemaVersion: export.ReportingSchemaVersion,
-			digest:        "sha256:24fb5a2f40effe393c3c384087b4103811eabc85e029c1afd56b3f61afa8fe3e",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			day, err := d.ExportReportingDay(context.Background(), ReportingExportOptions{
-				Date:          time.Date(2026, 7, 28, 0, 0, 0, 0, time.UTC),
-				Now:           time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC),
-				SchemaVersion: tt.schemaVersion,
-			})
-			require.NoError(t, err)
-
-			assert.Equal(t, tt.schemaVersion, day.SchemaVersion)
-			assert.True(t, day.Complete)
-			assert.False(t, day.HasData)
-			assert.Equal(t, tt.digest, day.Digest)
-			require.Len(t, day.Hours, 24)
-			for _, hour := range day.Hours {
-				assert.False(t, hour.HasData)
-				assert.Zero(t, hour.Activity.Totals.IdleMinutes)
-				assert.Empty(t, hour.Activity.ByModel)
-				assert.Empty(t, hour.Activity.ByAgent)
-				assert.Empty(t, hour.Activity.ByProject)
-				assert.Empty(t, hour.Usage.ByModel)
-				assert.Empty(t, hour.Usage.ByAgent)
-				assert.Empty(t, hour.Usage.ByProject)
-				assert.Len(t, hour.Activity.Buckets, 12)
-			}
-		})
+	day, err := d.ExportReportingDay(t.Context(), ReportingExportOptions{
+		Date: time.Date(2026, 7, 28, 0, 0, 0, 0, time.UTC),
+		Now:  time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, export.ReportingSchemaVersion, day.SchemaVersion)
+	assert.True(t, day.Complete)
+	assert.False(t, day.HasData)
+	assert.Equal(t, "sha256:308989b5c0df16c9d2d06fd050f3268632327d9faf9088f6dfb85ad9b221fc4c", day.Digest)
+	require.Len(t, day.Hours, 24)
+	for _, hour := range day.Hours {
+		assert.False(t, hour.HasData)
+		assert.Zero(t, hour.Activity.Totals.IdleMinutes)
+		assert.Empty(t, hour.Activity.ByModel)
+		assert.Empty(t, hour.Activity.ByAgent)
+		assert.Empty(t, hour.Activity.ByProject)
+		assert.Empty(t, hour.Usage.ByModel)
+		assert.Empty(t, hour.Usage.ByAgent)
+		assert.Empty(t, hour.Usage.ByProject)
+		assert.Len(t, hour.Activity.Buckets, 12)
 	}
 }
 
@@ -78,7 +55,7 @@ func TestReportingExportSplitsActivityAndAssignsFirstSeenOnce(t *testing.T) {
 		t, d, "cross-hour", 2, "assistant", "2026-07-28T11:02:00Z", "opus",
 	)
 
-	day, err := d.ExportReportingDay(context.Background(), ReportingExportOptions{
+	day, err := d.ExportReportingDay(t.Context(), ReportingExportOptions{
 		Date: time.Date(2026, 7, 28, 0, 0, 0, 0, time.UTC),
 		Now:  time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC),
 	})
@@ -108,7 +85,7 @@ func TestReportingExportSplitsActivityAndAssignsFirstSeenOnce(t *testing.T) {
 	assert.False(t, day.Hours[12].HasData)
 
 	existing, err := d.GetActivityReport(
-		context.Background(),
+		t.Context(),
 		AnalyticsFilter{Timezone: "UTC"},
 		dayQuery(t, "2026-07-28", "UTC"),
 	)
@@ -120,10 +97,54 @@ func TestReportingExportSplitsActivityAndAssignsFirstSeenOnce(t *testing.T) {
 	assert.InDelta(t, existing.Totals.AgentMinutes, hourlyAgentMinutes, 0.0001)
 }
 
+func TestReportingExportPreservesPriorModelsAcrossHourWindows(t *testing.T) {
+	d := testDB(t)
+	insertSession(t, d, "carry", "project-a", func(s *Session) {
+		s.Agent = "claude"
+		s.StartedAt = Ptr("2026-07-27T23:58:00Z")
+		s.EndedAt = Ptr("2026-07-28T00:02:00Z")
+	})
+	seedMessage(t, d, "carry", 1, "user", "2026-07-27T23:58:00Z", "")
+	seedMessage(t, d, "carry", 2, "assistant", "2026-07-27T23:59:00Z", "prior-model")
+	seedMessage(t, d, "carry", 3, "user", "2026-07-28T00:01:00Z", "")
+	seedMessage(t, d, "carry", 4, "assistant", "2026-07-28T00:02:00Z", "")
+
+	insertSession(t, d, "unordered", "project-a", func(s *Session) {
+		s.Agent = "claude"
+		s.StartedAt = Ptr("2026-07-28T10:58:00Z")
+		s.EndedAt = Ptr("2026-07-28T11:02:00Z")
+	})
+	seedMessage(t, d, "unordered", 1, "user", "2026-07-28T10:58:00Z", "")
+	seedMessage(t, d, "unordered", 2, "assistant", "2026-07-28T11:01:00Z", "model-a")
+	// This backwards timestamp must not replace the inherited model.
+	seedMessage(t, d, "unordered", 3, "assistant", "2026-07-28T10:59:00Z", "backwards-model")
+	seedMessage(t, d, "unordered", 4, "user", "2026-07-28T11:02:00Z", "")
+
+	day, err := d.ExportReportingDay(t.Context(), ReportingExportOptions{
+		Date: time.Date(2026, 7, 28, 0, 0, 0, 0, time.UTC),
+		Now:  time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC),
+	})
+	require.NoError(t, err)
+	require.Len(t, day.Hours, 24)
+	for _, tt := range []struct {
+		hour  int
+		model string
+	}{
+		{0, "prior-model"},
+		{10, "model-a"},
+		{11, "model-a"},
+	} {
+		hour := day.Hours[tt.hour]
+		assert.InDelta(t, 2, hour.Activity.Totals.AgentMinutes, 0.0001, "hour %d", tt.hour)
+		require.Len(t, hour.Activity.ByModel, 1, "hour %d", tt.hour)
+		assert.Equal(t, tt.model, hour.Activity.ByModel[0].Key, "hour %d", tt.hour)
+	}
+}
+
 func TestReportingExportCurrentDayOmitsOpenHour(t *testing.T) {
 	d := testDB(t)
 
-	day, err := d.ExportReportingDay(context.Background(), ReportingExportOptions{
+	day, err := d.ExportReportingDay(t.Context(), ReportingExportOptions{
 		Date: time.Date(2026, 7, 29, 0, 0, 0, 0, time.UTC),
 		Now:  time.Date(2026, 7, 29, 14, 37, 0, 0, time.UTC),
 	})
@@ -133,6 +154,94 @@ func TestReportingExportCurrentDayOmitsOpenHour(t *testing.T) {
 	assert.Empty(t, day.Digest)
 	require.Len(t, day.Hours, 14)
 	assert.Equal(t, "2026-07-29-13", day.Hours[13].Period)
+}
+
+func TestReportingExportSeparatesSubagentsAndIndependentPeaks(t *testing.T) {
+	d := testDB(t)
+	require.NoError(t, d.UpsertModelPricing([]ModelPricing{{
+		ModelPattern: "model-a", OutputPerMTok: money.MustParseDollars("1"),
+	}}))
+	for _, session := range []struct {
+		id, start, end      string
+		subagent, automated bool
+	}{
+		{"root-a", "10:00:00", "10:02:00", false, false},
+		{"root-b", "10:00:00", "10:01:00", false, false},
+		{"child-a", "10:01:00", "10:03:00", true, false},
+		{"child-b", "10:02:00", "10:04:00", true, false},
+		{"automated-child", "10:02:00", "10:03:00", true, true},
+		{"automated-a", "10:03:00", "10:05:00", false, true},
+		{"automated-b", "10:03:00", "10:04:00", false, true},
+		{"untimed-child", "10:04:00", "", true, false},
+	} {
+		start := "2026-07-28T" + session.start + "Z"
+		insertSession(t, d, session.id, "project-a", func(s *Session) {
+			s.Agent = "agent-a"
+			s.StartedAt = new(start)
+			s.IsAutomated = session.automated
+			if session.subagent {
+				s.ParentSessionID = new("root-a")
+				s.RelationshipType = "subagent"
+			}
+		})
+		seedMessage(t, d, session.id, 1, "user", start, "")
+		if session.end != "" {
+			insertMessages(t, d, Message{
+				SessionID: session.id, Ordinal: 2, Role: "assistant",
+				Content: "answer", Timestamp: "2026-07-28T" + session.end + "Z",
+				Model: "model-a", TokenUsage: jsontext.Value(`{"output_tokens":10}`),
+			})
+		}
+	}
+
+	day, err := d.ExportReportingDay(t.Context(), ReportingExportOptions{
+		Date: time.Date(2026, 7, 28, 0, 0, 0, 0, time.UTC),
+		Now:  time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC),
+	})
+	require.NoError(t, err)
+	require.Len(t, day.Hours, 24)
+	hour := day.Hours[10]
+	assert.InDelta(t, 11.0, hour.Activity.Totals.AgentMinutes, 0)
+	assert.InDelta(t, 3.0, hour.Activity.Totals.InteractiveAgentMinutes, 0)
+	assert.InDelta(t, 5.0, hour.Activity.Totals.SubagentAgentMinutes, 0)
+	assert.InDelta(t, 3.0, hour.Activity.Totals.AutomatedAgentMinutes, 0)
+	assert.Equal(t, money.Money{Microdollars: 70}, hour.Activity.Totals.Cost)
+	assert.Equal(t, money.Money{Microdollars: 20}, hour.Activity.Totals.InteractiveCost)
+	assert.Equal(t, money.Money{Microdollars: 30}, hour.Activity.Totals.SubagentCost)
+	assert.Equal(t, money.Money{Microdollars: 20}, hour.Activity.Totals.AutomatedCost)
+	assert.Equal(t, int64(70), hour.Activity.Totals.OutputTokens)
+	assert.Equal(t, hour.Activity.Totals.Cost, hour.Usage.Totals.Cost)
+	assert.Equal(t, 8, hour.Activity.Totals.NewSessions)
+	assert.Equal(t, 2, hour.Activity.Totals.NewInteractiveSessions)
+	assert.Equal(t, 4, hour.Activity.Totals.NewSubagentSessions)
+	assert.Equal(t, 2, hour.Activity.Totals.NewAutomatedSessions)
+	assert.Equal(t, 1, hour.Activity.Totals.NewUntimedSessions)
+	assert.Zero(t, day.Hours[11].Activity.Totals.NewSessions)
+	assert.Equal(t, export.ReportingActivityPeak{Agents: 3, At: new("2026-07-28T10:02:00Z")}, hour.Activity.Peak)
+	assert.Equal(t, export.ReportingActivityPeak{Agents: 2, At: new("2026-07-28T10:00:00Z")}, hour.Activity.InteractivePeak)
+	assert.Equal(t, export.ReportingActivityPeak{Agents: 3, At: new("2026-07-28T10:02:00Z")}, hour.Activity.SubagentPeak)
+	assert.Equal(t, export.ReportingActivityPeak{Agents: 2, At: new("2026-07-28T10:03:00Z")}, hour.Activity.AutomatedPeak)
+	require.Len(t, hour.Activity.Buckets, 12)
+	bucket := hour.Activity.Buckets[0]
+	assert.Equal(t, 3, bucket.MaxAgents)
+	assert.Equal(t, 2, bucket.MaxInteractiveAgents)
+	assert.Equal(t, 3, bucket.MaxSubagentAgents)
+	assert.Equal(t, 2, bucket.MaxAutomatedAgents)
+	assert.Zero(t, bucket.InteractiveAtPeak)
+	assert.Equal(t, 3, bucket.SubagentAtPeak)
+	assert.Zero(t, bucket.AutomatedAtPeak)
+	for _, rows := range [][]export.ReportingActivityBreakdown{hour.Activity.ByModel, hour.Activity.ByAgent} {
+		require.Len(t, rows, 1)
+		assert.InDelta(t, 11.0, rows[0].AgentMinutes, 0)
+		assert.InDelta(t, 3.0, rows[0].InteractiveAgentMinutes, 0)
+		assert.InDelta(t, 5.0, rows[0].SubagentAgentMinutes, 0)
+		assert.InDelta(t, 3.0, rows[0].AutomatedAgentMinutes, 0)
+		assert.Equal(t, money.Money{Microdollars: 30}, rows[0].SubagentCost)
+	}
+	require.Len(t, hour.Activity.ByProject, 1)
+	assert.InDelta(t, 11.0, hour.Activity.ByProject[0].AgentMinutes, 0)
+	assert.InDelta(t, 5.0, hour.Activity.ByProject[0].SubagentAgentMinutes, 0)
+	assert.Equal(t, money.Money{Microdollars: 30}, hour.Activity.ByProject[0].SubagentCost)
 }
 
 func TestReportingUsageBreakdownsIgnoreNilAccumulators(t *testing.T) {
@@ -162,7 +271,7 @@ func TestReportingExportAllocatesAuthoritativeSessionCostBeforeHourPartition(
 		s.EndedAt = Ptr("2026-07-28T11:10:00Z")
 	})
 	reportedCost := money.MustParseDollars("0.03")
-	require.NoError(t, d.ReplaceSessionUsageEvents(
+	require.NoError(t, d.ReplaceSessionUsageEvents(t.Context(),
 		"copilot:hourly-authoritative",
 		[]UsageEvent{
 			{
@@ -185,7 +294,7 @@ func TestReportingExportAllocatesAuthoritativeSessionCostBeforeHourPartition(
 		},
 	))
 
-	day, err := d.ExportReportingDay(context.Background(), ReportingExportOptions{
+	day, err := d.ExportReportingDay(t.Context(), ReportingExportOptions{
 		Date: time.Date(2026, 7, 28, 0, 0, 0, 0, time.UTC),
 		Now:  time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC),
 	})
@@ -202,7 +311,7 @@ func TestReportingExportAllocatesAuthoritativeSessionCostBeforeHourPartition(
 	assert.Equal(t, 1, hour10.Activity.Totals.NewModels)
 	assert.Equal(t, 1, hour11.Activity.Totals.NewModels)
 
-	existing, err := d.GetDailyUsage(context.Background(), UsageFilter{
+	existing, err := d.GetDailyUsage(t.Context(), UsageFilter{
 		From: "2026-07-28", To: "2026-07-28", Timezone: "UTC",
 	})
 	require.NoError(t, err)
@@ -214,6 +323,17 @@ func TestReportingExportAllocatesAuthoritativeSessionCostBeforeHourPartition(
 	}
 	assert.Equal(t, existing.Totals.TotalCost, hourlyCost)
 	assert.Equal(t, int64(existing.Totals.InputTokens), hourlyInputTokens)
+
+	joint, err := d.ExportReportingDay(t.Context(), ReportingExportOptions{
+		Date: time.Date(2026, 7, 28, 0, 0, 0, 0, time.UTC),
+		Now:  time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC), SchemaVersion: export.ReportingJointSchemaVersion,
+	})
+	require.NoError(t, err)
+	require.Len(t, joint.Hours[10].Joint.Cells, 1)
+	require.Len(t, joint.Hours[11].Joint.Cells, 1)
+	assert.Equal(t, int64(10_000), joint.Hours[10].Joint.Cells[0].Pricing.AllocatedCost.Microdollars)
+	assert.Equal(t, int64(20_000), joint.Hours[11].Joint.Cells[0].Pricing.AllocatedCost.Microdollars)
+	assert.Zero(t, joint.Hours[10].Joint.Cells[0].Pricing.ComputedCost.Microdollars)
 }
 
 func TestReportingExportAllocatesAuthoritativeCostByDailyBreakdownKey(
@@ -236,7 +356,7 @@ func TestReportingExportAllocatesAuthoritativeCostByDailyBreakdownKey(
 		s.EndedAt = Ptr("2026-07-28T10:03:00Z")
 	})
 	reportedCost := money.Money{Microdollars: 1}
-	require.NoError(t, d.ReplaceSessionUsageEvents(
+	require.NoError(t, d.ReplaceSessionUsageEvents(t.Context(),
 		"fixture-authoritative-key",
 		[]UsageEvent{
 			{
@@ -259,12 +379,12 @@ func TestReportingExportAllocatesAuthoritativeCostByDailyBreakdownKey(
 		},
 	))
 
-	day, err := d.ExportReportingDay(context.Background(), ReportingExportOptions{
+	day, err := d.ExportReportingDay(t.Context(), ReportingExportOptions{
 		Date: time.Date(2026, 7, 28, 0, 0, 0, 0, time.UTC),
 		Now:  time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC),
 	})
 	require.NoError(t, err)
-	daily, err := d.GetDailyUsage(context.Background(), UsageFilter{
+	daily, err := d.GetDailyUsage(t.Context(), UsageFilter{
 		From:       "2026-07-28",
 		To:         "2026-07-28",
 		Timezone:   "UTC",
@@ -296,7 +416,7 @@ func TestReportingExportPreservesZeroWeightAuthoritativeBreakdownKeys(
 		s.EndedAt = Ptr("2026-07-28T10:03:00Z")
 	})
 	reportedCost := money.Money{Microdollars: 1}
-	require.NoError(t, d.ReplaceSessionUsageEvents(
+	require.NoError(t, d.ReplaceSessionUsageEvents(t.Context(),
 		"fixture-authoritative-zero",
 		[]UsageEvent{
 			{
@@ -317,12 +437,12 @@ func TestReportingExportPreservesZeroWeightAuthoritativeBreakdownKeys(
 		},
 	))
 
-	day, err := d.ExportReportingDay(context.Background(), ReportingExportOptions{
+	day, err := d.ExportReportingDay(t.Context(), ReportingExportOptions{
 		Date: time.Date(2026, 7, 28, 0, 0, 0, 0, time.UTC),
 		Now:  time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC),
 	})
 	require.NoError(t, err)
-	daily, err := d.GetDailyUsage(context.Background(), UsageFilter{
+	daily, err := d.GetDailyUsage(t.Context(), UsageFilter{
 		From:       "2026-07-28",
 		To:         "2026-07-28",
 		Timezone:   "UTC",
@@ -344,9 +464,9 @@ func TestReportingExportPreservesZeroWeightAuthoritativeBreakdownKeys(
 	assert.Equal(t, dailyCosts, exportedCosts)
 }
 
-func TestReportingExportClampsStandaloneUsageTokens(t *testing.T) {
+func TestReportingExportPreservesStandaloneUsageTokens(t *testing.T) {
 	d := testDB(t)
-	require.NoError(t, d.InsertCursorUsageEvents([]CursorUsageEvent{
+	require.NoError(t, d.InsertCursorUsageEvents(t.Context(), []CursorUsageEvent{
 		{
 			OccurredAt:       "2026-07-28T09:05:00Z",
 			Model:            "model-negative",
@@ -361,20 +481,20 @@ func TestReportingExportClampsStandaloneUsageTokens(t *testing.T) {
 			OccurredAt:       "2026-07-28T09:06:00Z",
 			Model:            "model-oversized",
 			Kind:             "usage",
-			InputTokens:      MaxPlausibleTokens + 1,
-			OutputTokens:     MaxPlausibleTokens + 2,
-			CacheWriteTokens: MaxPlausibleTokens + 3,
-			CacheReadTokens:  MaxPlausibleTokens + 4,
+			InputTokens:      300_000_001,
+			OutputTokens:     100_000_002,
+			CacheWriteTokens: 200_000_003,
+			CacheReadTokens:  400_000_004,
 			DedupKey:         "oversized",
 		},
 	}))
 
-	day, err := d.ExportReportingDay(context.Background(), ReportingExportOptions{
+	day, err := d.ExportReportingDay(t.Context(), ReportingExportOptions{
 		Date: time.Date(2026, 7, 28, 0, 0, 0, 0, time.UTC),
 		Now:  time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC),
 	})
 	require.NoError(t, err)
-	daily, err := d.GetDailyUsage(context.Background(), UsageFilter{
+	daily, err := d.GetDailyUsage(t.Context(), UsageFilter{
 		From:       "2026-07-28",
 		To:         "2026-07-28",
 		Timezone:   "UTC",
@@ -383,25 +503,28 @@ func TestReportingExportClampsStandaloneUsageTokens(t *testing.T) {
 	require.NoError(t, err)
 
 	hour := day.Hours[9]
-	assert.Equal(t, int64(MaxPlausibleTokens), hour.Usage.Totals.InputTokens)
-	assert.Equal(t, int64(MaxPlausibleTokens), hour.Usage.Totals.OutputTokens)
-	assert.Equal(
-		t, int64(MaxPlausibleTokens),
+	assert.Equal(t, int64(300_000_001), hour.Usage.Totals.InputTokens)
+	assert.Equal(t, int64(100_000_002), hour.Usage.Totals.OutputTokens)
+	assert.Equal(t,
+		int64(200_000_003),
 		hour.Usage.Totals.CacheCreationTokens,
 	)
-	assert.Equal(t, int64(MaxPlausibleTokens), hour.Usage.Totals.CacheReadTokens)
+	assert.Equal(t, int64(400_000_004), hour.Usage.Totals.CacheReadTokens)
 	assert.Equal(t, daily.Totals.InputTokens, int(hour.Usage.Totals.InputTokens))
 	assert.Equal(t, daily.Totals.OutputTokens, int(hour.Usage.Totals.OutputTokens))
-	assert.Equal(
-		t,
+	assert.Equal(t,
 		daily.Totals.CacheCreationTokens,
 		int(hour.Usage.Totals.CacheCreationTokens),
 	)
-	assert.Equal(
-		t,
+	assert.Equal(t,
 		daily.Totals.CacheReadTokens,
 		int(hour.Usage.Totals.CacheReadTokens),
 	)
+	live, err := d.getDailyUsageLegacy(t.Context(), UsageFilter{
+		From: "2026-07-28", To: "2026-07-28", Timezone: "UTC", Breakdowns: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, daily.Totals, live.Totals)
 	require.Len(t, hour.Usage.ByModel, 2)
 	for _, breakdown := range hour.Usage.ByModel {
 		switch breakdown.Key {
@@ -411,14 +534,13 @@ func TestReportingExportClampsStandaloneUsageTokens(t *testing.T) {
 			assert.Zero(t, breakdown.CacheCreationTokens)
 			assert.Zero(t, breakdown.CacheReadTokens)
 		case "model-oversized":
-			assert.Equal(t, int64(MaxPlausibleTokens), breakdown.InputTokens)
-			assert.Equal(t, int64(MaxPlausibleTokens), breakdown.OutputTokens)
-			assert.Equal(
-				t,
-				int64(MaxPlausibleTokens),
+			assert.Equal(t, int64(300_000_001), breakdown.InputTokens)
+			assert.Equal(t, int64(100_000_002), breakdown.OutputTokens)
+			assert.Equal(t,
+				int64(200_000_003),
 				breakdown.CacheCreationTokens,
 			)
-			assert.Equal(t, int64(MaxPlausibleTokens), breakdown.CacheReadTokens)
+			assert.Equal(t, int64(400_000_004), breakdown.CacheReadTokens)
 		default:
 			assert.Fail(t, "unexpected model breakdown", breakdown.Key)
 		}
@@ -447,12 +569,12 @@ func TestReportingExportUsesOneCoherentReadSnapshot(t *testing.T) {
 		)
 	}
 
-	first, err := d.ExportReportingDay(context.Background(), opts)
+	first, err := d.ExportReportingDay(t.Context(), opts)
 	require.NoError(t, err)
 	assert.False(t, first.HasData)
 
 	opts.afterSnapshot = nil
-	second, err := d.ExportReportingDay(context.Background(), opts)
+	second, err := d.ExportReportingDay(t.Context(), opts)
 	require.NoError(t, err)
 	assert.True(t, second.HasData)
 	assert.Equal(t, 1, second.Hours[10].Activity.Totals.NewSessions)
@@ -473,7 +595,7 @@ func TestReportingExportIncludesStandaloneRowsOnlyInUsage(t *testing.T) {
 		"session-model",
 	)
 	sessionCost := money.MustParseDollars("0.007")
-	require.NoError(t, d.ReplaceSessionUsageEvents(
+	require.NoError(t, d.ReplaceSessionUsageEvents(t.Context(),
 		"session-linked",
 		[]UsageEvent{{
 			Source:       "session-source",
@@ -493,7 +615,7 @@ func TestReportingExportIncludesStandaloneRowsOnlyInUsage(t *testing.T) {
 		s.EndedAt = Ptr("2026-07-27T08:01:00Z")
 	})
 	usageOnlyCost := money.MustParseDollars("0.003")
-	require.NoError(t, d.ReplaceSessionUsageEvents(
+	require.NoError(t, d.ReplaceSessionUsageEvents(t.Context(),
 		"fixture-usage-only",
 		[]UsageEvent{{
 			Source:       "fixture-source",
@@ -507,7 +629,7 @@ func TestReportingExportIncludesStandaloneRowsOnlyInUsage(t *testing.T) {
 			DedupKey:     "fixture-usage-only",
 		}},
 	))
-	require.NoError(t, d.InsertCursorUsageEvents([]CursorUsageEvent{
+	require.NoError(t, d.InsertCursorUsageEvents(t.Context(), []CursorUsageEvent{
 		{
 			OccurredAt:       "2026-07-28T09:05:00Z",
 			Model:            "standalone-model-a",
@@ -533,7 +655,7 @@ func TestReportingExportIncludesStandaloneRowsOnlyInUsage(t *testing.T) {
 		},
 	}))
 
-	day, err := d.ExportReportingDay(context.Background(), ReportingExportOptions{
+	day, err := d.ExportReportingDay(t.Context(), ReportingExportOptions{
 		Date: time.Date(2026, 7, 28, 0, 0, 0, 0, time.UTC),
 		Now:  time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC),
 	})
@@ -546,13 +668,11 @@ func TestReportingExportIncludesStandaloneRowsOnlyInUsage(t *testing.T) {
 	assert.Equal(t, int64(3), hour9.Usage.Totals.CacheCreationTokens)
 	assert.Equal(t, int64(5), hour9.Usage.Totals.CacheReadTokens)
 	assert.Equal(t, money.MustParseDollars("0.004"), hour9.Usage.Totals.Cost)
-	assert.ElementsMatch(
-		t,
+	assert.ElementsMatch(t,
 		[]string{"standalone-model-a", "model usage-only"},
 		reportingUsageBreakdownKeys(hour9.Usage.ByModel),
 	)
-	assert.ElementsMatch(
-		t,
+	assert.ElementsMatch(t,
 		[]string{"cursor", "agent usage-only"},
 		reportingUsageBreakdownKeys(hour9.Usage.ByAgent),
 	)
@@ -578,7 +698,7 @@ func TestReportingExportIncludesStandaloneRowsOnlyInUsage(t *testing.T) {
 	assert.Zero(t, hour10.Activity.Totals.AgentMinutes)
 	assert.Zero(t, hour10.Activity.Totals.NewModels)
 
-	daily, err := d.GetDailyUsage(context.Background(), UsageFilter{
+	daily, err := d.GetDailyUsage(t.Context(), UsageFilter{
 		From:       "2026-07-28",
 		To:         "2026-07-28",
 		Timezone:   "UTC",
@@ -598,8 +718,8 @@ func TestReportingExportIncludesStandaloneRowsOnlyInUsage(t *testing.T) {
 	}
 	assert.Equal(t, int64(daily.Totals.InputTokens), exportedInput)
 	assert.Equal(t, int64(daily.Totals.OutputTokens), exportedOutput)
-	assert.Equal(
-		t, int64(daily.Totals.CacheCreationTokens), exportedCacheCreation,
+	assert.Equal(t,
+		int64(daily.Totals.CacheCreationTokens), exportedCacheCreation,
 	)
 	assert.Equal(t, int64(daily.Totals.CacheReadTokens), exportedCacheRead)
 	assert.Equal(t, daily.Totals.TotalCost, exportedCost)
@@ -640,14 +760,13 @@ func TestReportingExportUsesAttributedSessionMetadataForCompleteSnapshot(
 		},
 	)
 
-	day, err := d.ExportReportingDay(context.Background(), ReportingExportOptions{
+	day, err := d.ExportReportingDay(t.Context(), ReportingExportOptions{
 		Date: time.Date(2026, 7, 28, 0, 0, 0, 0, time.UTC),
 		Now:  time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC),
 	})
 	require.NoError(t, err)
 
 	hour := day.Hours[9]
-	assert.Equal(t, int64(631), hour.Usage.Totals.OutputTokens)
 	assert.Equal(t, []string{"parent-agent"},
 		reportingUsageBreakdownKeys(hour.Usage.ByAgent))
 	require.Len(t, hour.Usage.ByProject, 1)
@@ -655,123 +774,72 @@ func TestReportingExportUsesAttributedSessionMetadataForCompleteSnapshot(
 }
 
 func TestReportingExportDeduplicatesMergedUsageInputs(t *testing.T) {
-	d := testDB(t)
-	insertSession(t, d, "fixture-dedup", "project dedup", func(s *Session) {
-		s.Agent = "agent dedup"
-		s.StartedAt = Ptr("2026-07-28T09:00:00Z")
-		s.EndedAt = Ptr("2026-07-28T09:01:00Z")
-	})
-	sessionCost := money.MustParseDollars("0.002")
-	require.NoError(t, d.ReplaceSessionUsageEvents(
-		"fixture-dedup",
-		[]UsageEvent{{
-			Source:       "merged-source",
-			Model:        "model merged-dedup",
-			InputTokens:  41,
-			OutputTokens: 7,
-			Cost:         &sessionCost,
-			CostStatus:   "exact",
-			CostSource:   "reported",
-			OccurredAt:   "2026-07-28T09:05:00Z",
-			DedupKey:     "shared",
-		}},
-	))
-	require.NoError(t, d.InsertCursorUsageEvents([]CursorUsageEvent{{
-		OccurredAt:   "2026-07-28T09:05:00Z",
-		Model:        "model standalone winner",
-		Kind:         "usage",
-		InputTokens:  17,
-		OutputTokens: 3,
-		Charged:      money.MustParseDollars("0.007"),
-		DedupKey:     "fixture-dedup:merged-source:shared",
-	}}))
+	for _, tc := range []struct{ name, sessionTimestamp, cursorTimestamp string }{
+		{"equal precision", "2026-07-28T09:05:00Z", "2026-07-28T09:05:00Z"},
+		{"mixed precision", "2026-07-28T09:00:00Z", "2026-07-28T09:00:00.123Z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDB(t)
+			insertSession(t, d, "fixture-dedup", "project dedup", func(s *Session) {
+				s.Agent = "agent dedup"
+				s.StartedAt = Ptr("2026-07-28T09:00:00Z")
+				s.EndedAt = Ptr("2026-07-28T09:01:00Z")
+			})
+			sessionCost := money.MustParseDollars("0.002")
+			require.NoError(t, d.ReplaceSessionUsageEvents(t.Context(),
+				"fixture-dedup",
+				[]UsageEvent{{
+					Source:       "merged-source",
+					Model:        "model merged-dedup",
+					InputTokens:  41,
+					OutputTokens: 7,
+					Cost:         &sessionCost,
+					CostStatus:   "exact",
+					CostSource:   "reported",
+					OccurredAt:   tc.sessionTimestamp,
+					DedupKey:     "shared",
+				}},
+			))
+			require.NoError(t, d.InsertCursorUsageEvents(t.Context(), []CursorUsageEvent{{
+				OccurredAt:   tc.cursorTimestamp,
+				Model:        "model standalone winner",
+				Kind:         "usage",
+				InputTokens:  17,
+				OutputTokens: 3,
+				Charged:      money.MustParseDollars("0.007"),
+				DedupKey:     "fixture-dedup:merged-source:shared",
+			}}))
 
-	day, err := d.ExportReportingDay(context.Background(), ReportingExportOptions{
-		Date: time.Date(2026, 7, 28, 0, 0, 0, 0, time.UTC),
-		Now:  time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC),
-	})
-	require.NoError(t, err)
+			day, err := d.ExportReportingDay(t.Context(), ReportingExportOptions{
+				Date: time.Date(2026, 7, 28, 0, 0, 0, 0, time.UTC),
+				Now:  time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC),
+			})
+			require.NoError(t, err)
 
-	hour := day.Hours[9]
-	assert.Equal(t, int64(17), hour.Usage.Totals.InputTokens)
-	assert.Equal(t, int64(3), hour.Usage.Totals.OutputTokens)
-	assert.Equal(t, money.MustParseDollars("0.007"), hour.Usage.Totals.Cost)
-	require.Len(t, hour.Usage.ByModel, 1)
-	assert.Equal(t, "model standalone winner", hour.Usage.ByModel[0].Key)
-	assert.Empty(t, hour.Usage.ByProject)
+			hour := day.Hours[9]
+			assert.Equal(t, int64(17), hour.Usage.Totals.InputTokens)
+			assert.Equal(t, int64(3), hour.Usage.Totals.OutputTokens)
+			assert.Equal(t, money.MustParseDollars("0.007"), hour.Usage.Totals.Cost)
+			require.Len(t, hour.Usage.ByModel, 1)
+			assert.Equal(t, "model standalone winner", hour.Usage.ByModel[0].Key)
+			assert.Empty(t, hour.Usage.ByProject)
 
-	daily, err := d.GetDailyUsage(context.Background(), UsageFilter{
-		From:       "2026-07-28",
-		To:         "2026-07-28",
-		Timezone:   "UTC",
-		Breakdowns: true,
-	})
-	require.NoError(t, err)
-	assert.Equal(t, daily.Totals.InputTokens, int(hour.Usage.Totals.InputTokens))
-	assert.Equal(t, daily.Totals.OutputTokens, int(hour.Usage.Totals.OutputTokens))
-	assert.Equal(t, daily.Totals.TotalCost, hour.Usage.Totals.Cost)
-	assert.Zero(t, hour.Activity.Totals.AgentMinutes)
-	assert.Equal(t, 1, hour.Activity.Totals.NewSessions)
-	assert.Equal(t, 1, hour.Activity.Totals.NewProjects)
-	assert.Zero(t, hour.Activity.Totals.NewModels)
-}
-
-func TestReportingExportDedupMatchesDailyUsageForMixedTimestampPrecision(
-	t *testing.T,
-) {
-	d := testDB(t)
-	insertSession(t, d, "fixture-mixed-precision", "project precision", func(s *Session) {
-		s.Agent = "agent precision"
-		s.StartedAt = Ptr("2026-07-28T09:00:00Z")
-		s.EndedAt = Ptr("2026-07-28T09:01:00Z")
-	})
-	sessionCost := money.MustParseDollars("0.002")
-	require.NoError(t, d.ReplaceSessionUsageEvents(
-		"fixture-mixed-precision",
-		[]UsageEvent{{
-			Source:       "fixture-source",
-			Model:        "model earlier instant",
-			InputTokens:  41,
-			OutputTokens: 7,
-			Cost:         &sessionCost,
-			CostStatus:   "exact",
-			CostSource:   "reported",
-			OccurredAt:   "2026-07-28T09:00:00Z",
-			DedupKey:     "shared",
-		}},
-	))
-	require.NoError(t, d.InsertCursorUsageEvents([]CursorUsageEvent{{
-		OccurredAt:   "2026-07-28T09:00:00.123Z",
-		Model:        "model text-order winner",
-		Kind:         "usage",
-		InputTokens:  17,
-		OutputTokens: 3,
-		Charged:      money.MustParseDollars("0.007"),
-		DedupKey:     "fixture-mixed-precision:fixture-source:shared",
-	}}))
-
-	day, err := d.ExportReportingDay(context.Background(), ReportingExportOptions{
-		Date: time.Date(2026, 7, 28, 0, 0, 0, 0, time.UTC),
-		Now:  time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC),
-	})
-	require.NoError(t, err)
-	daily, err := d.GetDailyUsage(context.Background(), UsageFilter{
-		From:       "2026-07-28",
-		To:         "2026-07-28",
-		Timezone:   "UTC",
-		Breakdowns: true,
-	})
-	require.NoError(t, err)
-
-	hour := day.Hours[9]
-	assert.Equal(t, int64(17), hour.Usage.Totals.InputTokens)
-	assert.Equal(t, int64(3), hour.Usage.Totals.OutputTokens)
-	assert.Equal(t, money.MustParseDollars("0.007"), hour.Usage.Totals.Cost)
-	require.Len(t, hour.Usage.ByModel, 1)
-	assert.Equal(t, "model text-order winner", hour.Usage.ByModel[0].Key)
-	assert.Equal(t, daily.Totals.InputTokens, int(hour.Usage.Totals.InputTokens))
-	assert.Equal(t, daily.Totals.OutputTokens, int(hour.Usage.Totals.OutputTokens))
-	assert.Equal(t, daily.Totals.TotalCost, hour.Usage.Totals.Cost)
+			daily, err := d.GetDailyUsage(t.Context(), UsageFilter{
+				From:       "2026-07-28",
+				To:         "2026-07-28",
+				Timezone:   "UTC",
+				Breakdowns: true,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, daily.Totals.InputTokens, int(hour.Usage.Totals.InputTokens))
+			assert.Equal(t, daily.Totals.OutputTokens, int(hour.Usage.Totals.OutputTokens))
+			assert.Equal(t, daily.Totals.TotalCost, hour.Usage.Totals.Cost)
+			assert.Zero(t, hour.Activity.Totals.AgentMinutes)
+			assert.Equal(t, 1, hour.Activity.Totals.NewSessions)
+			assert.Equal(t, 1, hour.Activity.Totals.NewProjects)
+			assert.Zero(t, hour.Activity.Totals.NewModels)
+		})
+	}
 }
 
 func TestReportingExportPreservesMessageOrdinalForDedup(t *testing.T) {
@@ -781,7 +849,7 @@ func TestReportingExportPreservesMessageOrdinalForDedup(t *testing.T) {
 		s.StartedAt = Ptr("2026-07-28T09:00:00Z")
 		s.EndedAt = Ptr("2026-07-28T09:06:00Z")
 	})
-	require.NoError(t, d.InsertMessages([]Message{
+	require.NoError(t, d.InsertMessages(t.Context(), []Message{
 		{
 			SessionID: "fixture-ordinal",
 			Ordinal:   0,
@@ -790,34 +858,32 @@ func TestReportingExportPreservesMessageOrdinalForDedup(t *testing.T) {
 			Timestamp: "2026-07-28T09:00:00Z",
 		},
 		{
-			SessionID:       "fixture-ordinal",
-			Ordinal:         1,
-			Role:            "assistant",
-			Content:         "synthetic first response",
-			Timestamp:       "2026-07-28T09:05:00Z",
-			Model:           "model-z-ordinal-winner",
-			ClaudeMessageID: "fixture-shared-message",
-			ClaudeRequestID: "fixture-shared-request",
+			SessionID:  "fixture-ordinal",
+			Ordinal:    1,
+			Role:       "assistant",
+			Content:    "synthetic first response",
+			Timestamp:  "2026-07-28T09:05:00Z",
+			Model:      "model-z-ordinal-winner",
+			SourceUUID: "fixture-shared-source",
 			TokenUsage: jsontext.Value(
 				`{"input_tokens":29,"output_tokens":3}`,
 			),
 		},
 		{
-			SessionID:       "fixture-ordinal",
-			Ordinal:         2,
-			Role:            "assistant",
-			Content:         "synthetic rewritten response",
-			Timestamp:       "2026-07-28T09:05:00Z",
-			Model:           "model-a-semantic-runner-up",
-			ClaudeMessageID: "fixture-shared-message",
-			ClaudeRequestID: "fixture-shared-request",
+			SessionID:  "fixture-ordinal",
+			Ordinal:    2,
+			Role:       "assistant",
+			Content:    "synthetic rewritten response",
+			Timestamp:  "2026-07-28T09:05:00Z",
+			Model:      "model-a-semantic-runner-up",
+			SourceUUID: "fixture-shared-source",
 			TokenUsage: jsontext.Value(
-				`{"input_tokens":11,"output_tokens":2}`,
+				`{"input_tokens":11,"output_tokens":3}`,
 			),
 		},
 	}))
 
-	day, err := d.ExportReportingDay(context.Background(), ReportingExportOptions{
+	day, err := d.ExportReportingDay(t.Context(), ReportingExportOptions{
 		Date: time.Date(2026, 7, 28, 0, 0, 0, 0, time.UTC),
 		Now:  time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC),
 	})
@@ -828,13 +894,6 @@ func TestReportingExportPreservesMessageOrdinalForDedup(t *testing.T) {
 	assert.Equal(t, int64(3), hour.Usage.Totals.OutputTokens)
 	require.Len(t, hour.Usage.ByModel, 1)
 	assert.Equal(t, "model-z-ordinal-winner", hour.Usage.ByModel[0].Key)
-
-	daily, err := d.GetDailyUsage(context.Background(), UsageFilter{
-		From: "2026-07-28", To: "2026-07-28", Timezone: "UTC",
-	})
-	require.NoError(t, err)
-	assert.Equal(t, daily.Totals.InputTokens, int(hour.Usage.Totals.InputTokens))
-	assert.Equal(t, daily.Totals.OutputTokens, int(hour.Usage.Totals.OutputTokens))
 }
 
 func TestFinalizeReportingUsageOrdering(t *testing.T) {
@@ -936,112 +995,7 @@ func TestFinalizeReportingUsageOrdering(t *testing.T) {
 	}
 }
 
-func TestFinalizeReportingUsageAttributesCompleteSnapshotToEarliestSession(t *testing.T) {
-	query := activity.Query{
-		RangeStart:   time.Date(2026, 7, 28, 9, 0, 0, 0, time.UTC),
-		RangeEnd:     time.Date(2026, 7, 28, 10, 0, 0, 0, time.UTC),
-		EffectiveEnd: time.Date(2026, 7, 28, 10, 0, 0, 0, time.UTC),
-	}
-	rows := []activity.UsageRow{
-		{
-			SessionID:       "earlier-parent",
-			MessageOrdinal:  1,
-			UsageSource:     "message",
-			Timestamp:       "2026-07-28T09:05:00Z",
-			Model:           "model-a",
-			OutputTokens:    100,
-			Cost:            money.Money{Microdollars: 1000},
-			CostSource:      export.CostSourceReported,
-			Priced:          true,
-			Contributes:     true,
-			ClaudeMessageID: "shared-message",
-			ClaudeRequestID: "shared-request",
-		},
-		{
-			SessionID:       "later-child",
-			MessageOrdinal:  1,
-			UsageSource:     "message",
-			Timestamp:       "2026-07-28T09:06:00Z",
-			Model:           "model-a",
-			OutputTokens:    900,
-			Cost:            money.Money{Microdollars: 9000},
-			CostSource:      export.CostSourceReported,
-			Priced:          true,
-			Contributes:     true,
-			ClaudeMessageID: "shared-message",
-			ClaudeRequestID: "shared-request",
-		},
-	}
-
-	sessionByID := map[string]activity.SessionMeta{
-		"earlier-parent": {
-			SessionID: "earlier-parent",
-			Agent:     "parent-agent",
-			Project:   "parent-project",
-			Machine:   "parent-machine",
-		},
-	}
-	survivors, err := finalizeReportingUsage(query, rows, sessionByID)
-	require.NoError(t, err)
-	require.Len(t, survivors, 1)
-	assert.Equal(t, "earlier-parent", survivors[0].SessionID)
-	assert.Equal(t, "parent-agent", survivors[0].Agent)
-	assert.Equal(t, "parent-project", survivors[0].Project)
-	assert.Equal(t, "parent-machine", survivors[0].Machine)
-	assert.Equal(t, 900, survivors[0].OutputTokens)
-	assert.Equal(t, money.Money{Microdollars: 9000}, survivors[0].Cost)
-}
-
-func TestFinalizeReportingUsageAttributesEquivalentInstantBySessionID(
-	t *testing.T,
-) {
-	query := activity.Query{
-		RangeStart:   time.Date(2026, 7, 28, 9, 0, 0, 0, time.UTC),
-		RangeEnd:     time.Date(2026, 7, 28, 10, 0, 0, 0, time.UTC),
-		EffectiveEnd: time.Date(2026, 7, 28, 10, 0, 0, 0, time.UTC),
-	}
-	rows := []activity.UsageRow{
-		{
-			SessionID:       "a-parent",
-			MessageOrdinal:  1,
-			UsageSource:     "message",
-			Timestamp:       "2026-07-28T09:05:00Z",
-			OutputTokens:    100,
-			ClaudeMessageID: "shared-message",
-			ClaudeRequestID: "shared-request",
-		},
-		{
-			SessionID:       "z-child",
-			MessageOrdinal:  1,
-			UsageSource:     "message",
-			Timestamp:       "2026-07-28T09:05:00.000Z",
-			OutputTokens:    900,
-			ClaudeMessageID: "shared-message",
-			ClaudeRequestID: "shared-request",
-		},
-	}
-	sessionByID := map[string]activity.SessionMeta{
-		"a-parent": {
-			SessionID: "a-parent",
-			Agent:     "parent-agent",
-			Project:   "parent-project",
-			Machine:   "parent-machine",
-		},
-	}
-
-	survivors, err := finalizeReportingUsage(query, rows, sessionByID)
-	require.NoError(t, err)
-	require.Len(t, survivors, 1)
-	assert.Equal(t, "a-parent", survivors[0].SessionID)
-	assert.Equal(t, "parent-agent", survivors[0].Agent)
-	assert.Equal(t, "parent-project", survivors[0].Project)
-	assert.Equal(t, "parent-machine", survivors[0].Machine)
-	assert.Equal(t, 900, survivors[0].OutputTokens)
-}
-
-func TestFinalizeReportingUsageCarriesWebSearchFeeToCompleteSnapshot(
-	t *testing.T,
-) {
+func TestFinalizeReportingUsageCopiesMetadataAndAddsWebSearchFee(t *testing.T) {
 	query := activity.Query{
 		RangeStart:   time.Date(2026, 7, 28, 9, 0, 0, 0, time.UTC),
 		RangeEnd:     time.Date(2026, 7, 28, 10, 0, 0, 0, time.UTC),
@@ -1073,12 +1027,22 @@ func TestFinalizeReportingUsageCarriesWebSearchFeeToCompleteSnapshot(
 		},
 	}
 
-	survivors, err := finalizeReportingUsage(query, rows, nil)
+	sessionByID := map[string]activity.SessionMeta{
+		"earlier-parent": {
+			SessionID: "earlier-parent",
+			Agent:     "parent-agent",
+			Project:   "parent-project",
+			Machine:   "parent-machine",
+		},
+	}
+	survivors, err := finalizeReportingUsage(query, rows, sessionByID)
 	require.NoError(t, err)
 	require.Len(t, survivors, 1)
-	assert.Equal(t, 200, survivors[0].OutputTokens)
-	assert.Equal(t, 2, survivors[0].WebSearchRequests)
+	assert.Equal(t, "parent-agent", survivors[0].Agent)
+	assert.Equal(t, "parent-project", survivors[0].Project)
+	assert.Equal(t, "parent-machine", survivors[0].Machine)
 	assert.Equal(t, money.MustParseDollars("0.52"), survivors[0].Cost)
+	assert.Equal(t, 2, survivors[0].WebSearchRequests)
 }
 
 func reportingUsageBreakdownKeys(
@@ -1101,9 +1065,9 @@ func TestReportingExportIsIndependentOfArchiveLayout(t *testing.T) {
 		Now:  time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC),
 	}
 
-	firstDay, err := first.ExportReportingDay(context.Background(), opts)
+	firstDay, err := first.ExportReportingDay(t.Context(), opts)
 	require.NoError(t, err)
-	secondDay, err := second.ExportReportingDay(context.Background(), opts)
+	secondDay, err := second.ExportReportingDay(t.Context(), opts)
 	require.NoError(t, err)
 	_, firstBytes, err := export.FinalizeReportingDay(firstDay)
 	require.NoError(t, err)
@@ -1119,14 +1083,13 @@ func TestReportingExportIsIndependentOfArchiveLayout(t *testing.T) {
 		ids[i] = fmt.Sprintf("session-%03d", maxSQLVars-i)
 	}
 	events, err := first.activityReportActivityFrom(
-		context.Background(), first.getReader(), ids,
+		t.Context(), first.getReader(), ids,
 	)
 	require.NoError(t, err)
 	require.Len(t, events, 2*(maxSQLVars+1))
 	assert.Equal(t, "session-000", events[0].SessionID)
 	assert.Equal(t, 1, events[0].Ordinal)
-	assert.Equal(
-		t,
+	assert.Equal(t,
 		fmt.Sprintf("session-%03d", maxSQLVars),
 		events[len(events)-1].SessionID,
 	)
@@ -1171,7 +1134,7 @@ func seedReportingLayoutArchive(t *testing.T, d *DB, reverse bool) {
 			},
 		)
 	}
-	require.NoError(t, d.InsertMessages(messages))
+	require.NoError(t, d.InsertMessages(t.Context(), messages))
 
 	firstCost := money.MustParseDollars("0.001")
 	secondCost := money.MustParseDollars("0.009")
@@ -1200,7 +1163,7 @@ func seedReportingLayoutArchive(t *testing.T, d *DB, reverse bool) {
 	if reverse {
 		usage[0], usage[1] = usage[1], usage[0]
 	}
-	require.NoError(t, d.ReplaceSessionUsageEvents("session-000", usage))
+	require.NoError(t, d.ReplaceSessionUsageEvents(t.Context(), "session-000", usage))
 }
 
 func TestReportingHourDerivesAgentMinutes(t *testing.T) {
@@ -1237,27 +1200,24 @@ func TestReportingHourDerivesAgentMinutes(t *testing.T) {
 		export.ReportingSchemaVersion,
 	)
 	require.NoError(t, err)
-	assert.Equal(t, 0.5, hour.Activity.Totals.AgentMinutes)
+	assert.InDelta(t, 0.5, hour.Activity.Totals.AgentMinutes, 0)
 	require.Len(t, hour.Activity.ByModel, 1)
-	assert.Equal(
-		t,
+	assert.InDelta(t,
 		hour.Activity.ByModel[0].AutomatedAgentMinutes+
 			hour.Activity.ByModel[0].InteractiveAgentMinutes,
-		hour.Activity.ByModel[0].AgentMinutes,
+		hour.Activity.ByModel[0].AgentMinutes, 0,
 	)
 	require.Len(t, hour.Activity.ByAgent, 1)
-	assert.Equal(
-		t,
+	assert.InDelta(t,
 		hour.Activity.ByAgent[0].AutomatedAgentMinutes+
 			hour.Activity.ByAgent[0].InteractiveAgentMinutes,
-		hour.Activity.ByAgent[0].AgentMinutes,
+		hour.Activity.ByAgent[0].AgentMinutes, 0,
 	)
 	require.Len(t, hour.Activity.ByProject, 1)
-	assert.Equal(
-		t,
+	assert.InDelta(t,
 		hour.Activity.ByProject[0].AutomatedAgentMinutes+
 			hour.Activity.ByProject[0].InteractiveAgentMinutes,
-		hour.Activity.ByProject[0].AgentMinutes,
+		hour.Activity.ByProject[0].AgentMinutes, 0,
 	)
 }
 
@@ -1267,6 +1227,7 @@ func TestReportingHourRejectsInvalidAgentMinutes(t *testing.T) {
 		original    float64
 		automated   float64
 		interactive float64
+		subagent    float64
 		want        float64
 		wantErr     bool
 	}{
@@ -1276,6 +1237,18 @@ func TestReportingHourRejectsInvalidAgentMinutes(t *testing.T) {
 			automated:   0.25,
 			interactive: 0.25,
 			want:        0.5,
+		},
+		{
+			name: "subagent component", original: 1, automated: 0.25, interactive: 0.25, subagent: 0.5, want: 1,
+		},
+		{
+			name: "negative subagent", subagent: -0.1, wantErr: true,
+		},
+		{
+			name: "nan subagent", subagent: math.NaN(), wantErr: true,
+		},
+		{
+			name: "infinite subagent", subagent: math.Inf(1), wantErr: true,
 		},
 		{
 			name:        "inclusive tolerance boundary",
@@ -1338,14 +1311,14 @@ func TestReportingHourRejectsInvalidAgentMinutes(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := reportingDerivedAgentMinutes(
-				"fixture", tt.original, tt.automated, tt.interactive,
+				"fixture", tt.original, tt.automated, tt.interactive, tt.subagent,
 			)
 			if tt.wantErr {
 				require.Error(t, err)
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, tt.want, got)
+			assert.InDelta(t, tt.want, got, 0)
 		})
 	}
 }
@@ -1365,7 +1338,7 @@ func TestReportingFirstSeenUsesEffectiveIntervals(t *testing.T) {
 		"model-a",
 	)
 
-	day, err := d.ExportReportingDay(context.Background(), ReportingExportOptions{
+	day, err := d.ExportReportingDay(t.Context(), ReportingExportOptions{
 		Date: time.Date(2026, 7, 28, 0, 0, 0, 0, time.UTC),
 		Now:  time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC),
 	})

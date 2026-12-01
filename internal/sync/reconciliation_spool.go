@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -16,8 +17,10 @@ import (
 	"go.kenn.io/agentsview/internal/parser"
 )
 
-const reconciliationPageSize = 256
-const maxReconciliationSourceStateBytes = 4096
+const (
+	reconciliationPageSize            = 256
+	maxReconciliationSourceStateBytes = 4096
+)
 
 type reconciliationCandidate struct {
 	Provider       parser.AgentType
@@ -93,12 +96,13 @@ type reconciliationSpoolStore interface {
 	LastAddWon() bool
 	LastAddReplaced() (reconciliationCandidate, bool)
 	Metrics() ReconciliationMetrics
-	CloseAndRemove() error
+	CloseAndRemove(ctx context.Context) error
 }
 
 type reconciliationSourceScope struct {
 	Provider parser.AgentType
 	Path     string
+	Subtree  bool
 }
 
 func (spool *reconciliationSpool) Candidate(
@@ -187,7 +191,7 @@ func (spool *reconciliationSpool) ContainsSourceIdentity(
 	return true, nil
 }
 
-func newReconciliationSpool(archivePath string) (*reconciliationSpool, error) {
+func newReconciliationSpool(ctx context.Context, archivePath string) (*reconciliationSpool, error) {
 	dir := filepath.Dir(archivePath)
 	file, err := os.CreateTemp(dir, ".agentsview-reconcile-*.db")
 	if err != nil {
@@ -203,7 +207,7 @@ func newReconciliationSpool(archivePath string) (*reconciliationSpool, error) {
 		return nil, fmt.Errorf("secure reconciliation spool: %w", err)
 	}
 
-	dsn := reconciliationSpoolDSN(path)
+	dsn := sqliteScratchDSN(path)
 	database, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		_ = os.Remove(path)
@@ -211,15 +215,16 @@ func newReconciliationSpool(archivePath string) (*reconciliationSpool, error) {
 	}
 	database.SetMaxOpenConns(1)
 	spool := &reconciliationSpool{path: path, db: database}
-	if err := spool.initialize(); err != nil {
-		_ = spool.CloseAndRemove()
+	if err := spool.initialize(ctx); err != nil {
+		_ = spool.CloseAndRemove(ctx)
 		return nil, err
 	}
 	return spool, nil
 }
 
-func reconciliationSpoolDSN(path string) string {
-	uri := ""
+// sqliteScratchDSN reuses compiled SQL across a parse or reconciliation pass.
+func sqliteScratchDSN(path string) string {
+	var uri string
 	switch {
 	case windowsDrivePath(path):
 		slashPath := "/" + strings.ReplaceAll(path, `\`, "/")
@@ -228,11 +233,11 @@ func reconciliationSpoolDSN(path string) string {
 		// SQLite rejects non-local file URI authorities unless built with
 		// SQLITE_ALLOW_URI_AUTHORITY. The ordinary Windows filename preserves
 		// UNC semantics without requiring that optional compile-time feature.
-		return path
+		uri = path
 	default:
 		uri = "file:" + (&url.URL{Path: path}).EscapedPath()
 	}
-	return uri
+	return uri + "?_stmt_cache_size=64"
 }
 
 func windowsDrivePath(path string) bool {
@@ -242,8 +247,8 @@ func windowsDrivePath(path string) bool {
 	return path[0] >= 'A' && path[0] <= 'Z' || path[0] >= 'a' && path[0] <= 'z'
 }
 
-func (spool *reconciliationSpool) initialize() error {
-	_, err := spool.db.Exec(`
+func (spool *reconciliationSpool) initialize(ctx context.Context) error {
+	_, err := spool.db.ExecContext(ctx, `
 		PRAGMA busy_timeout = 5000;
 		PRAGMA journal_mode = WAL;
 		PRAGMA synchronous = NORMAL;
@@ -269,6 +274,7 @@ func (spool *reconciliationSpool) initialize() error {
 		CREATE TABLE non_authoritative_scopes (
 			provider TEXT NOT NULL,
 			path TEXT NOT NULL,
+			subtree INTEGER NOT NULL,
 			PRIMARY KEY (provider, path)
 		) WITHOUT ROWID;
 		BEGIN IMMEDIATE;
@@ -300,16 +306,16 @@ func (spool *reconciliationSpool) AddNonAuthoritativeScopes(
 		if scope.Provider == "" || scope.Path == "" {
 			continue
 		}
-		path := canonicalReconciliationSourceIdentity(
-			validatedProviderSourceStatPath(scope.Path),
-		)
-		if path == "" {
-			continue
+		path, err := reconciliationExclusionPath(ctx, scope.Path)
+		if err != nil {
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT OR IGNORE INTO non_authoritative_scopes(provider, path)
-			VALUES (?, ?)
-		`, string(scope.Provider), path); err != nil {
+			INSERT INTO non_authoritative_scopes(provider, path, subtree)
+			VALUES (?, ?, ?)
+			ON CONFLICT(provider, path) DO UPDATE
+			SET subtree = MAX(subtree, excluded.subtree)
+		`, string(scope.Provider), path, scope.Subtree); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
@@ -339,8 +345,25 @@ func (spool *reconciliationSpool) HasNonAuthoritativeScopes(
 func (spool *reconciliationSpool) ContainsNonAuthoritativeScope(
 	ctx context.Context, provider parser.AgentType, path string,
 ) (bool, error) {
-	path = canonicalReconciliationSourceIdentity(validatedProviderSourceStatPath(path))
-	return spool.queryNonAuthoritativeScope(ctx, provider, path, true)
+	physical, err := reconciliationExclusionPath(ctx, path)
+	if err != nil {
+		return false, err
+	}
+	return spool.queryNonAuthoritativeScope(ctx, provider, physical, true)
+}
+
+func reconciliationExclusionPath(ctx context.Context, path string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if isWindowsPath(path) {
+		return canonicalReconciliationPath(path), nil
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve reconciliation exclusion path %q: %w", path, err)
+	}
+	return canonicalReconciliationPath(absolute), nil
 }
 
 func (spool *reconciliationSpool) queryNonAuthoritativeScope(
@@ -360,6 +383,21 @@ func (spool *reconciliationSpool) queryNonAuthoritativeScope(
 			WHERE provider = ? AND path = ? LIMIT 1
 		`
 		args = append(args, path)
+		var parents []string
+		for current := path; ; {
+			parent := pathpkg.Dir(current)
+			if parent == current || parent == "." {
+				break
+			}
+			parents = append(parents, "?")
+			args = append(args, parent)
+			current = parent
+		}
+		if len(parents) > 0 {
+			query = `SELECT 1 FROM non_authoritative_scopes
+				WHERE provider = ? AND (path = ? OR
+				(subtree = 1 AND path IN (` + strings.Join(parents, ",") + `))) LIMIT 1`
+		}
 	}
 	var found int
 	err := spool.db.QueryRowContext(ctx, query, args...).Scan(&found)
@@ -559,7 +597,7 @@ func (spool *reconciliationSpool) Metrics() ReconciliationMetrics {
 	return spool.metrics
 }
 
-func (spool *reconciliationSpool) closeDB() error {
+func (spool *reconciliationSpool) closeDB(ctx context.Context) error {
 	spool.mu.Lock()
 	if spool.closed {
 		spool.mu.Unlock()
@@ -569,13 +607,13 @@ func (spool *reconciliationSpool) closeDB() error {
 	sealed := spool.sealed
 	spool.mu.Unlock()
 	if !sealed {
-		_, _ = spool.db.Exec("ROLLBACK")
+		_, _ = spool.db.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 	}
 	return spool.db.Close()
 }
 
-func (spool *reconciliationSpool) CloseAndRemove() error {
-	closeErr := spool.closeDB()
+func (spool *reconciliationSpool) CloseAndRemove(ctx context.Context) error {
+	closeErr := spool.closeDB(ctx)
 	var removeErr error
 	for _, suffix := range []string{"", "-wal", "-shm"} {
 		if err := os.Remove(spool.path + suffix); err != nil &&

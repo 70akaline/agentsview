@@ -9,10 +9,17 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// sessionWatchStarted observes successful subscription before consuming events.
+var sessionWatchStarted func()
+
 func newSessionWatchCommand() *cobra.Command {
 	return &cobra.Command{
-		Use:          "watch <id>",
-		Short:        "Stream NDJSON events as the session updates",
+		Use:   "watch <id>",
+		Short: "Stream NDJSON events as the session updates",
+		Long: "Subscribe to one session and emit newline-delimited JSON events as it changes, until interrupted or the subscription ends. " +
+			"--json and --format are rejected. " +
+			"The session must already resolve before the subscription starts.",
+		Example:      "  agentsview session watch <id>",
 		Args:         cobra.ExactArgs(1),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -34,6 +41,9 @@ func newSessionWatchCommand() *cobra.Command {
 			ch, err := svc.Watch(cmd.Context(), id)
 			if err != nil {
 				return err
+			}
+			if sessionWatchStarted != nil {
+				sessionWatchStarted()
 			}
 			enc := jsontext.NewEncoder(cmd.OutOrStdout())
 			for ev := range ch {

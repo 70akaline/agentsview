@@ -15,13 +15,19 @@ import (
 	"github.com/spf13/cobra"
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/service"
+	"go.kenn.io/agentsview/internal/servicehttp"
 	"go.kenn.io/agentsview/internal/sync"
 )
 
 func newSessionSyncCommand() *cobra.Command {
 	return &cobra.Command{
-		Use:          "sync <path-or-id>",
-		Short:        "Parse and insert a single session into the database",
+		Use:   "sync <path-or-id>",
+		Short: "Parse and insert a single session into the database",
+		Long: "Refresh one session by source path or ID and return its metadata. " +
+			"This is a write operation and requires a writable backend. " +
+			"An explicit remote --server interprets source paths on that server's host; --pg and read-only daemons cannot perform the refresh.",
+		Example: "  agentsview session sync <id> --json\n" +
+			"  agentsview session sync ./session.jsonl --json",
 		Args:         cobra.ExactArgs(1),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -62,25 +68,26 @@ func classifySyncArgForCommand(
 // actually write. The default newService path passes a nil engine
 // (reads don't need it), which would make Sync return
 // db.ErrReadOnly.
-func syncService(
+func syncService(ctx context.Context,
 	cfg config.Config, tr transport,
 ) (service.SessionService, func(), error) {
 	if tr.Mode == transportHTTP {
-		return service.NewHTTPBackend(tr.URL, cfg.AuthToken, tr.ReadOnly),
+		return servicehttp.NewHTTPBackend(tr.URL, cfg.AuthToken, tr.ReadOnly, tr.BrowserURL),
 			func() {}, nil
 	}
-	d, lock, err := openWriteDB(context.Background(), cfg)
+	d, lock, err := openWriteDB(ctx, cfg)
 	if err != nil {
 		return nil, nil, fmt.Errorf("opening db: %w", err)
 	}
-	engine := sync.NewEngine(d, sync.EngineConfig{
+	engine := sync.NewEngine(ctx, d, sync.EngineConfig{
 		AgentDirs:          cfg.AgentDirs,
 		SourceMachines:     cfg.SourceMachines,
 		ProviderMetadata:   cfg.ProviderMetadata,
 		DisabledAgents:     cfg.DisabledAgents,
 		IncludeCwdPrefixes: cfg.SyncIncludeCwdPrefixes,
 		ScanProtectedPaths: cfg.ScanProtectedPaths,
-		Machine:            cfg.LocalMachineName,
+		Machine:            cfg.InstallationID,
+		ArchiveContent:     cfg.ArchiveContent,
 	})
 	// Close the engine before the DB so pending debounced signal
 	// recomputes flush while the DB is still open.

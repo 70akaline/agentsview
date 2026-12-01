@@ -3,7 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
-	"flag"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -14,6 +14,7 @@ import (
 
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
+	"go.kenn.io/agentsview/internal/parser"
 )
 
 // PruneConfig holds parsed CLI options for the prune command.
@@ -21,68 +22,6 @@ type PruneConfig struct {
 	Filter db.PruneFilter
 	DryRun bool
 	Yes    bool
-}
-
-func parsePruneFlags(args []string) (PruneConfig, error) {
-	fs := flag.NewFlagSet("prune", flag.ContinueOnError)
-	project := fs.String(
-		"project", "",
-		"Sessions whose project contains this substring",
-	)
-	maxMessages := fs.Int(
-		"max-messages", -1,
-		"Sessions with at most N user messages",
-	)
-	before := fs.String(
-		"before", "",
-		"Sessions that ended before this date (YYYY-MM-DD)",
-	)
-	firstMessage := fs.String(
-		"first-message", "",
-		"Sessions whose first message starts with this text",
-	)
-	dryRun := fs.Bool(
-		"dry-run", false,
-		"Show what would be pruned without deleting",
-	)
-	yes := fs.Bool(
-		"yes", false,
-		"Skip confirmation prompt",
-	)
-
-	if err := fs.Parse(args); err != nil {
-		return PruneConfig{}, err
-	}
-
-	if *maxMessages < 0 && *maxMessages != -1 {
-		return PruneConfig{}, fmt.Errorf("max-messages must be >= 0")
-	}
-
-	var mm *int
-	if *maxMessages != -1 {
-		mm = maxMessages
-	}
-
-	cfg := PruneConfig{
-		Filter: db.PruneFilter{
-			Project:      *project,
-			MaxMessages:  mm,
-			Before:       *before,
-			FirstMessage: *firstMessage,
-		},
-		DryRun: *dryRun,
-		Yes:    *yes,
-	}
-
-	if !cfg.Filter.HasFilters() {
-		return PruneConfig{}, fmt.Errorf(
-			"at least one filter is required\n" +
-				"use --project, --max-messages, --before," +
-				" or --first-message",
-		)
-	}
-
-	return cfg, nil
 }
 
 // Pruner executes the prune workflow against a database.
@@ -93,15 +32,14 @@ type Pruner struct {
 }
 
 // Prune finds matching sessions and deletes them.
-func (p *Pruner) Prune(cfg PruneConfig) error {
+func (p *Pruner) Prune(ctx context.Context, cfg PruneConfig) error {
 	if !cfg.Filter.HasFilters() {
-		return fmt.Errorf(
-			"at least one filter is required " +
-				"(refusing to prune all sessions)",
+		return errors.New("at least one filter is required " +
+			"(refusing to prune all sessions)",
 		)
 	}
 
-	candidates, err := p.DB.FindPruneCandidates(cfg.Filter)
+	candidates, err := p.DB.FindPruneCandidates(ctx, cfg.Filter)
 	if err != nil {
 		return fmt.Errorf("finding candidates: %w", err)
 	}
@@ -112,7 +50,7 @@ func (p *Pruner) Prune(cfg PruneConfig) error {
 		return nil
 	}
 
-	writeSummary(p.Out, candidates)
+	filesKept := writeSummary(p.Out, candidates)
 
 	if cfg.DryRun {
 		fmt.Fprintln(p.Out, "\nDry run: no changes made.")
@@ -134,7 +72,7 @@ func (p *Pruner) Prune(cfg PruneConfig) error {
 		ids[i] = s.ID
 	}
 
-	deleted, err := p.DB.DeleteSessions(ids)
+	deleted, err := p.DB.DeleteSessions(ctx, ids)
 	if err != nil {
 		return fmt.Errorf("deleting sessions: %w", err)
 	}
@@ -143,22 +81,30 @@ func (p *Pruner) Prune(cfg PruneConfig) error {
 
 	fmt.Fprintf(p.Out,
 		"\nDeleted %d sessions, removed %d files"+
-			" (%s reclaimed)\n",
+			" (%s reclaimed)",
 		deleted, filesRemoved, formatBytes(bytesReclaimed),
 	)
+	if filesKept > 0 {
+		writeKeptFiles(p.Out, "left", filesKept)
+	}
+	fmt.Fprintln(p.Out)
 	return nil
 }
 
 func confirm(r io.Reader, w io.Writer, msg string) bool {
+	return confirmScanned(bufio.NewScanner(r), w, msg)
+}
+
+func confirmScanned(scanner *bufio.Scanner, w io.Writer, msg string) bool {
 	fmt.Fprintf(w, "%s [y/N] ", msg)
-	scanner := bufio.NewScanner(r)
 	scanner.Scan()
 	ans := strings.ToLower(strings.TrimSpace(scanner.Text()))
 	return ans == "y" || ans == "yes"
 }
 
-func writeSummary(w io.Writer, sessions []db.Session) {
+func writeSummary(w io.Writer, sessions []db.Session) int {
 	var totalSize int64
+	trashed := 0
 	byProject := map[string]int{}
 	var projects []string
 	for _, s := range sessions {
@@ -166,6 +112,12 @@ func writeSummary(w io.Writer, sessions []db.Session) {
 			projects = append(projects, s.Project)
 		}
 		byProject[s.Project]++
+		if s.DeletedAt != nil {
+			trashed++
+		}
+		if s.FilePath != nil && parser.OwnsAppStore(parser.AgentType(s.Agent), *s.FilePath) {
+			continue
+		}
 		if s.FileSize != nil {
 			totalSize += *s.FileSize
 		}
@@ -174,14 +126,45 @@ func writeSummary(w io.Writer, sessions []db.Session) {
 	sort.Strings(projects)
 
 	fmt.Fprintf(w,
-		"Found %d sessions (%s on disk)\n",
+		"Found %d sessions (%s on disk)",
 		len(sessions), formatBytes(totalSize),
 	)
+	if trashed > 0 {
+		fmt.Fprintf(w, ", %d in trash", trashed)
+	}
+	kept := keptSourceFiles(sessions)
+	if kept > 0 {
+		writeKeptFiles(w, "will leave", kept)
+	}
+	fmt.Fprintln(w)
 	fmt.Fprintln(w, "\nBy project:")
 	for _, proj := range projects {
 		count := byProject[proj]
 		fmt.Fprintf(w, "  %-40s %d\n", proj, count)
 	}
+	return kept
+}
+
+func writeKeptFiles(w io.Writer, verb string, count int) {
+	fmt.Fprintf(w, ", %s %d source file%s in place", verb, count, pluralSuffix(count))
+}
+
+func keptSourceFiles(sessions []db.Session) int {
+	kept := map[string]struct{}{}
+	for _, s := range sessions {
+		if s.FilePath == nil || !parser.OwnsAppStore(parser.AgentType(s.Agent), *s.FilePath) {
+			continue
+		}
+		path := parser.ResolveSourceFilePath(*s.FilePath)
+		kept[path] = struct{}{}
+	}
+	count := 0
+	for path := range kept {
+		if _, err := os.Stat(path); err == nil {
+			count++
+		}
+	}
+	return count
 }
 
 func deleteFiles(sessions []db.Session) (int, int64) {
@@ -189,7 +172,7 @@ func deleteFiles(sessions []db.Session) (int, int64) {
 	var reclaimed int64
 
 	for _, s := range sessions {
-		if s.FilePath == nil {
+		if s.FilePath == nil || parser.OwnsAppStore(parser.AgentType(s.Agent), *s.FilePath) {
 			continue
 		}
 		path := *s.FilePath
@@ -234,31 +217,32 @@ func formatBytes(b int64) string {
 	}
 }
 
-func runPrune(cfg PruneConfig) {
+func runPrune(ctx context.Context, cfg PruneConfig) {
 	if cfg.Filter.MaxMessages != nil && *cfg.Filter.MaxMessages < 0 {
 		fatal("max-messages must be >= 0")
 	}
 	if !cfg.Filter.HasFilters() {
-		fatal("at least one filter is required\nuse --project, --max-messages, --before, or --first-message")
+		fatal("at least one filter is required\nuse --agent, --project, --max-messages, --before, or --first-message")
 	}
 
-	appCfg, err := config.LoadMinimal()
+	appCfg, err := config.LoadMinimalFor(config.ScopeLocal)
 	if err != nil {
-		log.Fatalf("loading config: %v", err)
+		fatal("loading config: %v", err)
 	}
 
-	database, writeLock, err := openWriteDB(context.Background(), appCfg)
+	database, writeLock, err := openWriteDB(ctx, appCfg)
 	if err != nil {
-		log.Fatalf("opening database: %v", err)
+		fatal("opening database: %v", err)
 	}
-	defer closeWriteDB(database, writeLock)
 
 	pruner := &Pruner{
 		DB:  database,
 		Out: os.Stdout,
 		In:  os.Stdin,
 	}
-	if err := pruner.Prune(cfg); err != nil {
-		log.Fatalf("prune: %v", err)
+	err = pruner.Prune(ctx, cfg)
+	closeWriteDB(database, writeLock)
+	if err != nil {
+		fatal("prune: %v", err)
 	}
 }

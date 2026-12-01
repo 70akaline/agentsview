@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"go.kenn.io/agentsview/internal/db"
+	"go.kenn.io/agentsview/internal/ingest"
+	"go.kenn.io/agentsview/internal/parser"
 )
 
 type importClosureOutcome uint8
@@ -29,13 +31,13 @@ func loadImportedSession(
 		return db.SessionBatchWrite{}, importClosureInvalid, nil
 	}
 	if err := validateHashHex(manifestHash); err != nil {
-		return db.SessionBatchWrite{}, importClosureInvalid, nil
+		return db.SessionBatchWrite{}, importClosureInvalid, nil //nolint:nilerr // Malformed manifest references are reported through importClosureInvalid.
 	}
 	manifestRef, err := NewRef(
 		origin, KindManifests, manifestHash+".json",
 	)
 	if err != nil {
-		return db.SessionBatchWrite{}, importClosureInvalid, nil
+		return db.SessionBatchWrite{}, importClosureInvalid, nil //nolint:nilerr // Malformed manifest references are reported through importClosureInvalid.
 	}
 	manifestEntry, found, err := statImportDependency(ctx, store, manifestRef)
 	if err != nil {
@@ -143,6 +145,7 @@ func loadImportedSession(
 				ctx, store, segmentRef, "invalid import segment",
 			)
 		}
+		downgradeImportedAssetReferences(segmentMessages)
 		messages = append(messages, segmentMessages...)
 		decodedBytes += int64(len(segmentData))
 		nested.toolCalls += preflight.nested.toolCalls
@@ -154,6 +157,32 @@ func loadImportedSession(
 		)
 	}
 	return rewriteManifestForImport(m, messages), importClosureComplete, nil
+}
+
+// Artifact transport carries transcript rows but no local asset files, so
+// imported asset references become readable image placeholders.
+func downgradeImportedAssetReferences(messages []db.Message) {
+	for i := range messages {
+		for j := range messages[i].ToolCalls {
+			call := &messages[i].ToolCalls[j]
+			call.ResultContent = downgradeImportedAssetContent(call.ResultContent)
+			call.ResultContentLength = db.ResolveResultContentLength(
+				call.ResultContent, call.ResultContentLength,
+			)
+			for k := range call.ResultEvents {
+				event := &call.ResultEvents[k]
+				event.Content = downgradeImportedAssetContent(event.Content)
+				event.ContentLength = db.ResolveResultContentLength(
+					event.Content, event.ContentLength,
+				)
+			}
+		}
+	}
+}
+
+func downgradeImportedAssetContent(content string) string {
+	projected, _ := db.DowngradeOffloadedToolResultImages(content)
+	return projected
 }
 
 func validateImportedManifest(
@@ -192,6 +221,10 @@ func validateImportedManifest(
 	}
 	if len(m.UsageEvents) > limits.manifestUsageEvents {
 		return errors.New("manifest usage event limit exceeded")
+	}
+	if m.CodexCloudAccount != "" && (m.Session.Agent != string(parser.AgentCodexCloud) ||
+		!parser.IsCodexCloudAccountKey(m.CodexCloudAccount)) {
+		return errors.New("manifest Codex cloud account is invalid")
 	}
 	return ValidateRawSource(m.RawSource)
 }
@@ -302,13 +335,17 @@ func rewriteManifestForImport(
 			}
 		}
 	}
+	signals := signalsFromImportedSession(session)
+	signals.ToolObservations = ingest.ComputeToolObservations(session, ingest.ExtractToolCallRows(messages))
 	return db.SessionBatchWrite{
-		Session:         session,
-		Messages:        messages,
-		UsageEvents:     importedUsageEvents(m.UsageEvents, importedID),
-		Signals:         signalsFromImportedSession(session),
-		DataVersion:     m.DataVersion,
-		ReplaceMessages: true,
+		Session:           session,
+		Messages:          messages,
+		UsageEvents:       importedUsageEvents(m.UsageEvents, importedID),
+		PlanUsage:         importedPlanUsage(m),
+		CodexCloudAccount: m.CodexCloudAccount,
+		Signals:           signals,
+		DataVersion:       m.DataVersion,
+		ReplaceMessages:   true,
 	}
 }
 

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"html"
 	"html/template"
@@ -152,8 +153,8 @@ func validateGithubTokenWithURL(
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == 401 {
-		return "", fmt.Errorf("invalid GitHub token")
+	if resp.StatusCode == http.StatusUnauthorized {
+		return "", errors.New("invalid GitHub token")
 	}
 	if resp.StatusCode >= 400 {
 		return "", fmt.Errorf("GitHub API error: %d", resp.StatusCode)
@@ -650,17 +651,26 @@ func generateExportHTML(
 			roleClass = m.Role
 		}
 		extraClass := ""
-		if m.Role == "assistant" && isThinkingOnly(m.Content) {
+		label := exportHookLabel(m)
+		if label == "" && m.Role == "assistant" && isThinkingOnly(m.Content) {
 			extraClass = " thinking-only"
+		}
+		role := m.Role
+		var contentHTML string
+		if label != "" {
+			role = label
+			contentHTML = html.EscapeString(m.Content)
+		} else {
+			contentHTML = formatContentForExport(m.Content)
 		}
 
 		data.Messages[i] = exportMessage{
 			Ordinal:       m.Ordinal,
 			RoleClass:     roleClass,
 			ExtraClass:    extraClass,
-			Role:          m.Role,
+			Role:          role,
 			Timestamp:     formatTimestamp(m.Timestamp),
-			ContentHTML:   template.HTML(formatContentForExport(m.Content)),
+			ContentHTML:   template.HTML(contentHTML),
 			FocusedHidden: !focusedVisible[m.Ordinal],
 		}
 	}
@@ -670,6 +680,24 @@ func generateExportHTML(
 		return fmt.Sprintf("template error: %s", err)
 	}
 	return b.String()
+}
+
+func exportHookLabel(msg db.Message) string {
+	if !msg.IsSystem {
+		return ""
+	}
+	if msg.SourceType == "system" && msg.SourceSubtype == "stop_hook_summary" {
+		return "Stop hook summary"
+	}
+	if msg.SourceType == "attachment" {
+		switch msg.SourceSubtype {
+		case "hook_success", "hook_additional_context":
+			return "Hook output"
+		case "hook_cancelled":
+			return "Hook cancelled"
+		}
+	}
+	return ""
 }
 
 func filterExportHTMLMessages(msgs []db.Message) []db.Message {
@@ -877,10 +905,7 @@ func insightExportMarkdownFilename(insight *db.Insight) string {
 }
 
 func insightExportTitle(insight *db.Insight) string {
-	return fmt.Sprintf(
-		"%s Insight",
-		insightTypeLabel(insight.Type),
-	)
+	return insightTypeLabel(insight.Type) + " Insight"
 }
 
 func insightPublishDescription(insight *db.Insight) string {
@@ -898,6 +923,8 @@ func insightTypeLabel(insightType string) string {
 		return "Daily Activity"
 	case "agent_analysis":
 		return "Agent Analysis"
+	case "tool_effectiveness":
+		return "Tool Effectiveness"
 	default:
 		return strings.ReplaceAll(insightType, "_", " ")
 	}
@@ -928,7 +955,7 @@ func publishExportHTML(
 		return nil, err
 	}
 	if gist.ID == "" || gist.HTMLURL == "" {
-		return nil, fmt.Errorf("GitHub API returned incomplete gist data")
+		return nil, errors.New("GitHub API returned incomplete gist data")
 	}
 	encoded := urlPathEscape(filename)
 	rawURL := fmt.Sprintf(
@@ -948,17 +975,4 @@ func derefString(value *string) string {
 		return ""
 	}
 	return *value
-}
-
-func truncateStr(s string, max int) string {
-	if len(s) <= max {
-		return s
-	}
-	// Truncate at a valid rune boundary to avoid producing
-	// invalid UTF-8.
-	r := []rune(s)
-	if len(r) <= max {
-		return s
-	}
-	return string(r[:max]) + "..."
 }

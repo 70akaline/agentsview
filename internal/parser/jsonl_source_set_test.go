@@ -38,7 +38,7 @@ func TestJSONLSourceSetDiscoverRecursiveStableSources(t *testing.T) {
 	)
 	roots[0] = filepath.Join(root, "mutated")
 
-	discovered, err := sources.Discover(context.Background())
+	discovered, err := sources.Discover(t.Context())
 	require.NoError(t, err)
 	require.Len(t, discovered, 3)
 
@@ -85,9 +85,9 @@ func TestJSONLSourceSetStreamingDiscoveryPropagatesTraversalErrors(t *testing.T)
 		})
 
 		require.Error(t, err)
-		assert.ErrorIs(t, err, os.ErrNotExist)
+		require.ErrorIs(t, err, os.ErrNotExist)
 		var incomplete DiscoveryIncompleteError
-		assert.ErrorAs(t, err, &incomplete)
+		require.ErrorAs(t, err, &incomplete)
 		assert.Equal(t, []string{filepath.Join(root, "z-healthy.jsonl")}, yielded)
 	})
 
@@ -115,9 +115,9 @@ func TestJSONLSourceSetStreamingDiscoveryPropagatesTraversalErrors(t *testing.T)
 		})
 
 		require.Error(t, err)
-		assert.ErrorIs(t, err, os.ErrNotExist)
+		require.ErrorIs(t, err, os.ErrNotExist)
 		var incomplete DiscoveryIncompleteError
-		assert.ErrorAs(t, err, &incomplete)
+		require.ErrorAs(t, err, &incomplete)
 		assert.Equal(t, []string{filepath.Join(root, "z-healthy.jsonl")}, yielded)
 	})
 
@@ -147,9 +147,9 @@ func TestJSONLSourceSetStreamingDiscoveryPropagatesTraversalErrors(t *testing.T)
 			return nil
 		})
 
-		assert.ErrorIs(t, err, os.ErrNotExist)
+		require.ErrorIs(t, err, os.ErrNotExist)
 		var incomplete DiscoveryIncompleteError
-		assert.ErrorAs(t, err, &incomplete)
+		require.ErrorAs(t, err, &incomplete)
 		assert.Equal(t, []string{healthy}, yielded)
 	})
 
@@ -185,9 +185,9 @@ func TestJSONLSourceSetStreamingDiscoveryPropagatesTraversalErrors(t *testing.T)
 			return nil
 		})
 
-		assert.ErrorIs(t, err, injected)
+		require.ErrorIs(t, err, injected)
 		var incomplete DiscoveryIncompleteError
-		assert.ErrorAs(t, err, &incomplete)
+		require.ErrorAs(t, err, &incomplete)
 		assert.Equal(t, []string{healthy}, yielded)
 	})
 
@@ -204,7 +204,7 @@ func TestJSONLSourceSetStreamingDiscoveryPropagatesTraversalErrors(t *testing.T)
 			return injected
 		})
 
-		assert.ErrorIs(t, err, injected)
+		require.ErrorIs(t, err, injected)
 		assert.Equal(t, 1, calls)
 	})
 }
@@ -218,6 +218,75 @@ func (entry failingInfoDirEntry) Name() string               { return entry.name
 func (failingInfoDirEntry) IsDir() bool                      { return false }
 func (failingInfoDirEntry) Type() os.FileMode                { return 0 }
 func (entry failingInfoDirEntry) Info() (os.FileInfo, error) { return nil, entry.err }
+
+func TestJSONLScopedDiscoveryRetainsConfiguredSourceIdentity(t *testing.T) {
+	root := t.TempDir()
+	requested := filepath.Join(root, "project", "child")
+	path := filepath.Join(requested, "session.jsonl")
+	writeSourceFile(t, path, "{}\n")
+	unrelated := filepath.Join(root, "unrelated")
+	require.NoError(t, os.Mkdir(unrelated, 0o755))
+	if err := os.Symlink(filepath.Join(t.TempDir(), "missing"), filepath.Join(unrelated, "broken")); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+	set := NewJSONLSourceSet(AgentType("filesystem"), []string{root}, WithRecursive(), WithSymlinkFollowing(),
+		WithKey(func(root, path string) string { return mustRelSlash(t, root, path) }),
+	)
+	var sources []SourceRef
+	err := set.DiscoverScopesEach(t.Context(), []ReconciliationScope{{
+		TraversalRoots: []string{root}, PhysicalProofScopes: []StoredSourceHintScope{
+			{Path: requested}, {Path: filepath.Join(root, "project")},
+		},
+	}}, func(source SourceRef) error {
+		sources = append(sources, source)
+		return nil
+	})
+	require.NoError(t, err, "an inaccessible unrequested sibling must not affect the scoped stream")
+	assert.Equal(t, []SourceRef{{
+		Provider: AgentType("filesystem"), Key: "project/child/session.jsonl",
+		DisplayPath: path, FingerprintKey: path,
+		Opaque: JSONLSource{Root: root, Path: path, RelPath: "project/child/session.jsonl"},
+	}}, sources)
+}
+
+func TestJSONLScopedDiscoveryPreservesSymlinkPolicy(t *testing.T) {
+	root := t.TempDir()
+	target := t.TempDir()
+	writeSourceFile(t, filepath.Join(target, "session.jsonl"), "{}\n")
+	link := filepath.Join(root, "linked")
+	file := filepath.Join(root, "copy.jsonl")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+	require.NoError(t, os.Symlink(filepath.Join(target, "session.jsonl"), file))
+	for _, tc := range []struct {
+		name        string
+		dirs, files bool
+		want        []string
+	}{
+		{name: "neither"},
+		{name: "files", files: true, want: []string{file}},
+		{name: "directories", dirs: true, want: []string{filepath.Join(link, "session.jsonl")}},
+		{name: "both", dirs: true, files: true, want: []string{file, filepath.Join(link, "session.jsonl")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set := jsonlSourceSetFromOptions(AgentType("filesystem"), []string{root}, JSONLSourceSetOptions{
+				Recursive: true, FollowSymlinkDirs: tc.dirs, FollowSymlinkFiles: tc.files,
+			})
+			var paths []string
+			err := set.DiscoverScopesEach(t.Context(), []ReconciliationScope{{
+				TraversalRoots: []string{root}, PhysicalProofScopes: []StoredSourceHintScope{
+					{Path: file}, {Path: filepath.Join(link, "session.jsonl")},
+				},
+			}}, func(source SourceRef) error {
+				paths = append(paths, source.DisplayPath)
+				return nil
+			})
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tc.want, paths)
+		})
+	}
+}
 
 func TestJSONLSourceSetShallowDiscoveryAndFilters(t *testing.T) {
 	root := t.TempDir()
@@ -233,7 +302,7 @@ func TestJSONLSourceSetShallowDiscoveryAndFilters(t *testing.T) {
 		}),
 	)
 
-	discovered, err := sources.Discover(context.Background())
+	discovered, err := sources.Discover(t.Context())
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{
@@ -254,7 +323,7 @@ func TestJSONLSourceSetWatchChangedPathFindAndFingerprint(t *testing.T) {
 		WithContentHashing(),
 	)
 
-	plan, err := sources.WatchPlan(context.Background())
+	plan, err := sources.WatchPlan(t.Context())
 	require.NoError(t, err)
 	require.Len(t, plan.Roots, 1)
 	assert.Equal(t, root, plan.Roots[0].Path)
@@ -263,7 +332,7 @@ func TestJSONLSourceSetWatchChangedPathFindAndFingerprint(t *testing.T) {
 	assert.NotEmpty(t, plan.Roots[0].DebounceKey)
 
 	changed, err := sources.SourcesForChangedPath(
-		context.Background(),
+		t.Context(),
 		ChangedPathRequest{Path: path, EventKind: "write", WatchRoot: root},
 	)
 	require.NoError(t, err)
@@ -273,7 +342,7 @@ func TestJSONLSourceSetWatchChangedPathFindAndFingerprint(t *testing.T) {
 	assert.Equal(t, path, changed[0].FingerprintKey)
 
 	ignored, err := sources.SourcesForChangedPath(
-		context.Background(),
+		t.Context(),
 		ChangedPathRequest{
 			Path:      filepath.Join(root, "nested", "notes.txt"),
 			EventKind: "write",
@@ -284,7 +353,7 @@ func TestJSONLSourceSetWatchChangedPathFindAndFingerprint(t *testing.T) {
 	assert.Empty(t, ignored)
 
 	outside, err := sources.SourcesForChangedPath(
-		context.Background(),
+		t.Context(),
 		ChangedPathRequest{
 			Path:      filepath.Join(t.TempDir(), "session-1.jsonl"),
 			EventKind: "write",
@@ -294,14 +363,14 @@ func TestJSONLSourceSetWatchChangedPathFindAndFingerprint(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, outside)
 
-	found, ok, err := sources.FindSource(context.Background(), FindSourceRequest{
+	found, ok, err := sources.FindSource(t.Context(), FindSourceRequest{
 		StoredFilePath: path,
 	})
 	require.NoError(t, err)
 	require.True(t, ok)
 	assert.Equal(t, path, found.DisplayPath)
 
-	foundByID, ok, err := sources.FindSource(context.Background(), FindSourceRequest{
+	foundByID, ok, err := sources.FindSource(t.Context(), FindSourceRequest{
 		RawSessionID: "session-1",
 	})
 	require.NoError(t, err)
@@ -310,7 +379,7 @@ func TestJSONLSourceSetWatchChangedPathFindAndFingerprint(t *testing.T) {
 
 	withoutOpaque := found
 	withoutOpaque.Opaque = nil
-	fingerprint, err := sources.Fingerprint(context.Background(), withoutOpaque)
+	fingerprint, err := sources.Fingerprint(t.Context(), withoutOpaque)
 	require.NoError(t, err)
 
 	info, err := os.Stat(path)
@@ -335,7 +404,7 @@ func TestJSONLSourceSetWatchRootsReturnsBoundedMetadata(t *testing.T) {
 		}),
 	)
 
-	roots, err := sources.WatchRoots(context.Background())
+	roots, err := sources.WatchRoots(t.Context())
 	require.NoError(t, err)
 	require.Len(t, roots, 2)
 	assert.Equal(t, WatchRoot{
@@ -360,7 +429,7 @@ func TestJSONLSourceSetChangedPathClassifiesDeletedFiles(t *testing.T) {
 	)
 
 	changed, err := sources.SourcesForChangedPath(
-		context.Background(),
+		t.Context(),
 		ChangedPathRequest{Path: path, EventKind: "remove", WatchRoot: root},
 	)
 	require.NoError(t, err)
@@ -373,7 +442,7 @@ func TestJSONLSourceSetChangedPathClassifiesDeletedFiles(t *testing.T) {
 	shallowPath := filepath.Join(root, "nested", "ignored.jsonl")
 	shallowSources := NewJSONLSourceSet(AgentCodex, []string{root})
 	changed, err = shallowSources.SourcesForChangedPath(
-		context.Background(),
+		t.Context(),
 		ChangedPathRequest{Path: shallowPath, EventKind: "remove", WatchRoot: root},
 	)
 	require.NoError(t, err)
@@ -390,7 +459,7 @@ func TestJSONLSourceSetChangedPathRejectsExistingNonRegularPath(t *testing.T) {
 	)
 
 	changed, err := sources.SourcesForChangedPath(
-		context.Background(),
+		t.Context(),
 		ChangedPathRequest{Path: path, EventKind: "write", WatchRoot: root},
 	)
 	require.NoError(t, err)
@@ -407,7 +476,7 @@ func TestJSONLSourceSetChangedPathUsesPathOnlyFilterForDeletedFiles(t *testing.T
 	)
 
 	ignored, err := sources.SourcesForChangedPath(
-		context.Background(),
+		t.Context(),
 		ChangedPathRequest{
 			Path:      filepath.Join(root, "session", "notes.jsonl"),
 			EventKind: "remove",
@@ -418,7 +487,7 @@ func TestJSONLSourceSetChangedPathUsesPathOnlyFilterForDeletedFiles(t *testing.T
 	assert.Empty(t, ignored)
 
 	changed, err := sources.SourcesForChangedPath(
-		context.Background(),
+		t.Context(),
 		ChangedPathRequest{
 			Path:      filepath.Join(root, "session", "events.jsonl"),
 			EventKind: "remove",
@@ -444,20 +513,20 @@ func TestJSONLSourceSetDescendPathPrunesSources(t *testing.T) {
 		}),
 	)
 
-	discovered, err := sources.Discover(context.Background())
+	discovered, err := sources.Discover(t.Context())
 	require.NoError(t, err)
 	require.Len(t, discovered, 1)
 	assert.Equal(t, keepPath, discovered[0].DisplayPath)
 
 	changed, err := sources.SourcesForChangedPath(
-		context.Background(),
+		t.Context(),
 		ChangedPathRequest{Path: skipPath, EventKind: "write", WatchRoot: root},
 	)
 	require.NoError(t, err)
 	assert.Empty(t, changed)
 
 	removed, err := sources.SourcesForChangedPath(
-		context.Background(),
+		t.Context(),
 		ChangedPathRequest{
 			Path:      filepath.Join(root, "skip", "removed.jsonl"),
 			EventKind: "remove",
@@ -482,13 +551,13 @@ func TestJSONLSourceSetDuplicateKeysKeepFirstConfiguredRoot(t *testing.T) {
 		}),
 	)
 
-	discovered, err := sources.Discover(context.Background())
+	discovered, err := sources.Discover(t.Context())
 	require.NoError(t, err)
 	require.Len(t, discovered, 1)
 	assert.Equal(t, firstPath, discovered[0].DisplayPath)
 
 	found, ok, err := sources.FindSource(
-		context.Background(),
+		t.Context(),
 		FindSourceRequest{StoredFilePath: secondPath},
 	)
 	require.NoError(t, err)
@@ -496,7 +565,7 @@ func TestJSONLSourceSetDuplicateKeysKeepFirstConfiguredRoot(t *testing.T) {
 	assert.Equal(t, firstPath, found.DisplayPath)
 
 	changed, err := sources.SourcesForChangedPath(
-		context.Background(),
+		t.Context(),
 		ChangedPathRequest{
 			Path:      secondPath,
 			EventKind: "write",
@@ -529,7 +598,7 @@ func TestJSONLSourceSetFindSourceNormalizesRawSessionID(t *testing.T) {
 	)
 
 	found, ok, err := normalizing.FindSource(
-		context.Background(),
+		t.Context(),
 		FindSourceRequest{RawSessionID: "raw:session-1"},
 	)
 	require.NoError(t, err)
@@ -544,7 +613,7 @@ func TestJSONLSourceSetFindSourceNormalizesRawSessionID(t *testing.T) {
 	)
 
 	_, ok, err = unnormalized.FindSource(
-		context.Background(),
+		t.Context(),
 		FindSourceRequest{RawSessionID: "raw:session-1"},
 	)
 	require.NoError(t, err)
@@ -557,11 +626,11 @@ func TestJSONLSourceSetMissingRootAndInvalidLookupAreNoops(t *testing.T) {
 		filepath.Join(root, "missing"),
 	})
 
-	discovered, err := sources.Discover(context.Background())
+	discovered, err := sources.Discover(t.Context())
 	require.NoError(t, err)
 	assert.Empty(t, discovered)
 
-	found, ok, err := sources.FindSource(context.Background(), FindSourceRequest{
+	found, ok, err := sources.FindSource(t.Context(), FindSourceRequest{
 		RawSessionID: "../session",
 	})
 	require.NoError(t, err)

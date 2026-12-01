@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -75,6 +76,9 @@ type RecallExtractServerConfig struct {
 	// APIKeyEnv names the environment variable holding the API key.
 	// Empty means anonymous access.
 	APIKeyEnv string `toml:"api_key_env" json:"api_key_env,omitempty"`
+	// APIKeyFile names a private file holding the API key, read when the
+	// [recall.extract] section loads. It is the alternative to APIKeyEnv.
+	APIKeyFile string `toml:"api_key_file" json:"api_key_file,omitempty"`
 	// Timeout is a parseable duration string applied to each model call.
 	// Distillation calls on local models are slow; default "120s".
 	Timeout string `toml:"timeout" json:"timeout"`
@@ -82,15 +86,32 @@ type RecallExtractServerConfig struct {
 	// Extraction sends transcript content to the endpoint; without this
 	// explicit opt-in, non-loopback endpoints must use HTTPS.
 	AllowHTTP bool `toml:"allow_http" json:"allow_http,omitempty"`
+	// Concurrency is the number of sessions an extraction pass distills in
+	// parallel against this server. Units within one session stay
+	// sequential. Default 1: a single local model divides the same compute
+	// between parallel requests, while hosted endpoints and servers that
+	// batch concurrent requests finish a backlog faster with more.
+	Concurrency int `toml:"concurrency" json:"concurrency"`
+
+	// apiKey holds the key read from APIKeyFile.
+	apiKey string
 }
 
-// APIKey reads the API key from the environment variable named by
-// APIKeyEnv. Returns "" when APIKeyEnv is unset.
-func (s RecallExtractServerConfig) APIKey() string {
-	if s.APIKeyEnv == "" {
-		return ""
+// APIKey returns the key read when the config loaded. Otherwise it reads
+// APIKeyFile, which a command that loaded the config without the
+// [recall.extract] scope has not read yet, or the environment variable
+// APIKeyEnv names. It returns "" when no key is set.
+func (s RecallExtractServerConfig) APIKey() (string, error) {
+	if s.apiKey != "" {
+		return s.apiKey, nil
 	}
-	return os.Getenv(s.APIKeyEnv)
+	if strings.TrimSpace(s.APIKeyFile) != "" {
+		return readSettingSecretFile("api_key_file", s.APIKeyFile)
+	}
+	if s.APIKeyEnv == "" {
+		return "", nil
+	}
+	return os.Getenv(s.APIKeyEnv), nil
 }
 
 // RecallExtractPromptsConfig selects the prompt profile and optional
@@ -151,6 +172,32 @@ func (c RecallExtractConfig) AllowCandidateFindings() bool {
 // Validate checks the extraction config for internal consistency. When the
 // section is disabled, it validates only CandidateFindings because the
 // reconcile-only daemon path still applies that policy to a serving corpus.
+// resolveRecallExtractSecrets validates the section and, when extraction is
+// enabled, reads each server's api_key_file.
+func resolveRecallExtractSecrets(c *RecallExtractConfig) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	if !c.Enabled {
+		return nil
+	}
+	for _, name := range sortedRecallServerNames(c.Servers) {
+		server := c.Servers[name]
+		if strings.TrimSpace(server.APIKeyFile) == "" {
+			continue
+		}
+		key, err := readSettingSecretFile(
+			fmt.Sprintf("[recall.extract.servers.%s] api_key_file", name),
+			server.APIKeyFile)
+		if err != nil {
+			return err
+		}
+		server.apiKey = key
+		c.Servers[name] = server
+	}
+	return nil
+}
+
 func (c RecallExtractConfig) Validate() error {
 	switch c.CandidateFindings {
 	case "", RecallCandidateFindingsBlock, RecallCandidateFindingsAllow:
@@ -164,13 +211,11 @@ func (c RecallExtractConfig) Validate() error {
 		return nil
 	}
 	if strings.TrimSpace(c.Model) == "" {
-		return fmt.Errorf(
-			"[recall.extract] model is required when extraction is enabled")
+		return errors.New("[recall.extract] model is required when extraction is enabled")
 	}
 	if len(c.Servers) == 0 {
-		return fmt.Errorf(
-			"[recall.extract] at least one server is required; define one " +
-				"under [recall.extract.servers.<name>]")
+		return errors.New("[recall.extract] at least one server is required; define one " +
+			"under [recall.extract.servers.<name>]")
 	}
 	if c.Server == "" && len(c.Servers) > 1 {
 		return fmt.Errorf(
@@ -218,9 +263,8 @@ func (c RecallExtractConfig) Validate() error {
 			c.BackstopInterval, err)
 	}
 	if backstop == 0 {
-		return fmt.Errorf(
-			"[recall.extract] backstop_interval must not be zero; " +
-				"use a negative value to disable or omit for the 1h default")
+		return errors.New("[recall.extract] backstop_interval must not be zero; " +
+			"use a negative value to disable or omit for the 1h default")
 	}
 	backoff, err := time.ParseDuration(c.FailureBackoff)
 	if err != nil {
@@ -234,10 +278,9 @@ func (c RecallExtractConfig) Validate() error {
 			c.FailureBackoff)
 	}
 	if backoff == 0 {
-		return fmt.Errorf(
-			"[recall.extract] failure_backoff must not be zero; a failed " +
-				"session would retry a model call on every pass — omit it " +
-				"for the 1h default")
+		return errors.New("[recall.extract] failure_backoff must not be zero; a failed " +
+			"session would retry a model call on every pass — omit it " +
+			"for the 1h default")
 	}
 	return nil
 }
@@ -256,6 +299,10 @@ func (s RecallExtractServerConfig) validate(name string) error {
 	if err := ValidateExtractTransport(u, s.AllowHTTP); err != nil {
 		return fmt.Errorf("[recall.extract.servers.%s] %w", name, err)
 	}
+	if err := oneSecretSource(fmt.Sprintf("[recall.extract.servers.%s]", name),
+		"api_key_env", s.APIKeyEnv, "api_key_file", s.APIKeyFile); err != nil {
+		return err
+	}
 	timeout, err := time.ParseDuration(s.Timeout)
 	if err != nil {
 		return fmt.Errorf(
@@ -267,6 +314,11 @@ func (s RecallExtractServerConfig) validate(name string) error {
 			"[recall.extract.servers.%s] timeout must be positive, got %q: "+
 				"without an HTTP deadline one hung request stalls "+
 				"extraction indefinitely", name, s.Timeout)
+	}
+	if s.Concurrency <= 0 {
+		return fmt.Errorf(
+			"[recall.extract.servers.%s] concurrency must be greater than 0, "+
+				"got %d", name, s.Concurrency)
 	}
 	return nil
 }
@@ -380,15 +432,20 @@ func ValidateExtractTransport(u *url.URL, allowHTTP bool) error {
 			"accept that risk explicitly", redactedEndpointURL(u))
 }
 
-// normalizedRecallExtractServers fills each named server's unset timeout
-// with the 120s default.
+// normalizedRecallExtractServers fills each named server's unset transport
+// fields with their defaults (timeout "120s", concurrency 1). meta.IsDefined
+// distinguishes an unset concurrency from an explicit zero, which stays zero
+// so validation rejects it instead of silently substituting the default.
 func normalizedRecallExtractServers(
-	servers map[string]RecallExtractServerConfig,
+	servers map[string]RecallExtractServerConfig, meta toml.MetaData,
 ) map[string]RecallExtractServerConfig {
 	out := make(map[string]RecallExtractServerConfig, len(servers))
 	for name, s := range servers {
 		if s.Timeout == "" {
 			s.Timeout = "120s"
+		}
+		if !meta.IsDefined("recall", "extract", "servers", name, "concurrency") {
+			s.Concurrency = 1
 		}
 		out[name] = s
 	}
@@ -423,7 +480,7 @@ func (c *Config) mergeRecallExtractTOML(file RecallConfig, meta toml.MetaData) {
 		extract.Server = file.Extract.Server
 	}
 	if len(file.Extract.Servers) > 0 {
-		extract.Servers = normalizedRecallExtractServers(file.Extract.Servers)
+		extract.Servers = normalizedRecallExtractServers(file.Extract.Servers, meta)
 	}
 	if meta.IsDefined("recall", "extract", "max_window_chars") {
 		extract.MaxWindowChars = file.Extract.MaxWindowChars

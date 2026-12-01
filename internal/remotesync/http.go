@@ -1,56 +1,55 @@
 package remotesync
 
 import (
-	"bytes"
-	"compress/gzip"
 	"context"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
+	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
+	"time"
+
+	"go.kenn.io/kit/spill"
 
 	"go.kenn.io/agentsview/internal/db"
 	syncpkg "go.kenn.io/agentsview/internal/sync"
 )
 
-// HTTPSyncLifecycle observes the preparation and atomic rebuild work for one
-// HTTP host. Callbacks run synchronously around the operation they describe.
-type HTTPSyncLifecycle struct {
+// RemoteSyncLifecycle observes the preparation and atomic rebuild work for one
+// remote host. Callbacks run synchronously around the operation they describe.
+type RemoteSyncLifecycle struct {
 	PrepareStarted  func()
 	PrepareFinished func(error)
 	RebuildStarted  func()
 	RebuildFinished func(syncpkg.SyncStats, error)
 }
 
-type HTTPSync struct {
-	Host                    string
-	URL                     string
-	Token                   string
+type RemoteSync struct {
+	Host string
+	// Source fetches the remote half of the sync. Required.
+	Source                  Source
 	Full                    bool
 	FullReason              FullImportReason
 	DataDir                 string
 	DB                      *db.DB
 	BlockedResultCategories []string
 	Progress                syncpkg.ProgressFunc
-	Client                  *http.Client
-	Lifecycle               *HTTPSyncLifecycle
-	runPrepare              func(context.Context) (*PreparedHTTP, error)
+	Lifecycle               *RemoteSyncLifecycle
+	runPrepare              func(context.Context) (*PreparedRemote, error)
 	removeArchiveSpool      func(string) error
+	acquireMirrorLock       func(context.Context, string) (*MirrorLockHandle, error)
 }
 
 // forceParseRequested distinguishes an operator-requested full sync from a
 // complete source scan required by an automatic data rebuild. A blank reason
 // retains the historical meaning of Full for direct callers.
-func (hs HTTPSync) forceParseRequested() bool {
+func (hs RemoteSync) forceParseRequested() bool {
 	return hs.Full && (hs.FullReason == "" || hs.FullReason == FullImportExplicit)
 }
 
-func (hs HTTPSync) forceFullParseAfterCacheRequested() bool {
+func (hs RemoteSync) forceFullParseAfterCacheRequested() bool {
 	return hs.Full && !hs.forceParseRequested()
 }
 
@@ -61,7 +60,7 @@ func (hs HTTPSync) forceFullParseAfterCacheRequested() bool {
 type PreparedCleanupError struct {
 	mu       sync.Mutex
 	cause    error
-	prepared *PreparedHTTP
+	prepared *PreparedRemote
 }
 
 func (e *PreparedCleanupError) Error() string { return e.cause.Error() }
@@ -85,7 +84,7 @@ func (e *PreparedCleanupError) RetryCleanup() error {
 	return nil
 }
 
-func (hs HTTPSync) Run(ctx context.Context) (stats SyncStats, err error) {
+func (hs RemoteSync) Run(ctx context.Context) (stats SyncStats, err error) {
 	prepare := hs.Prepare
 	if hs.runPrepare != nil {
 		prepare = hs.runPrepare
@@ -113,13 +112,14 @@ func (hs HTTPSync) Run(ctx context.Context) (stats SyncStats, err error) {
 	return prepared.ImportActive(ctx)
 }
 
-func (hs HTTPSync) importRoot(
+func (hs RemoteSync) importRoot(
 	ctx context.Context, targets TargetSet, root string,
 ) (SyncStats, error) {
 	stats, err := Importer{
 		Host:                    hs.Host,
 		Full:                    hs.Full,
 		RequireComplete:         true,
+		completeSourceMirror:    true,
 		DB:                      hs.DB,
 		BlockedResultCategories: hs.BlockedResultCategories,
 		Progress:                hs.Progress,
@@ -140,116 +140,51 @@ func (hs HTTPSync) importRoot(
 	return stats, nil
 }
 
-func (hs HTTPSync) fetchManifest(
-	ctx context.Context, client *http.Client, targets TargetSet,
-) (Manifest, bool, error) {
-	body, err := json.Marshal(targets)
-	if err != nil {
-		return Manifest{}, false, err
-	}
-	req, err := http.NewRequestWithContext(
-		ctx, http.MethodPost, hs.endpoint("/api/v1/remote-sync/manifest"),
-		bytes.NewReader(body),
-	)
-	if err != nil {
-		return Manifest{}, false, err
-	}
-	hs.authorize(req)
-	SetProtocolHeader(req.Header)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept-Encoding", "gzip")
-	resp, err := client.Do(req)
-	if err != nil {
-		return Manifest{}, false, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotImplemented {
-		if err := ValidateProtocolHeader(resp.Header); err != nil {
-			return Manifest{}, false, err
-		}
-		return Manifest{}, false, nil
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return Manifest{}, false, httpStatusError(resp)
-	}
-	if err := ValidateProtocolHeader(resp.Header); err != nil {
-		return Manifest{}, false, err
-	}
-	bodyReader := &httpBodyReader{r: resp.Body}
-	reader := io.Reader(bodyReader)
-	if resp.Header.Get("Content-Encoding") == "gzip" {
-		gz, err := gzip.NewReader(bodyReader)
-		if err != nil {
-			if bodyReader.err != nil {
-				err = bodyReader.err
-			}
-			return Manifest{}, false, fmt.Errorf("decode manifest gzip: %w", err)
-		}
-		defer gz.Close()
-		reader = gz
-	}
-	var manifest Manifest
-	if err := json.UnmarshalRead(reader, &manifest); err != nil {
-		if bodyReader.err != nil {
-			err = bodyReader.err
-		}
-		return Manifest{}, false, fmt.Errorf("decode remote manifest: %w", err)
-	}
-	return manifest, true, nil
-}
-
-func (hs HTTPSync) downloadIntoMirror(
+func (hs RemoteSync) downloadIntoMirror(
 	ctx context.Context,
-	client *http.Client,
 	targets TargetSet,
 	fetch []string,
 	full bool,
 	mirrorRoot string,
+) error {
+	return hs.downloadFilesIntoMirror(
+		ctx, targets, fetch, full, mirrorRoot,
+		fmt.Sprintf("%d changed files", len(fetch)),
+	)
+}
+
+// downloadFilesIntoMirror is downloadIntoMirror with files naming the fetched
+// files in its progress labels.
+func (hs RemoteSync) downloadFilesIntoMirror(
+	ctx context.Context,
+	targets TargetSet,
+	fetch []string,
+	full bool,
+	mirrorRoot string,
+	files string,
 ) (err error) {
 	request := ArchiveRequest{TargetSet: targets}
-	downloadLabel := fmt.Sprintf(
-		"Downloading %d changed files from %s", len(fetch), hs.Host,
-	)
-	extractLabel := fmt.Sprintf(
-		"Extracting %d changed files from %s", len(fetch), hs.Host,
-	)
+	downloadLabel := fmt.Sprintf("Downloading %s from %s", files, hs.Host)
+	extractLabel := fmt.Sprintf("Extracting %s from %s", files, hs.Host)
 	if full {
-		downloadLabel = fmt.Sprintf("Downloading session archive from %s", hs.Host)
-		extractLabel = fmt.Sprintf("Extracting session archive from %s", hs.Host)
+		downloadLabel = "Downloading session archive from " + hs.Host
+		extractLabel = "Extracting session archive from " + hs.Host
 	} else {
 		request.DeltaFiles = fetch
+		request.DeltaAppends = mirrorDeltaAppends(mirrorRoot, fetch)
 	}
-	body, err := json.Marshal(request)
+	downloadStarted := time.Now()
+	stream, err := hs.Source.Archive(ctx, request)
 	if err != nil {
 		return err
-	}
-	req, err := http.NewRequestWithContext(
-		ctx, http.MethodPost, hs.endpoint("/api/v1/remote-sync/archive"),
-		bytes.NewReader(body),
-	)
-	if err != nil {
-		return err
-	}
-	hs.authorize(req)
-	SetProtocolHeader(req.Header)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept-Encoding", "gzip")
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		if err := ValidateProtocolHeader(resp.Header); err != nil {
-			_ = resp.Body.Close()
-			return err
-		}
 	}
 	archive, err := hs.downloadArchive(
-		ctx, resp, downloadLabel, filepath.Dir(mirrorRoot),
+		ctx, stream, downloadLabel, filepath.Dir(mirrorRoot),
 	)
 	if err != nil {
 		return err
 	}
+	downloadDuration := time.Since(downloadStarted)
 	defer func() {
 		if cleanupErr := archive.Close(); cleanupErr != nil {
 			err = retainDownloadedArchiveCleanup(
@@ -257,9 +192,14 @@ func (hs HTTPSync) downloadIntoMirror(
 			)
 		}
 	}()
-	if err := RemoveMirrorFetchFiles(mirrorRoot, fetch); err != nil {
+	// A file offered for append keeps its mirror copy: an appended entry
+	// continues it, and a whole-file entry replaces it.
+	if err := RemoveMirrorFetchFiles(
+		mirrorRoot, filesWithoutAppends(fetch, request.DeltaAppends),
+	); err != nil {
 		return err
 	}
+	extractStarted := time.Now()
 	var extractErr error
 	if full && fetch != nil {
 		selected := make(map[string]struct{}, len(fetch))
@@ -273,83 +213,128 @@ func (hs HTTPSync) downloadIntoMirror(
 		extractErr = archive.extractSelected(
 			ctx, mirrorRoot, selected, hs.Progress, extractLabel,
 		)
-	} else {
+	} else if len(request.DeltaAppends) == 0 {
 		extractErr = archive.extract(ctx, mirrorRoot, hs.Progress, extractLabel)
+	} else {
+		// Only a request that offered appends needs the extracted names. Its
+		// archive holds at most the batch of files it asked for, so the set
+		// stays as small as the batch. A full archive never records names.
+		var extracted map[string]struct{}
+		extracted, extractErr = archive.extractRecording(
+			ctx, mirrorRoot, hs.Progress, extractLabel,
+		)
+		if extractErr == nil {
+			// A file that vanished remotely after the manifest has no entry.
+			// Drop its kept copy, as the up-front eviction does for the rest.
+			extractErr = RemoveMirrorFetchFiles(
+				mirrorRoot, omittedAppends(request.DeltaAppends, extracted),
+			)
+		}
 	}
+	hs.logArchiveTransfer(archive, downloadDuration, extractStarted)
 	if extractErr != nil {
 		return fmt.Errorf("extract archive into mirror: %w", extractErr)
 	}
 	return nil
 }
 
-func (hs HTTPSync) fetchTargets(
+// applyLargeMirrorChange applies a change too large to hold in memory, one
+// batch of paths at a time. Deletions go first so remote file/directory type
+// changes cannot wedge the mirror. Fetches go out as delta archive requests
+// of at most mirrorBatchBytes of paths each. When every manifest file
+// changed, or the remote refuses a delta request, one full archive replaces
+// the fetched files instead. The journal is a full import by then, so
+// extracting the whole archive leaves nothing unrecorded.
+func (hs RemoteSync) applyLargeMirrorChange(
 	ctx context.Context,
-	client *http.Client,
-) (TargetSet, error) {
-	req, err := http.NewRequestWithContext(
-		ctx, http.MethodGet, hs.endpoint("/api/v1/remote-sync/targets"), nil,
-	)
-	if err != nil {
-		return TargetSet{}, err
-	}
-	hs.authorize(req)
-	SetProtocolHeader(req.Header)
-	resp, err := client.Do(req)
-	if err != nil {
-		return TargetSet{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return TargetSet{}, httpStatusError(resp)
-	}
-	if err := ValidateProtocolHeader(resp.Header); err != nil {
-		return TargetSet{}, err
-	}
-	var targets TargetSet
-	bodyReader := &httpBodyReader{r: resp.Body}
-	if err := json.UnmarshalRead(bodyReader, &targets); err != nil {
-		if bodyReader.err != nil {
-			err = bodyReader.err
+	targets TargetSet,
+	delta MirrorDelta,
+	mirrorRoot string,
+) error {
+	for batch, err := range pathBatches(delta.Deletions, mirrorBatchBytes) {
+		if err != nil {
+			return err
 		}
-		return TargetSet{}, fmt.Errorf("decode remote targets: %w", err)
+		if err := ApplyMirrorDeletions(mirrorRoot, batch); err != nil {
+			return err
+		}
 	}
-	return targets, nil
+	if delta.Fetch.Len() == 0 {
+		return nil
+	}
+	if delta.Fetch.Len() < delta.Total {
+		refused, err := hs.downloadMirrorBatches(ctx, targets, delta.Fetch, mirrorRoot)
+		if err != nil || !refused {
+			return err
+		}
+		hs.reportProgressDetail(hs.Host +
+			" refused a partial download; downloading the full session archive instead")
+	}
+	// The full archive omits a file that vanished after the manifest listed
+	// it, so the old copies go first.
+	for batch, err := range pathBatches(delta.Fetch, mirrorBatchBytes) {
+		if err != nil {
+			return err
+		}
+		if err := RemoveMirrorTypeConflicts(mirrorRoot, batch); err != nil {
+			return err
+		}
+		if err := RemoveMirrorFetchFiles(mirrorRoot, batch); err != nil {
+			return err
+		}
+	}
+	return hs.downloadIntoMirror(ctx, targets, nil, true, mirrorRoot)
 }
 
-func (hs HTTPSync) downloadAndExtract(
+// downloadMirrorBatches fetches the listed files as delta archive requests,
+// one batch at a time. It stops and reports refused when the remote refuses
+// a delta request.
+func (hs RemoteSync) downloadMirrorBatches(
 	ctx context.Context,
-	client *http.Client,
 	targets TargetSet,
-) (root string, err error) {
-	body, err := json.Marshal(targets)
-	if err != nil {
-		return "", err
-	}
-	req, err := http.NewRequestWithContext(
-		ctx, http.MethodPost, hs.endpoint("/api/v1/remote-sync/archive"), bytes.NewReader(body),
-	)
-	if err != nil {
-		return "", err
-	}
-	hs.authorize(req)
-	SetProtocolHeader(req.Header)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept-Encoding", "gzip")
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		if err := ValidateProtocolHeader(resp.Header); err != nil {
-			_ = resp.Body.Close()
-			return "", err
+	fetch *spill.List,
+	mirrorRoot string,
+) (refused bool, err error) {
+	number, done := 0, 0
+	for batch, err := range pathBatches(fetch, mirrorBatchBytes) {
+		if err != nil {
+			return false, err
+		}
+		if err := RemoveMirrorTypeConflicts(mirrorRoot, batch); err != nil {
+			return false, err
+		}
+		number++
+		done += len(batch)
+		files := fmt.Sprintf("%d changed files", len(batch))
+		if number > 1 || done < fetch.Len() {
+			files = fmt.Sprintf("batch %d (%d of %d changed files)", number, done, fetch.Len())
+		}
+		err = hs.downloadFilesIntoMirror(ctx, targets, batch, false, mirrorRoot, files)
+		if isRemoteRefusal(err) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
 		}
 	}
-	downloadLabel := fmt.Sprintf("Downloading session archive from %s", hs.Host)
-	archive, err := hs.downloadArchive(ctx, resp, downloadLabel, os.TempDir())
+	return false, nil
+}
+
+func (hs RemoteSync) downloadAndExtract(
+	ctx context.Context,
+	targets TargetSet,
+) (root string, err error) {
+	downloadStarted := time.Now()
+	stream, err := hs.Source.Archive(ctx, ArchiveRequest{TargetSet: targets})
 	if err != nil {
 		return "", err
 	}
+	downloadLabel := "Downloading session archive from " + hs.Host
+	archive, err := hs.downloadArchive(ctx, stream, downloadLabel, os.TempDir())
+	if err != nil {
+		return "", err
+	}
+	downloadDuration := time.Since(downloadStarted)
 	var tmpDir string
 	defer func() {
 		cleanupErr := archive.Close()
@@ -380,28 +365,35 @@ func (hs HTTPSync) downloadAndExtract(
 	if err != nil {
 		return "", fmt.Errorf("create temp dir: %w", err)
 	}
-	extractLabel := fmt.Sprintf("Extracting session archive from %s", hs.Host)
-	if err := archive.extract(ctx, tmpDir, hs.Progress, extractLabel); err != nil {
-		return "", err
+	extractLabel := "Extracting session archive from " + hs.Host
+	extractStarted := time.Now()
+	extractErr := archive.extract(ctx, tmpDir, hs.Progress, extractLabel)
+	hs.logArchiveTransfer(archive, downloadDuration, extractStarted)
+	if extractErr != nil {
+		return "", extractErr
 	}
 	return tmpDir, nil
 }
 
-func (hs HTTPSync) report(progress syncpkg.Progress) {
+// logArchiveTransfer records how one archive's download and extraction
+// split their time, so slow syncs show which side to look at.
+func (hs RemoteSync) logArchiveTransfer(
+	archive *downloadedArchive, download time.Duration, extractStarted time.Time,
+) {
+	log.Printf("remote sync archive: host=%s encoding=%q wire_bytes=%d "+
+		"download_duration=%s extract_duration=%s",
+		hs.Host, archive.encoding, archive.bytes, download.Round(time.Millisecond),
+		time.Since(extractStarted).Round(time.Millisecond))
+}
+
+func (hs RemoteSync) report(progress syncpkg.Progress) {
 	if hs.Progress != nil {
 		hs.Progress(progress)
 	}
 }
 
-func (hs HTTPSync) reportProgressDetail(detail string) {
+func (hs RemoteSync) reportProgressDetail(detail string) {
 	hs.report(syncpkg.Progress{Detail: detail})
-}
-
-func positiveContentLength(n int64) int64 {
-	if n > 0 {
-		return n
-	}
-	return 0
 }
 
 type progressReader struct {
@@ -418,41 +410,4 @@ func (r *progressReader) Read(p []byte) (int, error) {
 		r.report(r.done, r.total)
 	}
 	return n, err
-}
-
-func (hs HTTPSync) endpoint(path string) string {
-	return strings.TrimRight(hs.URL, "/") + path
-}
-
-func (hs HTTPSync) authorize(req *http.Request) {
-	if hs.Token == "" {
-		return
-	}
-	req.Header.Set("Authorization", "Bearer "+hs.Token)
-}
-
-// StatusError reports a non-2xx response from a remote daemon's
-// remote-sync endpoints. Detail carries the (untrusted) response
-// body for local logs; user-facing summaries should rely on Code.
-type StatusError struct {
-	Code   int
-	Status string
-	Detail string
-}
-
-func (e *StatusError) Error() string {
-	msg := e.Detail
-	if msg == "" {
-		msg = e.Status
-	}
-	return fmt.Sprintf("remote sync %s: %s", e.Status, msg)
-}
-
-func httpStatusError(resp *http.Response) error {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return &StatusError{
-		Code:   resp.StatusCode,
-		Status: resp.Status,
-		Detail: strings.TrimSpace(string(body)),
-	}
 }

@@ -1,22 +1,30 @@
 // @vitest-environment jsdom
+import { reportErrorShown } from "../../utils/telemetry.js";
+vi.mock("../../utils/telemetry.js", () => ({ reportErrorShown: vi.fn() }));
+import { SessionsService } from "../../api/generated/index";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { mount, tick, unmount } from "svelte";
 import type { Session } from "../../api/types.js";
+import { ui } from "../../stores/ui.svelte.js";
+import { msg } from "../../utils/test-messages.js";
+import { fileReferences } from "../../stores/file-references.svelte.js";
 import { setLocale } from "../../i18n/index.js";
 // @ts-ignore
 import SubagentInline from "./SubagentInline.svelte";
 
-const { getMessages, getSession, childSessions, callGenerated } = vi.hoisted(() => ({
+const { getMessages, getSession, childSessions } = vi.hoisted(() => ({
   getMessages: vi.fn(),
   getSession: vi.fn(),
   childSessions: new Map<string, Session>(),
-  callGenerated: vi.fn((request: () => Promise<unknown>, _signal?: AbortSignal) => request()),
 }));
 
-vi.mock("../../api/runtime.js", () => ({
-  callGenerated,
-  isAbortError: vi.fn(() => false),
-}));
+vi.mock("../../api/runtime.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../api/runtime.js")>();
+  return {
+    ...actual,
+    isAbortError: vi.fn(() => false),
+  };
+});
 
 vi.mock("../../api/generated/index", () => ({
   SessionsService: {
@@ -43,6 +51,17 @@ vi.mock("../../stores/router.svelte.js", () => ({
 
 function makeSession(overrides: Partial<Session> = {}): Session {
   return {
+    compaction_count: 0,
+    consecutive_failure_max: 0,
+    edit_churn_count: 0,
+    ended_with_role: "",
+    final_failure_streak: 0,
+    mid_task_compaction_count: 0,
+    outcome: "",
+    outcome_confidence: "",
+    secret_leak_count: 0,
+    tool_failure_signal_count: 0,
+    tool_retry_count: 0,
     id: "subagent-session-id",
     project: "proj-a",
     machine: "mac",
@@ -63,24 +82,93 @@ function makeSession(overrides: Partial<Session> = {}): Session {
 }
 
 afterEach(() => {
+  fileReferences.enabled = false;
+  fileReferences.reset();
   setLocale("en");
   childSessions.clear();
   getMessages.mockReset();
   getSession.mockReset();
-  callGenerated.mockReset();
-  callGenerated.mockImplementation((request: () => Promise<unknown>, _signal?: AbortSignal) =>
-    request(),
-  );
+
   document.body.innerHTML = "";
 });
 
 describe("SubagentInline", () => {
-  it("aborts the nested read when collapsed", async () => {
-    const signals: AbortSignal[] = [];
-    callGenerated.mockImplementation((request, signal) => {
-      signals.push(signal as AbortSignal);
-      return request();
+  it("routes child hooks to cards only when Hooks is visible", async () => {
+    const original = new Set(ui.visibleBlocks);
+    getMessages.mockResolvedValue({
+      messages: [
+        msg({
+          is_system: true,
+          source_type: "attachment",
+          source_subtype: "hook_additional_context",
+          content: "Content:\nchild hook context",
+        }),
+      ],
+      count: 1,
     });
+    getSession.mockResolvedValue(makeSession());
+    try {
+      for (const visible of [true, false]) {
+        ui.setBlockVisible("hook", visible);
+        const component = mount(SubagentInline, {
+          target: document.body,
+          props: { sessionId: "subagent-session-id" },
+        });
+        try {
+          await tick();
+          document.querySelector<HTMLButtonElement>(".subagent-toggle")!.click();
+          await vi.waitUntil(
+            () =>
+              document.querySelector(".subagent-messages") &&
+              !document.querySelector(".subagent-status"),
+          );
+          expect(!!document.querySelector(".system-boundary")).toBe(visible);
+        } finally {
+          await unmount(component);
+        }
+      }
+    } finally {
+      ui.visibleBlocks = original;
+    }
+  });
+
+  it.each([true, false])(
+    "explains file matches when expanded with Docbank enabled=%s",
+    async (enabled) => {
+      fileReferences.enabled = enabled;
+      getMessages.mockResolvedValueOnce({ messages: [], count: 0 });
+      getSession.mockResolvedValueOnce(makeSession());
+      const component = mount(SubagentInline, {
+        target: document.body,
+        props: { sessionId: "subagent-session-id" },
+      });
+      await tick();
+      expect(document.body.textContent).not.toContain(
+        "File matches appear when opened as a session.",
+      );
+      document.querySelector<HTMLButtonElement>(".subagent-toggle")!.click();
+      await vi.waitFor(() => expect(document.body.textContent).toContain("No messages"));
+      expect(
+        document.body.textContent?.includes("File matches appear when opened as a session."),
+      ).toBe(enabled);
+      await unmount(component);
+    },
+  );
+
+  it("reports the session kind when expanded messages fail", async () => {
+    getMessages.mockRejectedValueOnce(new Error("Messages failed"));
+    getSession.mockResolvedValueOnce(makeSession());
+    const component = mount(SubagentInline, {
+      target: document.body,
+      props: { sessionId: "subagent-session-id" },
+    });
+    await tick();
+    document.querySelector<HTMLButtonElement>(".subagent-toggle")!.click();
+    await vi.waitFor(() => expect(reportErrorShown).toHaveBeenCalledExactlyOnceWith("session"));
+    unmount(component);
+  });
+
+  it("aborts the nested read when collapsed", async () => {
     getMessages.mockImplementationOnce(() => new Promise(() => {}));
     getSession.mockImplementationOnce(() => new Promise(() => {}));
     const component = mount(SubagentInline, {
@@ -95,8 +183,22 @@ describe("SubagentInline", () => {
     toggle.click();
     await tick();
 
-    expect(signals).toHaveLength(2);
-    expect(signals.every((signal) => signal.aborted)).toBe(true);
+    expect([
+      ...vi
+        .mocked(SessionsService.getApiV1SessionsByIdMessages)
+        .mock.calls.map((call) => call[2]?.signal),
+      ...vi.mocked(SessionsService.getApiV1SessionsById).mock.calls.map((call) => call[1]?.signal),
+    ]).toHaveLength(2);
+    expect(
+      [
+        ...vi
+          .mocked(SessionsService.getApiV1SessionsByIdMessages)
+          .mock.calls.map((call) => call[2]?.signal),
+        ...vi
+          .mocked(SessionsService.getApiV1SessionsById)
+          .mock.calls.map((call) => call[1]?.signal),
+      ].every((signal) => signal?.aborted),
+    ).toBe(true);
     unmount(component);
   });
 
@@ -152,7 +254,7 @@ describe("SubagentInline", () => {
 
     document.querySelector<HTMLButtonElement>(".subagent-toggle")?.click();
     await vi.waitFor(() => {
-      expect(document.querySelector(".toggle-tokens")?.textContent).toContain("2.4k ctx / 180 out");
+      expect(document.querySelector(".toggle-tokens")?.textContent).toContain("2.4K ctx / 180 out");
     });
 
     unmount(component);

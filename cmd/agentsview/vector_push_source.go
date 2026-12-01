@@ -1,5 +1,5 @@
-// ABOUTME: pg push adapter exposing the local vectors.db active generation
-// ABOUTME: to internal/postgres as a lazily-opened read-only VectorPushSource.
+// ABOUTME: replica push adapter exposing the local vectors.db active generation
+// ABOUTME: to replica pushes as a lazily-opened read-only storage.VectorPushSource.
 package main
 
 import (
@@ -12,12 +12,12 @@ import (
 	"sync"
 
 	"go.kenn.io/agentsview/internal/config"
-	"go.kenn.io/agentsview/internal/postgres"
+	"go.kenn.io/agentsview/internal/storage"
 	"go.kenn.io/agentsview/internal/vector"
 )
 
 // vectorPushSource adapts a read-only vector.Index to
-// postgres.VectorPushSource, opening vectors.db lazily so a pg push whose
+// storage.VectorPushSource, opening vectors.db lazily so a pg push whose
 // target has vectors disabled never touches the file. Only a successful open is
 // memoized; a missing file or open failure is never cached, so a daemon push
 // that starts before embeddings exist picks up a build that lands afterward.
@@ -25,9 +25,10 @@ import (
 // read-only handle stays open for the adapter's lifetime; the creator owns
 // that lifetime and must release it via closeVectorPushSource — per push in
 // PGPush, at loop exit in the watch path (which reuses one adapter across
-// reconnects) — since postgres.Sync never closes its source.
+// reconnects) — since the pusher never closes its source.
 type vectorPushSource struct {
-	cfg config.Config
+	cfg     config.Config
+	adopted bool
 
 	mu sync.Mutex
 	ix *vector.Index
@@ -35,21 +36,21 @@ type vectorPushSource struct {
 
 // newVectorPushSource returns a lazy vectors.db push adapter, or nil when
 // [vector] is disabled: there is then no vectors.db to open and nothing to
-// push, and a nil source leaves postgres.Sync's vector phase skipped.
-func newVectorPushSource(appCfg config.Config) postgres.VectorPushSource {
-	if !appCfg.Vector.Enabled {
+// push, and a nil source leaves the pusher's vector phase skipped.
+func newVectorPushSource(appCfg config.Config) storage.VectorPushSource {
+	if appCfg.ArchiveContent.UsageOnly() || !appCfg.Vector.Enabled {
 		return nil
 	}
 	return &vectorPushSource{cfg: appCfg}
 }
 
 // closeVectorPushSource releases a push source's memoized read-only
-// vectors.db handle. postgres.Sync never closes its source — the creator
+// vectors.db handle. the pusher never closes its source — the creator
 // owns the handle's lifetime — so every call site that builds a source must
 // close it when the push (or watch loop) is done, or repeated pushes leak
 // one SQLite handle each. Safe on a nil source and on sources holding no
 // handle.
-func closeVectorPushSource(src postgres.VectorPushSource) {
+func closeVectorPushSource(src storage.VectorPushSource) {
 	c, ok := src.(io.Closer)
 	if !ok {
 		return
@@ -64,10 +65,11 @@ func closeVectorPushSource(src postgres.VectorPushSource) {
 // call — a daemon push that starts before embeddings exist — reopens and picks
 // up a build that lands afterward. A nil index without error means the file is
 // absent ("nothing to push"); the pointer's own nil checks gate every
-// dereference.
+// dereference. The caller must hold s.mu.
 func (s *vectorPushSource) openIndex(ctx context.Context) (*vector.Index, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if !s.cfg.Vector.Enabled {
+		return nil, nil
+	}
 	if s.ix != nil {
 		return s.ix, nil
 	}
@@ -100,9 +102,27 @@ func (s *vectorPushSource) Close() error {
 	return err
 }
 
+// reconfigure points later exports at cfg's vectors.db by dropping the
+// memoized handle. BeginExport holds s.mu until its snapshot exists; an export
+// already running keeps its own read transaction.
+func (s *vectorPushSource) reconfigure(cfg config.Config) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg = cfg
+	if s.ix == nil {
+		return
+	}
+	if err := s.ix.Close(); err != nil {
+		log.Printf("closing vectors.db push source: %v", err)
+	}
+	s.ix = nil
+}
+
 func (s *vectorPushSource) BeginExport(
 	ctx context.Context, sessionIDs []string,
-) (postgres.VectorExport, bool, error) {
+) (storage.VectorExport, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	ix, err := s.openIndex(ctx)
 	if err != nil || ix == nil {
 		return nil, false, err
@@ -110,28 +130,57 @@ func (s *vectorPushSource) BeginExport(
 	exp, ok, err := ix.BeginExport(ctx, sessionIDs)
 	if err != nil {
 		if errors.Is(err, vector.ErrExportNotReady) {
-			return nil, false, fmt.Errorf("%w: %v", postgres.ErrVectorSourceNotReady, err)
+			return nil, false, fmt.Errorf("%w: %w", storage.ErrVectorSourceNotReady, err)
 		}
 		return nil, false, fmt.Errorf("beginning vector export: %w", err)
 	}
 	if !ok {
 		return nil, false, nil
 	}
-	return &vectorPushExport{export: exp}, true, nil
+	// Publish the recipe only for the generation the configured recipe
+	// produces: params must rebuild the fingerprint they are stored with.
+	out := &vectorPushExport{export: exp}
+	if configured := s.configuredGeneration(); exp.Generation().Fingerprint ==
+		configured.Fingerprint {
+		out.params = configured.Params
+	}
+	return out, true, nil
 }
 
-type vectorPushExport struct{ export *vector.Export }
+// configuredGeneration is the generation the configured recipe builds. It
+// carries the recipe for publication unless the recipe was adopted from the
+// replica. Callers hold s.mu when the source can be reconfigured.
+func (s *vectorPushSource) configuredGeneration() storage.VectorGenerationInfo {
+	gen := vectorGeneration(s.cfg.Vector.Embeddings)
+	info := storage.VectorGenerationInfo{
+		Fingerprint: gen.Fingerprint(), Model: gen.Model, Dimension: gen.Dimensions,
+	}
+	if !s.adopted {
+		info.Params = gen.Params
+	}
+	return info
+}
 
-func (e *vectorPushExport) Generation() postgres.VectorGenerationInfo {
+type vectorPushExport struct {
+	export *vector.Export
+	// params is the configured recipe when it produced the exported
+	// generation, else nil.
+	params map[string]string
+}
+
+func (e *vectorPushExport) Generation() storage.VectorGenerationInfo {
 	exp := e.export.Generation()
-	return postgres.VectorGenerationInfo{Fingerprint: exp.Fingerprint, Model: exp.Model, Dimension: exp.Dimension}
+	return storage.VectorGenerationInfo{
+		Fingerprint: exp.Fingerprint, Model: exp.Model, Dimension: exp.Dimension,
+		Params: e.params,
+	}
 }
 
 func (e *vectorPushExport) SessionDocHashes(ctx context.Context, ids []string) (map[string]string, error) {
 	return e.export.SessionDocHashes(ctx, ids)
 }
 
-func (e *vectorPushExport) SessionDocs(ctx context.Context, id string) ([]postgres.VectorPushDoc, string, error) {
+func (e *vectorPushExport) SessionDocs(ctx context.Context, id string) ([]storage.VectorPushDoc, string, error) {
 	docs, hash, err := e.export.SessionDocs(ctx, id)
 	if err != nil {
 		return nil, "", err
@@ -144,17 +193,17 @@ func (e *vectorPushExport) Close() error { return e.export.Close() }
 // convertVectorPushDocs copies exported mirror docs onto the backend-agnostic
 // push types. It is a mechanical field-by-field copy, isolated here so the
 // mapping is testable against the raw export API.
-func convertVectorPushDocs(docs []vector.ExportDoc) []postgres.VectorPushDoc {
-	out := make([]postgres.VectorPushDoc, len(docs))
+func convertVectorPushDocs(docs []vector.ExportDoc) []storage.VectorPushDoc {
+	out := make([]storage.VectorPushDoc, len(docs))
 	for i, d := range docs {
-		chunks := make([]postgres.VectorPushChunk, len(d.Chunks))
+		chunks := make([]storage.VectorPushChunk, len(d.Chunks))
 		for j, c := range d.Chunks {
-			chunks[j] = postgres.VectorPushChunk{
+			chunks[j] = storage.VectorPushChunk{
 				ChunkIndex: c.ChunkIndex,
 				Embedding:  c.Embedding,
 			}
 		}
-		out[i] = postgres.VectorPushDoc{
+		out[i] = storage.VectorPushDoc{
 			DocKey:      d.DocKey,
 			SessionID:   d.SessionID,
 			SourceUUID:  d.SourceUUID,

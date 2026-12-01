@@ -3,8 +3,10 @@ package vector
 import (
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 
@@ -41,18 +43,22 @@ type repairResult struct {
 
 const repairScanDocumentBatch = 128
 
+func (ix *Index) generationOrdinalDimension(ctx context.Context, fingerprint string) (int64, int, error) {
+	var ordinal int64
+	var dimension int
+	err := ix.db.QueryRowContext(ctx,
+		`SELECT ordinal, dimension FROM `+ix.spec.generationsTable()+` WHERE gen_key = ?`, fingerprint,
+	).Scan(&ordinal, &dimension)
+	return ordinal, dimension, err
+}
+
 // repairInvalidVectors removes target-generation state only for documents
 // containing at least one unusable stored vector. Stamp removal makes those
 // documents pending for the restricted Fill that follows in Build.
 func (ix *Index) repairInvalidVectors(
 	ctx context.Context, fingerprint string,
 ) (repairResult, error) {
-	var ordinal int64
-	var dimension int
-	err := ix.db.QueryRowContext(ctx,
-		`SELECT ordinal, dimension FROM `+ix.spec.generationsTable()+` WHERE gen_key = ?`,
-		fingerprint,
-	).Scan(&ordinal, &dimension)
+	ordinal, dimension, err := ix.generationOrdinalDimension(ctx, fingerprint)
 	if err != nil {
 		return repairResult{}, fmt.Errorf(
 			"lookup generation for invalid vector repair %s: %w", fingerprint, err)
@@ -179,6 +185,7 @@ SELECT d.doc_key, d.content
 	if err != nil {
 		return nil, fmt.Errorf("read repair document content: %w", err)
 	}
+	defer contentRows.Close()
 	for contentRows.Next() {
 		var docKey, content string
 		if err := contentRows.Scan(&docKey, &content); err != nil {
@@ -320,15 +327,48 @@ UPDATE `+ix.spec.DocsTable+` AS d
 	return stats, nil
 }
 
+// decodeFloat32Blob decodes sqlite-vec's raw little-endian float32 blob. A
+// nil or empty blob decodes to an empty (non-nil) slice; the guard also proves
+// b is non-nil to NilAway before the slice expression below.
+func decodeFloat32Blob(b []byte) ([]float32, error) {
+	if len(b)%4 != 0 {
+		return nil, fmt.Errorf("embedding blob length %d not a multiple of 4", len(b))
+	}
+	if len(b) == 0 {
+		return []float32{}, nil
+	}
+	out := make([]float32, len(b)/4)
+	for i := range out {
+		out[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
+	}
+	return out, nil
+}
+
 func validateStoredEmbeddingBlob(blob []byte, dimension int) error {
+	_, err := validatedStoredEmbeddingBlob(blob, dimension)
+	return err
+}
+
+func validatedStoredEmbeddingBlob(blob []byte, dimension int) ([]float32, error) {
 	vector, err := decodeFloat32Blob(blob)
 	if err != nil {
-		return fmt.Errorf("invalid embedding byte length: %w", err)
+		return nil, fmt.Errorf("invalid embedding byte length: %w", err)
 	}
 	if len(vector) != dimension {
-		return fmt.Errorf("invalid embedding dimension: got %d, want %d", len(vector), dimension)
+		return nil, fmt.Errorf("invalid embedding dimension: got %d, want %d", len(vector), dimension)
 	}
-	return validateEmbedding(vector, 0)
+	var squaredNorm float64
+	for component, value := range vector {
+		f := float64(value)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, fmt.Errorf("invalid embedding: non-finite component %d", component)
+		}
+		squaredNorm += f * f
+	}
+	if squaredNorm == 0 {
+		return nil, errors.New("invalid embedding: zero norm")
+	}
+	return vector, nil
 }
 
 // repairStore restricts kit's fill loop to the documents found by the repair
@@ -394,6 +434,7 @@ SELECT d.doc_key, d.content, d.content_hash
 	if err != nil {
 		return nil, fmt.Errorf("scan repair documents: %w", err)
 	}
+	defer rows.Close()
 	var pending []kitvec.Pending[string]
 	for rows.Next() {
 		var p kitvec.Pending[string]

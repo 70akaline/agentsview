@@ -9,7 +9,7 @@ import (
 // (messagescope_reducer.go) and these projections turn a backend's candidate
 // message rows into per-session stats and timing. The user-turn pairing
 // semantics live here so analytics and trends across the SQLite, PostgreSQL,
-// and DuckDB backends share one implementation instead of duplicating it per
+// and ClickHouse backends share one implementation instead of duplicating it per
 // panel. This code is pure (no SQL, timezone, or AnalyticsFilter dependency)
 // and is unit-tested without a database in messagescope_test.go.
 
@@ -32,6 +32,7 @@ type MessageInput struct {
 	SessionID       string
 	Ordinal         int
 	Role            string
+	SourceSubtype   string
 	Model           string
 	IsSystem        bool
 	Timestamp       string
@@ -52,6 +53,7 @@ type ScopedMessage struct {
 	SessionID       string
 	Ordinal         int
 	Role            string
+	SourceSubtype   string
 	Content         string
 	IsSystem        bool
 	HasThinking     bool
@@ -110,7 +112,7 @@ func ScopeStats(rows []ScopedMessage) MessageStats {
 		s.Messages++
 		switch row.Role {
 		case "user":
-			if !row.IsSystem {
+			if !row.IsSystem && row.SourceSubtype != "tool_result" {
 				s.UserMessages++
 			}
 		case "assistant":

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding"
+	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -15,17 +16,62 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
 var _ Provider = (*hermesProvider)(nil)
 
+// hermesProviderSpec parameterizes the one shared Hermes provider for Hermes
+// itself and its Augure Desktop fork. Both reuse the same discovery,
+// fingerprinting, and state-DB parsing code; they differ only in the agent
+// label and ID prefix applied via relabel after parsing. Hermes keeps its
+// stored output byte-identical because its spec carries a nil relabel.
+type hermesProviderSpec struct {
+	agent AgentType
+	// relabel rewrites a parsed Hermes-format result onto this agent's
+	// identity (session IDs, agent label, usage-event session IDs), and is
+	// nil for Hermes itself.
+	relabel func(*ParseResult)
+}
+
+func hermesProviderSpecForAgent(agent AgentType) hermesProviderSpec {
+	switch agent {
+	case AgentAugureDesktop:
+		return hermesProviderSpec{
+			agent:   AgentAugureDesktop,
+			relabel: relabelHermesResultAsAugureDesktop,
+		}
+	default:
+		return hermesProviderSpec{agent: AgentHermes}
+	}
+}
+
 type hermesProviderFactory struct {
-	def AgentDef
+	def  AgentDef
+	spec hermesProviderSpec
 }
 
 func newHermesProviderFactory(def AgentDef) ProviderFactory {
-	return hermesProviderFactory{def: cloneAgentDef(def)}
+	return hermesProviderFactory{
+		def:  cloneAgentDef(def),
+		spec: hermesProviderSpecForAgent(AgentHermes),
+	}
+}
+
+// newAugureDesktopProviderFactory serves Augure Desktop v3's Hermes-schema
+// state.db with the shared Hermes provider, relabeling every parsed session
+// onto the augure-desktop: ID prefix. Configured roots are accepted as
+// given, matching the TraeX fork: the defaults are fork-marker-named by
+// construction, so auto-discovery can never hand this provider a stock
+// Hermes-shaped store, and an explicitly configured root — a restored
+// backup or custom install dir — is the user's call.
+func newAugureDesktopProviderFactory(def AgentDef) ProviderFactory {
+	return hermesProviderFactory{
+		def:  cloneAgentDef(def),
+		spec: hermesProviderSpecForAgent(AgentAugureDesktop),
+	}
 }
 
 func (f hermesProviderFactory) Definition() AgentDef {
@@ -42,12 +88,14 @@ func (f hermesProviderFactory) NewProvider(cfg ProviderConfig) Provider {
 		Def:     cloneAgentDef(f.def),
 		Caps:    hermesProviderCapabilities(),
 		Config:  cfg,
-		sources: newHermesSourceSet(cfg.Roots),
+		spec:    f.spec,
+		sources: newHermesSourceSet(f.spec.agent, cfg.Roots),
 	}
 }
 
 type hermesProvider struct {
 	ProviderBase
+	spec    hermesProviderSpec
 	sources hermesSourceSet
 }
 
@@ -78,7 +126,7 @@ func (p *hermesProvider) ResolveReconciliationScopes(
 	_ context.Context, req ReconciliationScopeRequest,
 ) (ReconciliationScopePlan, error) {
 	if err := ValidateReconciliationScopeRoots(
-		AgentHermes, p.sources.roots, req.Roots,
+		p.sources.agent, p.sources.roots, req.Roots,
 	); err != nil {
 		return ReconciliationScopePlan{}, err
 	}
@@ -89,6 +137,31 @@ func (p *hermesProvider) SourceForReconciliation(
 	ctx context.Context, path, project string,
 ) (SourceRef, bool, error) {
 	return p.sources.SourceForReconciliation(ctx, path, project)
+}
+
+// StoredSourceHintScopes identifies state members even after their archive or
+// profile disappears. Membership spelling does not claim discovery completeness.
+func (p *hermesProvider) StoredSourceHintScopes(req ChangedPathRequest) []StoredSourceHintScope {
+	for _, root := range p.sources.roots {
+		var stateDB string
+		if isHermesProfilesContainer(root) {
+			profileRoot, ok := hermesProfileRootForPath(root, req.Path)
+			if !ok {
+				continue
+			}
+			stateDB = filepath.Join(profileRoot, "state.db")
+		} else {
+			var ok bool
+			stateDB, _, ok = hermesArchivePathsForEvent(root, req.Path)
+			if !ok {
+				continue
+			}
+		}
+		if samePath(req.Path, stateDB) {
+			return []StoredSourceHintScope{{Path: stateDB, IncludeVirtualMembers: true}}
+		}
+	}
+	return nil
 }
 
 // ReconciliationAggregateMemberPaths maps an aggregate-owned state.db row to
@@ -104,8 +177,8 @@ func (p *hermesProvider) ReconciliationAggregateMemberPaths(
 	if filepath.Base(path) != "state.db" {
 		return nil
 	}
-	rawID := strings.TrimPrefix(fullSessionID, "hermes:")
-	if rawID == fullSessionID || !IsValidSessionID(rawID) {
+	rawID := strings.TrimPrefix(fullSessionID, string(p.sources.agent)+":")
+	if rawID == fullSessionID || !isValidHermesSessionID(rawID) {
 		return nil
 	}
 	sessionsDir := filepath.Join(filepath.Dir(path), "sessions")
@@ -131,19 +204,19 @@ func (p *hermesProvider) Fingerprint(
 	return p.sources.Fingerprint(ctx, source)
 }
 
-func WriteHermesSessionJSONL(
+func WriteHermesSessionJSONL(ctx context.Context,
 	w io.Writer, storedPath string, roots []string, rawSessionID string,
 ) error {
 	var storedStateErr error
 	if path := ResolveSourceFilePath(storedPath); filepath.Base(path) == "state.db" {
 		if _, err := os.Stat(path); err == nil {
-			err = writeHermesStateSessionJSONL(w, path, rawSessionID)
+			err = writeHermesStateSessionJSONL(ctx, w, path, rawSessionID)
 			if err == nil {
 				return nil
 			}
-			var lookupErr hermesStateLookupError
+			_, hasLookupErr := errors.AsType[hermesStateLookupError](err)
 			if !errors.Is(err, os.ErrNotExist) &&
-				!errors.As(err, &lookupErr) {
+				!hasLookupErr {
 				return err
 			}
 			storedStateErr = err
@@ -157,14 +230,14 @@ func WriteHermesSessionJSONL(
 	}
 	provider, ok := NewProvider(AgentHermes, ProviderConfig{Roots: roots})
 	if !ok {
-		return fmt.Errorf("hermes provider unavailable")
+		return errors.New("hermes provider unavailable")
 	}
 	hp, ok := provider.(*hermesProvider)
 	if !ok {
-		return fmt.Errorf("hermes provider unavailable")
+		return errors.New("hermes provider unavailable")
 	}
 	source, found, err := hp.FindSource(
-		context.Background(),
+		ctx,
 		FindSourceRequest{RawSessionID: rawSessionID},
 	)
 	if err != nil {
@@ -181,13 +254,13 @@ func WriteHermesSessionJSONL(
 	}
 	src, ok := hp.sources.sourceFromRef(source)
 	if !ok {
-		return fmt.Errorf("hermes source path unavailable")
+		return errors.New("hermes source path unavailable")
 	}
 	if src.StateDB != "" && src.SessionID != "" {
-		return writeHermesStateSessionJSONL(w, src.StateDB, src.SessionID)
+		return writeHermesStateSessionJSONL(ctx, w, src.StateDB, src.SessionID)
 	}
 	if filepath.Base(src.Path) == "state.db" {
-		return writeHermesStateSessionJSONL(w, src.Path, rawSessionID)
+		return writeHermesStateSessionJSONL(ctx, w, src.Path, rawSessionID)
 	}
 	return copyHermesTranscriptFile(w, src.Path)
 }
@@ -195,21 +268,42 @@ func WriteHermesSessionJSONL(
 func (p *hermesProvider) Parse(
 	ctx context.Context,
 	req ParseRequest,
-) (ParseOutcome, error) {
+) (outcome ParseOutcome, err error) {
 	if err := ctx.Err(); err != nil {
 		return ParseOutcome{}, err
 	}
 	src, ok := p.sources.sourceFromRef(req.Source)
 	if !ok {
-		return ParseOutcome{}, fmt.Errorf("hermes source path unavailable")
+		return ParseOutcome{}, errors.New("hermes source path unavailable")
 	}
 	path := src.Path
+	defer func() {
+		sourcePath := firstNonEmptyJSONLString(src.StateDB, path)
+		if p.Config.PathRewriter != nil {
+			sourcePath = p.Config.PathRewriter(sourcePath)
+		} else if absolute, err := filepath.Abs(sourcePath); err == nil {
+			sourcePath = absolute
+		}
+		sourcePath = strings.ReplaceAll(sourcePath, `\`, "/")
+		home := filepath.Dir(sourcePath)
+		if filepath.Base(sourcePath) != "state.db" && filepath.Base(home) == "sessions" {
+			home = filepath.Dir(home)
+		}
+		// Legacy job IDs can repeat across homes on the same machine.
+		hash := sha256.Sum256([]byte(filepath.Clean(home)))
+		for i := range outcome.Results {
+			sess := &outcome.Results[i].Result.Session
+			if sess.GroupKey != "" {
+				sess.GroupKey = fmt.Sprintf("%s:%x", sess.GroupKey, hash[:4])
+			}
+		}
+	}()
 	machine := firstNonEmptyJSONLString(req.Machine, p.Config.Machine)
 	if src.SessionID != "" {
 		return p.parseStateMember(ctx, src, req.Source.ProjectHint, machine, req.Fingerprint)
 	}
 	if filepath.Base(path) == "state.db" {
-		results, err := p.parseArchive(path, req.Source.ProjectHint, machine)
+		results, err := p.parseArchive(ctx, path, req.Source.ProjectHint, machine)
 		if err != nil {
 			return ParseOutcome{}, err
 		}
@@ -223,6 +317,9 @@ func (p *hermesProvider) Parse(
 			results[i].Session.File.Path = path
 			results[i].Session.File.Size = size
 			results[i].Session.File.Mtime = mtime
+			if p.spec.relabel != nil {
+				p.spec.relabel(&results[i])
+			}
 			out = append(out, ParseResultOutcome{
 				Result:      results[i],
 				DataVersion: DataVersionCurrent,
@@ -248,15 +345,22 @@ func (p *hermesProvider) Parse(
 	if req.Fingerprint.Hash != "" {
 		sess.File.Hash = req.Fingerprint.Hash
 	}
+	// Beside state.db, a session's stored messages can come from the database
+	// or from this transcript, so the transcript must replace them. Homes
+	// without state.db keep append-only transcript writes.
+	_, sessionsDir, besideStateDB := hermesStatePaths(src.Root)
+	forceReplace := besideStateDB && hermesPathInTranscriptDir(sessionsDir, path)
+	result := ParseResult{Session: *sess, Messages: msgs}
+	if p.spec.relabel != nil {
+		p.spec.relabel(&result)
+	}
 	return ParseOutcome{
 		Results: []ParseResultOutcome{{
-			Result: ParseResult{
-				Session:  *sess,
-				Messages: msgs,
-			},
+			Result:      result,
 			DataVersion: DataVersionCurrent,
 		}},
 		ResultSetComplete: true,
+		ForceReplace:      forceReplace,
 	}, nil
 }
 
@@ -264,23 +368,32 @@ func (p *hermesProvider) parseStateMember(
 	ctx context.Context,
 	src hermesSource, project, machine string, fingerprint SourceFingerprint,
 ) (ParseOutcome, error) {
-	conn, err := sql.Open("sqlite3", "file:"+sqliteURIPath(src.StateDB)+"?mode=ro")
+	conn, err := openSQLiteReadOnly(src.StateDB, sqliteReadOptions{})
 	if err != nil {
 		return ParseOutcome{}, fmt.Errorf("open hermes state db: %w", err)
 	}
 	defer conn.Close()
 	observeSharedContainerScan(ctx)
-	ss, found, err := readHermesStateSession(conn, src.SessionID)
+	ss, found, err := readHermesStateSession(ctx, conn, src.SessionID)
 	if err != nil {
 		return ParseOutcome{}, err
 	}
 	if !found {
 		return ParseOutcome{ResultSetComplete: true, ForceReplace: true, SkipReason: SkipNoSession}, nil
 	}
-	messages, err := readHermesStateMessagesForSession(conn, src.SessionID)
+
+	if err := resolveHermesStateCronJobConn(ctx, conn, &ss); err != nil {
+		return ParseOutcome{}, err
+	}
+	messages, err := readHermesStateMessagesForSession(ctx, conn, src.SessionID)
 	if err != nil {
 		return ParseOutcome{}, err
 	}
+	hasArchived, err := hermesSessionHasArchivedMessages(ctx, conn, src.SessionID)
+	if err != nil {
+		return ParseOutcome{}, err
+	}
+	ss.hasArchivedMessages = hasArchived
 	result, ok := buildHermesStateResult(
 		ss, messages, filepath.Join(filepath.Dir(src.StateDB), "sessions"),
 		src.StateDB, project, machine,
@@ -288,16 +401,19 @@ func (p *hermesProvider) parseStateMember(
 	if !ok {
 		return ParseOutcome{ResultSetComplete: true, ForceReplace: true, SkipReason: SkipNoSession}, nil
 	}
+	if p.spec.relabel != nil {
+		p.spec.relabel(&result)
+	}
 	result.Session.File.Path = src.Path
 	if fingerprint.Hash != "" {
 		result.Session.File.Hash = fingerprint.Hash
 	}
-	// Store the fingerprint's freshness identity (state.db plus selected
+	// Store the fingerprint's freshness identity (state.db, WAL and selected
 	// transcript) so the engine's stored size+mtime skip recognizes an
 	// unchanged member while the container is untouched. The stat is shared
 	// by every member, so after any sibling change the engine falls back to
 	// the per-member content hash stored above to keep unchanged members
-	// from reparsing (providerSourceHashFreshDespiteStat); without either
+	// from reparsing; without either
 	// identity every pass reparses every member and reconciliation work
 	// scales with total member count.
 	if fingerprint.Size > 0 {
@@ -314,18 +430,27 @@ func (p *hermesProvider) parseStateMember(
 }
 
 type hermesSource struct {
-	Root      string
-	Path      string
-	StateDB   string
-	SessionID string
+	Root                    string
+	Path                    string
+	StateDB                 string
+	SessionID               string
+	FingerprintSingleMember bool
 }
 
 type hermesSourceSet struct {
+	// agent labels the sources this set emits. Hermes-format forks share
+	// the store layout but must not share a discovery namespace: keying
+	// sources by agent keeps an Augure Desktop session ID from colliding
+	// with a Hermes one.
+	agent AgentType
 	roots []string
 }
 
-func newHermesSourceSet(roots []string) hermesSourceSet {
-	return hermesSourceSet{roots: cleanJSONLRoots(roots)}
+func newHermesSourceSet(agent AgentType, roots []string) hermesSourceSet {
+	if agent == "" {
+		agent = AgentHermes
+	}
+	return hermesSourceSet{agent: agent, roots: cleanJSONLRoots(roots)}
 }
 
 // The default Hermes roots include the stable profiles container rather than
@@ -416,31 +541,19 @@ func hermesProfileRootForPath(profilesRoot, changedPath string) (string, bool) {
 func (s hermesSourceSet) Discover(ctx context.Context) ([]SourceRef, error) {
 	var sources []SourceRef
 	seen := make(map[string]struct{})
-	roots, expandErr := s.expandedRoots()
-	for _, root := range roots {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		for _, file := range discoverHermesSessions(root) {
-			source, ok := s.sourceRef(root, file.Path)
-			if !ok {
-				continue
-			}
-			addJSONLSource(source, &sources, seen)
-		}
-	}
+	err := s.DiscoverEach(ctx, func(source SourceRef) error {
+		addJSONLSource(source, &sources, seen)
+		return nil
+	})
 	sortJSONLSources(sources)
-	if expandErr != nil {
-		return sources, incompleteProfileExpansionError(expandErr)
-	}
-	return sources, nil
+	return sources, err
 }
 
 func (s hermesSourceSet) DiscoverEach(ctx context.Context, yield func(SourceRef) error) error {
 	var discoveryErr error
 	appendDiscoveryErr := func(err error) {
 		err = incompleteDiscoveryError(
-			AgentHermes, "stream configured root", err,
+			s.agent, "stream configured root", err,
 		)
 		if discoveryErr == nil {
 			discoveryErr = err
@@ -528,13 +641,18 @@ func (s hermesSourceSet) DiscoverEach(ctx context.Context, yield func(SourceRef)
 func (s hermesSourceSet) discoverStateEach(
 	ctx context.Context, root, stateDB string, yield func(SourceRef) error,
 ) (bool, error) {
-	conn, err := sql.Open("sqlite3", "file:"+sqliteURIPath(stateDB)+"?mode=ro")
+	conn, err := openSQLiteReadOnly(stateDB, sqliteReadOptions{})
 	if err != nil {
 		return false, fmt.Errorf("open hermes state db: %w", err)
 	}
 	defer conn.Close()
 	observeSharedContainerScan(ctx)
-	rows, err := conn.QueryContext(ctx, "SELECT id FROM sessions ORDER BY id")
+	if err := checkHermesStateSchema(ctx, conn); err != nil {
+		return false, err
+	}
+	rows, err := conn.QueryContext(ctx,
+		"SELECT id, started_at, ended_at FROM sessions ORDER BY id",
+	)
 	if err != nil {
 		return false, fmt.Errorf("query hermes sessions: %w", err)
 	}
@@ -542,27 +660,76 @@ func (s hermesSourceSet) discoverStateEach(
 	yieldedAny := false
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
+		// started_at/ended_at scan into `any` rather than float64: a
+		// malformed value in one session's row (the per-session parse
+		// error this discovery pass must stay isolated from) must not
+		// fail rows.Scan and abort the whole streaming pass over every
+		// sibling. hermesRowRecency tolerates whatever comes back.
+		var startedAtRaw, endedAtRaw any
+		if err := rows.Scan(&id, &startedAtRaw, &endedAtRaw); err != nil {
 			return yieldedAny, fmt.Errorf("scan hermes session id: %w", err)
 		}
-		if !IsValidSessionID(id) {
+		if !isValidHermesSessionID(id) {
 			continue
 		}
 		observeStreamingDiscoveryBuffer(ctx, 1)
 		yieldedAny = true
-		if err := yield(hermesStateMemberSourceRef(root, stateDB, id)); err != nil {
+		source := s.stateMemberSourceRef(root, stateDB, id)
+		// parse-diff's --limit sampling orders discovered files by this
+		// recency when a path has no on-disk existence to stat (true for
+		// every state.db#<id> member). The row's own timestamps are a
+		// cheap, already-fetched substitute for a full fingerprint, which
+		// a streaming discovery pass can't afford to compute per member.
+		if recency := hermesRowRecency(startedAtRaw, endedAtRaw); !recency.IsZero() {
+			source.DiscoveryMTimeNS = recency.UnixNano()
+		}
+		if err := yield(source); err != nil {
 			return yieldedAny, discoveryYieldError{cause: err}
 		}
 	}
 	return yieldedAny, rows.Err()
 }
 
+// hermesRowRecency converts a sessions row's started_at/ended_at values,
+// scanned as `any` so a malformed value can't fail the row scan, into the
+// later of the two as a time. A value that isn't a usable number is
+// ignored rather than treated as an error: this is a best-effort ordering
+// hint for parse-diff's --limit sampling, not a correctness signal.
+func hermesRowRecency(startedAtRaw, endedAtRaw any) time.Time {
+	started := hermesAnyToUnixSeconds(startedAtRaw)
+	ended := hermesAnyToUnixSeconds(endedAtRaw)
+	return hermesUnixTime(max(started, ended))
+}
+
+func hermesAnyToUnixSeconds(v any) float64 {
+	switch n := v.(type) {
+	case float64:
+		return n
+	case int64:
+		return float64(n)
+	case []byte:
+		f, err := strconv.ParseFloat(string(n), 64)
+		if err != nil {
+			return 0
+		}
+		return f
+	case string:
+		f, err := strconv.ParseFloat(n, 64)
+		if err != nil {
+			return 0
+		}
+		return f
+	default:
+		return 0
+	}
+}
+
 func (s hermesSourceSet) discoverTranscriptEach(
 	ctx context.Context, root, sessionsDir, stateDB string,
 	yield func(SourceRef) error,
 ) error {
-	// One read-only connection and prepared statement serve every membership
-	// check in the pass; opening state.db per transcript file would scale
+	// One read-only connection serves every membership check in the
+	// pass; opening state.db per transcript file would scale
 	// reconciliation work with archive size instead of the changed batch.
 	// Opened lazily so transcript-free directories cost nothing.
 	var membership *hermesStateMembership
@@ -571,13 +738,32 @@ func (s hermesSourceSet) discoverTranscriptEach(
 			membership.Close()
 		}
 	}()
+	return s.discoverTranscriptEachWithMembership(ctx, root, sessionsDir, func(id string) (bool, error) {
+		if stateDB == "" {
+			return false, nil
+		}
+		if membership == nil {
+			opened, err := openHermesStateMembership(ctx, stateDB)
+			if err != nil {
+				return false, err
+			}
+			membership = opened
+		}
+		return membership.Has(ctx, id)
+	}, yield)
+}
+
+func (s hermesSourceSet) discoverTranscriptEachWithMembership(
+	ctx context.Context, root, sessionsDir string,
+	has func(string) (bool, error), yield func(SourceRef) error,
+) error {
 	return streamDirectoryEntries(ctx, sessionsDir, func(entry os.DirEntry) error {
 		if entry.IsDir() {
 			return nil
 		}
 		name := entry.Name()
 		id := HermesSessionID(name)
-		if !IsValidSessionID(id) {
+		if !isValidHermesSessionID(id) {
 			return nil
 		}
 		switch {
@@ -589,23 +775,14 @@ func (s hermesSourceSet) discoverTranscriptEach(
 		default:
 			return nil
 		}
-		if stateDB != "" {
-			if membership == nil {
-				opened, err := openHermesStateMembership(ctx, stateDB)
-				if err != nil {
-					return err
-				}
-				membership = opened
-			}
-			found, err := membership.Has(id)
-			if err != nil {
-				return err
-			}
-			if found {
-				return nil
-			}
+		found, err := has(id)
+		if err != nil {
+			return err
 		}
-		ref, ok := hermesTranscriptSourceRef(root, filepath.Join(sessionsDir, name))
+		if found {
+			return nil
+		}
+		ref, ok := s.transcriptSourceRef(root, filepath.Join(sessionsDir, name))
 		if !ok {
 			return nil
 		}
@@ -613,43 +790,31 @@ func (s hermesSourceSet) discoverTranscriptEach(
 	})
 }
 
-// hermesStateMembership answers "does state.db hold this session id" through
-// one read-only connection and prepared statement for a whole discovery pass.
+// hermesStateMembership answers "does state.db hold a readable member for
+// this session id" through one read-only connection reused for a whole
+// discovery pass.
 type hermesStateMembership struct {
 	conn *sql.DB
-	stmt *sql.Stmt
 }
 
 func openHermesStateMembership(
 	ctx context.Context, stateDB string,
 ) (*hermesStateMembership, error) {
-	conn, err := sql.Open("sqlite3", "file:"+sqliteURIPath(stateDB)+"?mode=ro")
+	conn, err := openSQLiteReadOnly(stateDB, sqliteReadOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("open hermes state db: %w", err)
 	}
 	observeSharedContainerScan(ctx)
-	stmt, err := conn.Prepare("SELECT 1 FROM sessions WHERE id = ? LIMIT 1")
-	if err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("prepare hermes session lookup: %w", err)
-	}
-	return &hermesStateMembership{conn: conn, stmt: stmt}, nil
+	return &hermesStateMembership{conn: conn}, nil
 }
 
-func (m *hermesStateMembership) Has(rawID string) (bool, error) {
-	var found int
-	err := m.stmt.QueryRow(rawID).Scan(&found)
-	if err == nil {
-		return true, nil
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return false, fmt.Errorf("query hermes session %s: %w", rawID, err)
+// Has defers to hermesStateDBHasReadableSession on this pass's shared
+// connection; see that function for what "has" means here.
+func (m *hermesStateMembership) Has(ctx context.Context, rawID string) (bool, error) {
+	return hermesStateDBHasReadableSession(ctx, m.conn, rawID)
 }
 
 func (m *hermesStateMembership) Close() {
-	m.stmt.Close()
 	m.conn.Close()
 }
 
@@ -661,11 +826,11 @@ func (s hermesSourceSet) WatchPlan(context.Context) (WatchPlan, error) {
 				Path:         root,
 				Recursive:    true,
 				IncludeGlobs: []string{"state.db", "state.db-wal", "*.jsonl", "session_*.json"},
-				DebounceKey:  string(AgentHermes) + ":profiles:" + root,
+				DebounceKey:  string(s.agent) + ":profiles:" + root,
 			})
 			continue
 		}
-		roots = append(roots, hermesWatchRoots(root)...)
+		roots = append(roots, hermesWatchRoots(s.agent, root)...)
 	}
 	return WatchPlan{Roots: roots}, nil
 }
@@ -942,9 +1107,9 @@ func (s hermesSourceSet) SourceForReconciliation(
 		} else if stateDB, sessionsDir, archive := hermesStatePaths(root); archive {
 			switch {
 			case samePath(path, stateDB):
-				source, ok = hermesArchiveSourceRef(root, stateDB)
+				source, ok = s.archiveSourceRef(root, stateDB)
 			case hermesPathInTranscriptDir(sessionsDir, path) && IsRegularFile(path):
-				source, ok = hermesTranscriptSourceRef(root, path)
+				source, ok = s.transcriptSourceRef(root, path)
 			}
 		} else {
 			source, ok = s.sourceRef(root, path)
@@ -992,52 +1157,115 @@ func (s hermesSourceSet) SourcesForChangedPath(
 		return nil, err
 	}
 	allowMissing := jsonlMissingPathFallbackAllowed(req)
-	if req.WatchRoot != "" {
-		watchRoot := filepath.Clean(req.WatchRoot)
-		for _, root := range s.roots {
-			if isHermesProfilesContainer(root) && samePath(root, watchRoot) {
-				profileRoot, ok := hermesProfileRootForPath(root, req.Path)
-				if !ok {
-					return nil, nil
-				}
-				source, ok := s.sourceForChangedPath(
-					profileRoot, req.Path, allowMissing,
-				)
-				if ok {
-					return []SourceRef{source}, nil
-				}
-				return nil, nil
-			}
-			if !hermesWatchRootMatches(root, watchRoot) {
-				continue
-			}
-			source, ok := s.sourceForChangedPath(root, req.Path, allowMissing)
-			if ok {
-				return []SourceRef{source}, nil
-			}
-		}
-		return nil, nil
-	}
 	for _, root := range s.roots {
 		if isHermesProfilesContainer(root) {
+			if req.WatchRoot != "" && !samePath(root, req.WatchRoot) {
+				continue
+			}
 			profileRoot, ok := hermesProfileRootForPath(root, req.Path)
 			if !ok {
 				continue
 			}
-			source, ok := s.sourceForChangedPath(
-				profileRoot, req.Path, allowMissing,
-			)
-			if ok {
-				return []SourceRef{source}, nil
-			}
+			root = profileRoot
+		} else if req.WatchRoot != "" && !hermesWatchRootMatches(root, req.WatchRoot) {
 			continue
 		}
-		source, ok := s.sourceForChangedPath(root, req.Path, allowMissing)
-		if ok {
-			return []SourceRef{source}, nil
+		sources, err := s.changedPathSources(ctx, root, req, allowMissing)
+		if err != nil || len(sources) > 0 {
+			return sources, err
 		}
 	}
 	return nil, nil
+}
+
+func (s hermesSourceSet) changedPathSources(
+	ctx context.Context, root string, req ChangedPathRequest, allowMissing bool,
+) ([]SourceRef, error) {
+	path := req.Path
+	if stateDB, sessionsDir, ok := hermesStatePaths(root); ok {
+		if hermesStatePathAffectsArchive(path, stateDB) {
+			if samePath(path, stateDB+"-wal") && !sqliteWALHasFrames(path) {
+				return nil, nil
+			}
+			if req.AllowWatermarkOnlySources && req.StoredMemberFreshnessPage != nil && req.EventKind != "remove" && IsRegularFile(stateDB) {
+				sources, used, err := s.changedHermesMembers(ctx, root, stateDB, sessionsDir, req.StoredMemberFreshnessPage)
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if used && err == nil {
+					return sources, nil
+				}
+				// Any schema, listing or pager failure retries the full path.
+			}
+			var sources []SourceRef
+			_, err := s.discoverStateEach(ctx, root, stateDB, func(source SourceRef) error {
+				sources = append(sources, source)
+				return nil
+			})
+			if err != nil {
+				if ctx.Err() != nil {
+					return sources, err
+				}
+				// Root discovery falls back to the transcripts and reports
+				// the database failure as incomplete discovery.
+				return newHermesSourceSet(s.agent, []string{root}).Discover(ctx)
+			}
+			// discoverStateEach only enumerates current rows. A session
+			// whose row was deleted since the last sync, with its
+			// transcript still on disk, would otherwise go unsynced by
+			// this event until the next full sync notices it. Surface it
+			// here too, the same way full sync's DiscoverEach does for
+			// every root, scoped to just this one root.
+			if transcriptErr := s.discoverTranscriptEach(
+				ctx, root, sessionsDir, stateDB, func(source SourceRef) error {
+					sources = append(sources, source)
+					return nil
+				},
+			); transcriptErr != nil {
+				if ctx.Err() != nil {
+					return sources, ctx.Err()
+				}
+				return sources, incompleteDiscoveryError(
+					s.agent, "discover orphaned transcripts", transcriptErr,
+				)
+			}
+			return sources, nil
+		}
+		if hermesPathInTranscriptDir(sessionsDir, path) {
+			id := HermesSessionID(filepath.Base(path))
+			if !isValidHermesSessionID(id) {
+				return nil, nil
+			}
+			found, lookupErr := hermesStateDBHasSession(ctx, stateDB, id)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if lookupErr != nil {
+				lookupErr = incompleteDiscoveryError(s.agent, "resolve transcript membership", lookupErr)
+			}
+			if found {
+				source := s.stateMemberSourceRef(root, stateDB, id)
+				src := source.Opaque.(hermesSource)
+				src.FingerprintSingleMember = true
+				source.Opaque = src
+				return []SourceRef{source}, nil
+			}
+			selected := findHermesSourceFile(sessionsDir, id)
+			if selected == "" {
+				if !allowMissing {
+					return nil, lookupErr
+				}
+				selected = path
+			}
+			source, _ := s.transcriptSourceRef(root, selected)
+			return []SourceRef{source}, lookupErr
+		}
+	}
+	source, ok := s.sourceForChangedPath(root, path, allowMissing)
+	if !ok {
+		return nil, nil
+	}
+	return []SourceRef{source}, nil
 }
 
 func (s hermesSourceSet) FindSource(
@@ -1061,8 +1289,104 @@ func (s hermesSourceSet) FindSource(
 		if path == "" {
 			continue
 		}
+		stateDB, sessionID, member := ParseVirtualSourcePathForBase(path, "state.db")
+		if member {
+			if !IsRegularFile(stateDB) {
+				continue
+			}
+			// A stored member path is only live while state.db still owns
+			// that session. If the row is gone, or the db can't be read,
+			// resolve the transcript by session ID instead of returning a
+			// dead member result.
+			if isValidHermesSessionID(sessionID) {
+				found, lookupErr := hermesStateDBHasSession(ctx, stateDB, sessionID)
+				if ctx.Err() != nil {
+					return SourceRef{}, false, ctx.Err()
+				}
+				if lookupErr != nil {
+					log.Printf(
+						"hermes: state db lookup failed for %s: %v; "+
+							"falling back to transcripts", stateDB, lookupErr,
+					)
+				}
+				if lookupErr != nil || !found {
+					ownerFirst, _ := hermesRootsOwnerFirst(roots, path)
+					if source, ok := s.transcriptSourceByRawID(ownerFirst, sessionID); ok {
+						return source, true, nil
+					}
+					continue
+				}
+			}
+			for _, root := range roots {
+				source, ok := s.sourceRef(root, path)
+				if !ok {
+					source, ok = s.sourceForPath(root, path)
+				}
+				if ok {
+					return source, true, nil
+				}
+			}
+			continue
+		}
+		// A stored transcript path may be stale if state.db now owns the
+		// session; prefer the state member so refresh picks up the
+		// database's content again.
+		if sessionID := HermesSessionID(filepath.Base(path)); isValidHermesSessionID(sessionID) {
+			for _, root := range roots {
+				stateDB, sessionsDir, ok := hermesStatePaths(root)
+				if !ok || !hermesPathInTranscriptDir(sessionsDir, path) {
+					continue
+				}
+				found, lookupErr := hermesStateDBHasSession(ctx, stateDB, sessionID)
+				if ctx.Err() != nil {
+					return SourceRef{}, false, ctx.Err()
+				}
+				if lookupErr != nil {
+					log.Printf(
+						"hermes: state db lookup failed for %s: %v; "+
+							"keeping transcript", stateDB, lookupErr,
+					)
+					continue
+				}
+				if found {
+					return s.stateMemberSourceRef(root, stateDB, sessionID), true, nil
+				}
+			}
+		}
 		for _, root := range roots {
-			if source, ok := s.sourceForPath(root, path); ok {
+			// A bare state.db hint is what pre-per-session syncs always
+			// stamped. Matching it here would hand a session-specific
+			// request the whole-archive source, which SyncSingleSessionContext
+			// then reparses and ForceReplaces in full -- undoing every
+			// sibling's per-session migration in the same archive. Fall
+			// through to the RawSessionID lookup below instead, which
+			// resolves this session's own member.
+			if stateDB, _, ok := hermesStatePaths(root); ok &&
+				req.RawSessionID != "" && samePath(filepath.Clean(path), filepath.Clean(stateDB)) {
+				continue
+			}
+			// A stored transcript path can be stale in format, not just
+			// stale versus state.db (handled above): a session first
+			// stored from the legacy session_<id>.json snapshot, which
+			// later gained a real <id>.jsonl, must refresh from the
+			// jsonl -- the same preference discovery and changed-path
+			// handling already give it via findHermesSourceFile. Resolve
+			// by session ID instead of trusting the stored path's exact
+			// file, so refresh doesn't stay stuck rereading the
+			// superseded snapshot. Only the root that owns the stored path
+			// may answer here: another root can hold an unrelated session
+			// with the same ID. The RawSessionID lookup below searches the
+			// remaining roots when the owning root no longer has it.
+			if sessionID := HermesSessionID(filepath.Base(path)); isValidHermesSessionID(sessionID) {
+				if !hermesPathInTranscriptDir(hermesTranscriptRoot(root), path) {
+					continue
+				}
+				if source, ok := s.transcriptSourceForRoot(root, sessionID); ok {
+					return source, true, nil
+				}
+				continue
+			}
+			if source, ok := s.sourceRef(root, path); ok {
 				return source, true, nil
 			}
 		}
@@ -1070,10 +1394,20 @@ func (s hermesSourceSet) FindSource(
 	if req.RawSessionID == "" {
 		return notFound()
 	}
-	for _, root := range roots {
+	lookupRoots := roots
+	for _, path := range []string{req.StoredFilePath, req.FingerprintKey} {
+		if path == "" {
+			continue
+		}
+		if ordered, ok := hermesRootsOwnerFirst(roots, path); ok {
+			lookupRoots = ordered
+			break
+		}
+	}
+	for _, root := range lookupRoots {
 		if stateDB, _, ok := hermesStatePaths(root); ok &&
-			IsValidSessionID(req.RawSessionID) {
-			found, err := hermesStateDBHasSession(stateDB, req.RawSessionID)
+			isValidHermesSessionID(req.RawSessionID) {
+			found, err := hermesStateDBHasSession(ctx, stateDB, req.RawSessionID)
 			switch {
 			case err != nil:
 				// Mirror parseArchive: an unreadable or schema-incompatible
@@ -1086,15 +1420,10 @@ func (s hermesSourceSet) FindSource(
 				)
 			case !found:
 			default:
-				return hermesStateMemberSourceRef(root, stateDB, req.RawSessionID), true, nil
+				return s.stateMemberSourceRef(root, stateDB, req.RawSessionID), true, nil
 			}
 		}
-		transcriptRoot := hermesTranscriptRoot(root)
-		path := findHermesSourceFile(transcriptRoot, req.RawSessionID)
-		if path == "" {
-			continue
-		}
-		if source, ok := s.sourceRef(root, path); ok {
+		if source, ok := s.transcriptSourceForRoot(root, req.RawSessionID); ok {
 			return source, true, nil
 		}
 	}
@@ -1113,25 +1442,99 @@ func (e hermesStateLookupError) Unwrap() error {
 	return e.err
 }
 
-func hermesStateDBHasSession(stateDB string, rawID string) (bool, error) {
-	conn, err := sql.Open("sqlite3", "file:"+sqliteURIPath(stateDB)+"?mode=ro")
+func hermesStateDBHasSession(ctx context.Context, stateDB string, rawID string) (bool, error) {
+	conn, err := openSQLiteReadOnly(stateDB, sqliteReadOptions{})
 	if err != nil {
 		return false, fmt.Errorf("open hermes state db: %w", err)
 	}
 	defer conn.Close()
-
-	var found int
-	err = conn.QueryRow(
-		"SELECT 1 FROM sessions WHERE id = ? LIMIT 1",
-		rawID,
-	).Scan(&found)
-	if err == nil {
-		return true, nil
+	observeSharedContainerScan(ctx)
+	if err := checkHermesStateSchema(ctx, conn); err != nil {
+		return false, err
 	}
-	if err == sql.ErrNoRows {
+	return hermesStateDBHasReadableSession(ctx, conn, rawID)
+}
+
+// hermesStateDBHasReadableSession reports whether conn holds a session row
+// for rawID that the per-session reader can read. A row that exists but does
+// not scan, such as a malformed started_at or a message with a malformed
+// timestamp, does not count: callers use this answer to decide whether the
+// session's transcript should stand in for it. That row's own state.db
+// member still reports the scan failure as its parse error.
+//
+// Only scan failures mean "not a member". A failed query, such as a busy or
+// unreadable database, is returned to the caller: answering "not a member"
+// would let a transient read failure swap the session's source to its
+// transcript.
+//
+// The message check selects only timestamps. Discovery runs this check for
+// every transcript beside state.db, so reading message content here would
+// read the whole archive on each pass.
+func hermesStateDBHasReadableSession(
+	ctx context.Context, conn *sql.DB, rawID string,
+) (bool, error) {
+	sessionRows, err := conn.QueryContext(ctx, hermesStateSessionQuery, rawID)
+	if err != nil {
+		return false, fmt.Errorf("query hermes session %s: %w", rawID, err)
+	}
+	readable, err := hermesRowsScanCleanly(ctx, sessionRows, func(rows *sql.Rows) error {
+		_, err := scanHermesStateSession(rows)
+		return err
+	})
+	if err != nil {
+		return false, fmt.Errorf("query hermes session %s: %w", rawID, err)
+	}
+	if !readable.scanned || readable.malformed {
 		return false, nil
 	}
-	return false, fmt.Errorf("query hermes session %s: %w", rawID, err)
+	cols, err := readHermesMessageColumns(ctx, conn)
+	if err != nil {
+		return false, fmt.Errorf("inspect hermes messages for %s: %w", rawID, err)
+	}
+	timestampRows, err := conn.QueryContext(ctx, hermesStateMessageTimestampsQueryString(cols), rawID)
+	if err != nil {
+		return false, fmt.Errorf("query hermes messages for %s: %w", rawID, err)
+	}
+	readable, err = hermesRowsScanCleanly(ctx, timestampRows, func(rows *sql.Rows) error {
+		var ts float64
+		var displayOrder sql.NullInt64
+		return rows.Scan(&ts, &displayOrder)
+	})
+	if err != nil {
+		return false, fmt.Errorf("query hermes messages for %s: %w", rawID, err)
+	}
+	return !readable.malformed, nil
+}
+
+type hermesRowsScanResult struct {
+	scanned   bool
+	malformed bool
+}
+
+// hermesRowsScanCleanly scans every row and closes rows. It reports a row
+// that fails to scan as malformed, and returns query and iteration failures
+// as errors.
+func hermesRowsScanCleanly(
+	ctx context.Context, rows *sql.Rows, scan func(*sql.Rows) error,
+) (hermesRowsScanResult, error) {
+	defer rows.Close()
+	var result hermesRowsScanResult
+	for rows.Next() {
+		result.scanned = true
+		if err := scan(rows); err != nil {
+			// A cancelled context closes rows, so the scan fails for that
+			// reason rather than because the row is malformed.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return hermesRowsScanResult{}, ctxErr
+			}
+			result.malformed = true
+			return result, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return hermesRowsScanResult{}, err
+	}
+	return result, rows.Close()
 }
 
 func (s hermesSourceSet) Fingerprint(
@@ -1143,7 +1546,7 @@ func (s hermesSourceSet) Fingerprint(
 	}
 	src, ok := s.sourceFromRef(source)
 	if !ok {
-		return SourceFingerprint{}, fmt.Errorf("hermes source path unavailable")
+		return SourceFingerprint{}, errors.New("hermes source path unavailable")
 	}
 	path := src.Path
 	if src.SessionID != "" {
@@ -1159,7 +1562,7 @@ func (s hermesSourceSet) Fingerprint(
 	if info.IsDir() {
 		return SourceFingerprint{}, fmt.Errorf("stat %s: source is a directory", path)
 	}
-	hash, err := hashJSONLSourceFile(path)
+	hash, err := hashJSONLSourceFileContext(ctx, path)
 	if err != nil {
 		return SourceFingerprint{}, err
 	}
@@ -1199,6 +1602,55 @@ func (s hermesSourceSet) sourceFromRef(source SourceRef) (hermesSource, bool) {
 	return hermesSource{}, false
 }
 
+// transcriptSourceForRoot resolves a session's transcript file by its raw
+// session ID under one configured root, without consulting state.db.
+func (s hermesSourceSet) transcriptSourceForRoot(
+	root, sessionID string,
+) (SourceRef, bool) {
+	transcriptRoot := hermesTranscriptRoot(root)
+	path := findHermesSourceFile(transcriptRoot, sessionID)
+	if path == "" {
+		return SourceRef{}, false
+	}
+	return s.sourceRef(root, path)
+}
+
+// transcriptSourceByRawID resolves a session's transcript file by its raw
+// session ID across the configured roots, without consulting state.db.
+// hermesRootsOwnerFirst moves the root that owns path to the front of roots.
+// A root owns its state.db, that database's members, and its transcripts,
+// even after its state.db is deleted. Another configured root can hold an
+// unrelated session with the same ID, so a session-ID lookup for a stored
+// path must try the owning root first. It reports false, with roots
+// unchanged, when no root owns path.
+func hermesRootsOwnerFirst(roots []string, path string) ([]string, bool) {
+	if stateDB, _, member := ParseVirtualSourcePathForBase(path, "state.db"); member {
+		path = stateDB
+	}
+	for i, root := range roots {
+		stateDB, _, isArchive := hermesArchiveRootPaths(root)
+		if (isArchive && samePath(path, stateDB)) ||
+			hermesPathInTranscriptDir(hermesTranscriptRoot(root), path) {
+			ordered := make([]string, 0, len(roots))
+			ordered = append(ordered, root)
+			ordered = append(ordered, roots[:i]...)
+			return append(ordered, roots[i+1:]...), true
+		}
+	}
+	return roots, false
+}
+
+func (s hermesSourceSet) transcriptSourceByRawID(
+	roots []string, sessionID string,
+) (SourceRef, bool) {
+	for _, root := range roots {
+		if source, ok := s.transcriptSourceForRoot(root, sessionID); ok {
+			return source, true
+		}
+	}
+	return SourceRef{}, false
+}
+
 func (s hermesSourceSet) sourceForPath(root, path string) (SourceRef, bool) {
 	return s.sourceForChangedPath(root, path, false)
 }
@@ -1212,15 +1664,15 @@ func (s hermesSourceSet) sourceForChangedPath(
 	path = filepath.Clean(path)
 	if stateDB, sessionID, ok := ParseVirtualSourcePathForBase(path, "state.db"); ok {
 		if expected, _, valid := hermesArchivePathsForEvent(root, stateDB); valid &&
-			samePath(expected, stateDB) && IsValidSessionID(sessionID) {
-			return hermesStateMemberSourceRef(root, stateDB, sessionID), true
+			samePath(expected, stateDB) && isValidHermesSessionID(sessionID) {
+			return s.stateMemberSourceRef(root, stateDB, sessionID), true
 		}
 		return SourceRef{}, false
 	}
 	if stateDB, sessionsDir, ok := hermesStatePaths(root); ok {
 		if hermesStatePathAffectsArchive(path, stateDB) ||
 			hermesPathInTranscriptDir(sessionsDir, path) {
-			return hermesArchiveSourceRef(root, stateDB)
+			return s.archiveSourceRef(root, stateDB)
 		}
 		return SourceRef{}, false
 	}
@@ -1228,11 +1680,11 @@ func (s hermesSourceSet) sourceForChangedPath(
 		if stateDB, sessionsDir, ok := hermesArchivePathsForEvent(root, path); ok &&
 			(hermesStatePathAffectsArchive(path, stateDB) ||
 				hermesPathInTranscriptDir(sessionsDir, path)) {
-			return hermesArchiveSourceRef(root, stateDB)
+			return s.archiveSourceRef(root, stateDB)
 		}
 		transcriptRoot := hermesTranscriptRoot(root)
 		if hermesPathInTranscriptDir(transcriptRoot, path) {
-			return hermesTranscriptSourceRef(root, path)
+			return s.transcriptSourceRef(root, path)
 		}
 	}
 	return s.sourceRef(root, path)
@@ -1246,20 +1698,22 @@ func (s hermesSourceSet) sourceRef(root, path string) (SourceRef, bool) {
 	root = filepath.Clean(root)
 	path = filepath.Clean(path)
 	if stateDB, _, ok := hermesStatePaths(root); ok && samePath(path, stateDB) {
-		return hermesArchiveSourceRef(root, stateDB)
+		return s.archiveSourceRef(root, stateDB)
 	}
 	transcriptRoot := hermesTranscriptRoot(root)
 	if !hermesPathInTranscriptDir(transcriptRoot, path) || !IsRegularFile(path) {
 		return SourceRef{}, false
 	}
-	return hermesTranscriptSourceRef(root, path)
+	return s.transcriptSourceRef(root, path)
 }
 
-func hermesArchiveSourceRef(root, stateDB string) (SourceRef, bool) {
+func (s hermesSourceSet) archiveSourceRef(
+	root, stateDB string,
+) (SourceRef, bool) {
 	root = filepath.Clean(root)
 	stateDB = filepath.Clean(stateDB)
 	return SourceRef{
-		Provider:       AgentHermes,
+		Provider:       s.agent,
 		ConfiguredRoot: root,
 		Key:            stateDB,
 		DisplayPath:    stateDB,
@@ -1271,24 +1725,30 @@ func hermesArchiveSourceRef(root, stateDB string) (SourceRef, bool) {
 	}, true
 }
 
-func hermesStateMemberSourceRef(root, stateDB, sessionID string) SourceRef {
+func (s hermesSourceSet) stateMemberSourceRef(
+	root, stateDB, sessionID string,
+) SourceRef {
 	path := VirtualSourcePath(stateDB, sessionID)
 	return SourceRef{
-		Provider:       AgentHermes,
+		Provider:       s.agent,
 		ConfiguredRoot: filepath.Clean(root),
 		Key:            path,
 		DisplayPath:    path,
 		FingerprintKey: path,
-		Opaque: hermesSource{Root: filepath.Clean(root), Path: path,
-			StateDB: filepath.Clean(stateDB), SessionID: sessionID},
+		Opaque: hermesSource{
+			Root: filepath.Clean(root), Path: path,
+			StateDB: filepath.Clean(stateDB), SessionID: sessionID,
+		},
 	}
 }
 
-func hermesTranscriptSourceRef(root, path string) (SourceRef, bool) {
+func (s hermesSourceSet) transcriptSourceRef(
+	root, path string,
+) (SourceRef, bool) {
 	root = filepath.Clean(root)
 	path = filepath.Clean(path)
 	return SourceRef{
-		Provider:       AgentHermes,
+		Provider:       s.agent,
 		ConfiguredRoot: root,
 		Key:            path,
 		DisplayPath:    path,
@@ -1300,20 +1760,20 @@ func hermesTranscriptSourceRef(root, path string) (SourceRef, bool) {
 	}, true
 }
 
-func hermesWatchRoots(root string) []WatchRoot {
+func hermesWatchRoots(agent AgentType, root string) []WatchRoot {
 	root = filepath.Clean(root)
 	if stateDB, sessionsDir, ok := hermesArchiveRootPaths(root); ok {
 		watchRoots := []WatchRoot{{
 			Path:         filepath.Dir(stateDB),
 			Recursive:    false,
 			IncludeGlobs: []string{"state.db", "state.db-wal"},
-			DebounceKey:  string(AgentHermes) + ":archive:" + root,
+			DebounceKey:  string(agent) + ":archive:" + root,
 		}}
 		watchRoots = append(watchRoots, WatchRoot{
 			Path:         sessionsDir,
 			Recursive:    true,
 			IncludeGlobs: []string{"*.jsonl", "session_*.json"},
-			DebounceKey:  string(AgentHermes) + ":sessions:" + root,
+			DebounceKey:  string(agent) + ":sessions:" + root,
 		})
 		return watchRoots
 	}
@@ -1321,7 +1781,7 @@ func hermesWatchRoots(root string) []WatchRoot {
 		Path:         root,
 		Recursive:    true,
 		IncludeGlobs: []string{"state.db", "state.db-wal", "*.jsonl", "session_*.json"},
-		DebounceKey:  string(AgentHermes) + ":sessions:" + root,
+		DebounceKey:  string(agent) + ":sessions:" + root,
 	}}
 }
 
@@ -1447,8 +1907,9 @@ func hermesArchiveFingerprint(source SourceRef, stateDB string) (SourceFingerpri
 		Size:    stateInfo.Size(),
 		MTimeNS: stateInfo.ModTime().UnixNano(),
 	}
+	root := filepath.Dir(stateDB)
 	h := sha256.New()
-	if err := addHermesFingerprintPart(h, "state", stateDB, stateInfo); err != nil {
+	if err := addHermesFingerprintPart(h, root, "state", stateDB, stateInfo); err != nil {
 		return SourceFingerprint{}, err
 	}
 	walPath := stateDB + "-wal"
@@ -1456,18 +1917,17 @@ func hermesArchiveFingerprint(source SourceRef, stateDB string) (SourceFingerpri
 		if walInfo.IsDir() {
 			return SourceFingerprint{}, fmt.Errorf("stat %s: source is a directory", walPath)
 		}
-		// A zero-length WAL carries no committed frames and is created as a
-		// side effect of merely opening the database read-only (the parse
-		// itself creates one). Folding its mtime into the fingerprint would
-		// make the identity computed before a parse never match the one
-		// computed after it, so every subsequent sync re-parses an unchanged
-		// archive. Skip the empty WAL; any real commit gives it frames.
-		if walInfo.Size() > 0 {
+		// A WAL with no frames is created as a side effect of merely opening
+		// the database read-only (the parse itself creates one). Folding its
+		// mtime into the fingerprint would make the identity computed before a
+		// parse never match the one computed after it, so every subsequent
+		// sync re-parses an unchanged archive. Any real commit adds frames.
+		if SQLiteWALInfoHasFrames(walInfo) {
 			fingerprint.Size += walInfo.Size()
 			if mtime := walInfo.ModTime().UnixNano(); mtime > fingerprint.MTimeNS {
 				fingerprint.MTimeNS = mtime
 			}
-			if err := addHermesFingerprintPart(h, "wal", walPath, walInfo); err != nil {
+			if err := addHermesFingerprintPart(h, root, "wal", walPath, walInfo); err != nil {
 				return SourceFingerprint{}, err
 			}
 		}
@@ -1484,11 +1944,11 @@ func hermesArchiveFingerprint(source SourceRef, stateDB string) (SourceFingerpri
 		if mtime := info.ModTime().UnixNano(); mtime > fingerprint.MTimeNS {
 			fingerprint.MTimeNS = mtime
 		}
-		if err := addHermesFingerprintPart(h, "transcript", file.Path, info); err != nil {
+		if err := addHermesFingerprintPart(h, root, "transcript", file.Path, info); err != nil {
 			return SourceFingerprint{}, err
 		}
 	}
-	fingerprint.Hash = fmt.Sprintf("%x", h.Sum(nil))
+	fingerprint.Hash = hex.EncodeToString(h.Sum(nil))
 	return fingerprint, nil
 }
 
@@ -1498,23 +1958,33 @@ func hermesStateMemberFingerprint(
 	if !IsRegularFile(src.StateDB) {
 		return SourceFingerprint{Key: source.FingerprintKey}, nil
 	}
-	if reconciliationCacheAvailable(ctx) {
-		if h, selectedPath, ok := cachedHermesMemberCore(ctx, src); ok {
-			return hermesStateMemberFingerprintFinish(source, src, h, selectedPath)
+	if reconciliationCacheAvailable(ctx) && !src.FingerprintSingleMember {
+		if h, candidatePaths, token, ok := cachedHermesMemberCore(ctx, src); ok {
+			return hermesStateMemberFingerprintFinish(source, src, h, candidatePaths, token)
 		}
 		// One bulk pass over state.db seeds every member's core, so the rest
 		// of the reconciliation fingerprints without reopening the database.
 		// Seeding failures fall through to the instrumented per-member open,
 		// which surfaces the underlying error with its usual handling.
 		if seedHermesMemberCores(ctx, src.StateDB) == nil {
-			if h, selectedPath, ok := cachedHermesMemberCore(ctx, src); ok {
-				return hermesStateMemberFingerprintFinish(source, src, h, selectedPath)
+			if h, candidatePaths, token, ok := cachedHermesMemberCore(ctx, src); ok {
+				return hermesStateMemberFingerprintFinish(source, src, h, candidatePaths, token)
 			}
 		}
 	}
 	observeSharedContainerScan(ctx)
-	ss, messages, selectedPath, err := readHermesStateSessionSource(
-		src.StateDB, src.SessionID,
+	conn, err := openSQLiteReadOnly(src.StateDB, sqliteReadOptions{})
+	if err != nil {
+		return SourceFingerprint{}, hermesStateLookupError{err: fmt.Errorf("open hermes state db: %w", err)}
+	}
+	defer conn.Close()
+	token, usage, err := hermesMemberToken(ctx, conn, src.SessionID)
+	if err != nil {
+		return SourceFingerprint{}, err
+	}
+	ss, messages, candidatePaths, err := readHermesStateSessionFingerprintInputs(
+		ctx,
+		conn, src.StateDB, src.SessionID, usage,
 	)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -1522,15 +1992,18 @@ func hermesStateMemberFingerprint(
 		}
 		return SourceFingerprint{}, err
 	}
+	if err := resolveHermesStateCronJobConn(ctx, conn, &ss); err != nil {
+		return SourceFingerprint{}, err
+	}
 	h := sha256.New()
 	if err := addHermesStateSessionFingerprint(h, ss, messages); err != nil {
 		return SourceFingerprint{}, err
 	}
-	return hermesStateMemberFingerprintFinish(source, src, h, selectedPath)
+	return hermesStateMemberFingerprintFinish(source, src, h, candidatePaths, token)
 }
 
 func hermesStateMemberFingerprintFinish(
-	source SourceRef, src hermesSource, h hash.Hash, selectedPath string,
+	source SourceRef, src hermesSource, h hash.Hash, candidatePaths []string, token string,
 ) (SourceFingerprint, error) {
 	info, err := os.Stat(src.StateDB)
 	if err != nil {
@@ -1540,22 +2013,55 @@ func hermesStateMemberFingerprintFinish(
 		Key:  firstNonEmptyJSONLString(source.FingerprintKey, source.Key, src.Path),
 		Size: info.Size(), MTimeNS: info.ModTime().UnixNano(),
 	}
-	if selectedPath != src.StateDB {
-		selectedInfo, err := os.Stat(selectedPath)
-		if err != nil {
-			return SourceFingerprint{}, fmt.Errorf("stat %s: %w", selectedPath, err)
+	walInfo, err := os.Stat(src.StateDB + "-wal")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return SourceFingerprint{}, err
+	}
+	if err == nil && SQLiteWALInfoHasFrames(walInfo) {
+		fingerprint.MTimeNS = max(fingerprint.MTimeNS, walInfo.ModTime().UnixNano())
+	}
+	root := filepath.Dir(src.StateDB)
+	for _, path := range candidatePaths {
+		candidateInfo, statErr := os.Stat(path)
+		if statErr != nil {
+			// The candidate existed when discovered but is gone or
+			// unreadable now (a transient race, a permission change, or
+			// corruption). session_<id>.json in particular is an
+			// optional legacy snapshot; a session with a fine state.db
+			// row and/or a fine .jsonl transcript must still sync, not
+			// fail its whole fingerprint over one bad candidate. Fold a
+			// marker into the hash instead of skipping silently, so the
+			// candidate later becoming readable (or disappearing for
+			// good) still invalidates this fingerprint.
+			log.Printf("hermes: candidate transcript %s unreadable: %v", path, statErr)
+			name, err := hermesFingerprintName(root, path)
+			if err != nil {
+				return SourceFingerprint{}, err
+			}
+			if _, err := fmt.Fprintf(h, "candidate-transcript\x00%s\x00unreadable\x00", name); err != nil {
+				return SourceFingerprint{}, err
+			}
+			continue
 		}
-		fingerprint.Size += selectedInfo.Size()
+		fingerprint.Size += candidateInfo.Size()
 		fingerprint.MTimeNS = max(
-			fingerprint.MTimeNS, selectedInfo.ModTime().UnixNano(),
+			fingerprint.MTimeNS, candidateInfo.ModTime().UnixNano(),
 		)
 		if err := addHermesFingerprintPart(
-			h, "selected-transcript", selectedPath, selectedInfo,
+			h, root, "candidate-transcript", path, candidateInfo,
 		); err != nil {
-			return SourceFingerprint{}, err
+			// Stat succeeded but the read failed (e.g. permission denied
+			// between stat and open). Same tolerance as above: mark it
+			// unreadable rather than failing every other source this
+			// session might have.
+			log.Printf("hermes: candidate transcript %s unreadable: %v", path, err)
+			if _, ferr := io.WriteString(h, "unreadable\x00"); ferr != nil {
+				return SourceFingerprint{}, ferr
+			}
+			continue
 		}
 	}
-	fingerprint.Hash = fmt.Sprintf("%x", h.Sum(nil))
+	fingerprint.Hash = "hst1:" + token + ":" + hex.EncodeToString(h.Sum(nil))
 	return fingerprint, nil
 }
 
@@ -1565,8 +2071,9 @@ func hermesStateMemberFingerprintFinish(
 // shared state.db connection; the fingerprint path resumes the digest instead
 // of reopening the database, producing byte-identical hashes either way.
 type hermesMemberFingerprintCore struct {
-	HashState    []byte `json:"hash_state"`
-	SelectedPath string `json:"selected_path"`
+	Token          string   `json:"token"`
+	HashState      []byte   `json:"hash_state"`
+	CandidatePaths []string `json:"candidate_paths"`
 }
 
 func hermesMemberCoreCacheKey(fingerprintKey string) string {
@@ -1586,41 +2093,23 @@ func seedHermesMemberCores(ctx context.Context, stateDB string) error {
 }
 
 func seedHermesMemberCoresLocked(ctx context.Context, stateDB string) error {
-	idsConn, err := sql.Open("sqlite3", "file:"+sqliteURIPath(stateDB)+"?mode=ro")
+	idsConn, err := openSQLiteReadOnly(stateDB, sqliteReadOptions{})
 	if err != nil {
 		return fmt.Errorf("open hermes state db: %w", err)
 	}
 	defer idsConn.Close()
-	memberConn, err := sql.Open("sqlite3", "file:"+sqliteURIPath(stateDB)+"?mode=ro")
+	memberConn, err := openSQLiteReadOnly(stateDB, sqliteReadOptions{})
 	if err != nil {
 		return fmt.Errorf("open hermes member state db: %w", err)
 	}
 	defer memberConn.Close()
 	observeSharedContainerScan(ctx)
-	rows, err := idsConn.QueryContext(ctx, "SELECT id FROM sessions ORDER BY id")
-	if err != nil {
-		return fmt.Errorf("query hermes sessions: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return fmt.Errorf("scan hermes session id: %w", err)
-		}
-		if !IsValidSessionID(id) {
-			continue
-		}
+	return listHermesMemberTokens(ctx, idsConn, "", func(id, token string, _ bool, usage []hermesModelUsage) error {
 		retainedIDBytes := int64(len(id))
 		observeStreamingRetainedBytes(ctx, retainedIDBytes)
-		if err := cacheHermesMemberCore(
-			ctx, memberConn, stateDB, id, VirtualSourcePath(stateDB, id),
-		); err != nil {
-			observeStreamingRetainedBytes(ctx, -retainedIDBytes)
-			return err
-		}
-		observeStreamingRetainedBytes(ctx, -retainedIDBytes)
-	}
-	return rows.Err()
+		defer observeStreamingRetainedBytes(ctx, -retainedIDBytes)
+		return cacheHermesMemberCore(ctx, memberConn, stateDB, id, VirtualSourcePath(stateDB, id), token, usage)
+	})
 }
 
 // cacheHermesMemberCore seeds one member's fingerprint core into the
@@ -1628,17 +2117,21 @@ func seedHermesMemberCoresLocked(ctx context.Context, stateDB string) error {
 // left for the fingerprint path to surface through its established error
 // handling; only cache-write failures propagate.
 func cacheHermesMemberCore(
-	ctx context.Context, conn *sql.DB, stateDB, id, fingerprintKey string,
+	ctx context.Context, conn *sql.DB, stateDB, id, fingerprintKey, token string, usage []hermesModelUsage,
 ) error {
-	ss, messages, selectedPath, err := readHermesStateSessionSourceConn(
-		conn, stateDB, id,
+	ss, messages, candidatePaths, err := readHermesStateSessionFingerprintInputs(
+		ctx,
+		conn, stateDB, id, usage,
 	)
 	if err != nil {
-		return nil
+		return nil //nolint:nilerr // Failure to build the optional checkpoint forces full parsing next time.
+	}
+	if err := resolveHermesStateCronJobConn(ctx, conn, &ss); err != nil {
+		return nil //nolint:nilerr // Failure to build the optional checkpoint forces full parsing next time.
 	}
 	h := sha256.New()
 	if err := addHermesStateSessionFingerprint(h, ss, messages); err != nil {
-		return nil
+		return nil //nolint:nilerr // Failure to build the optional checkpoint forces full parsing next time.
 	}
 	marshaler, ok := h.(encoding.BinaryMarshaler)
 	if !ok {
@@ -1646,13 +2139,13 @@ func cacheHermesMemberCore(
 	}
 	state, err := marshaler.MarshalBinary()
 	if err != nil {
-		return nil
+		return nil //nolint:nilerr // Failure to build the optional checkpoint forces full parsing next time.
 	}
 	payload, err := json.Marshal(hermesMemberFingerprintCore{
-		HashState: state, SelectedPath: selectedPath,
+		HashState: state, CandidatePaths: candidatePaths, Token: token,
 	})
 	if err != nil {
-		return nil
+		return nil //nolint:nilerr // Failure to build the optional checkpoint forces full parsing next time.
 	}
 	return reconciliationCachePut(
 		ctx, hermesMemberCoreCacheKey(fingerprintKey), string(payload),
@@ -1664,28 +2157,33 @@ func cacheHermesMemberCore(
 // back to the instrumented per-member open path.
 func cachedHermesMemberCore(
 	ctx context.Context, src hermesSource,
-) (hash.Hash, string, bool) {
+) (hash.Hash, []string, string, bool) {
 	value, found, err := reconciliationCacheGet(
 		ctx, hermesMemberCoreCacheKey(src.Path),
 	)
 	if err != nil || !found {
-		return nil, "", false
+		return nil, nil, "", false
 	}
 	var core hermesMemberFingerprintCore
 	if err := json.Unmarshal([]byte(value), &core); err != nil {
-		return nil, "", false
+		return nil, nil, "", false
 	}
 	h := sha256.New()
 	unmarshaler, ok := h.(encoding.BinaryUnmarshaler)
 	if !ok || unmarshaler.UnmarshalBinary(core.HashState) != nil {
-		return nil, "", false
+		return nil, nil, "", false
 	}
-	return h, core.SelectedPath, true
+	return h, core.CandidatePaths, core.Token, true
 }
 
 func addHermesStateSessionFingerprint(
 	h hash.Hash, ss hermesStateSession, messages []hermesStateMessage,
 ) error {
+	if ss.source == "cron" {
+		if _, err := fmt.Fprintf(h, "cron-job\x00%q\x00", ss.cronJob); err != nil {
+			return err
+		}
+	}
 	if _, err := fmt.Fprintf(
 		h,
 		"state-member\x00%q\x00%q\x00%q\x00%q\x00%d\x00%d\x00%d\x00%d\x00%d\x00%d\x00%d\x00%d\x00%d\x00%t\x00%g\x00%t\x00%g\x00%q\x00%q\x00%q\x00%d\x00",
@@ -1713,6 +2211,17 @@ func addHermesStateSessionFingerprint(
 	); err != nil {
 		return err
 	}
+	if err := json.MarshalWrite(h, ss.modelUsage); err != nil {
+		return err
+	}
+	for _, hm := range messages {
+		if _, err := fmt.Fprintf(
+			h, "display-meta\x00%t\x00%d\x00%q\x00",
+			hm.displayOrder.Valid, hm.displayOrder.Int64, hm.displayMetadata,
+		); err != nil {
+			return err
+		}
+	}
 	return encodeHermesStateSessionJSONL(h, ss, messages)
 }
 
@@ -1730,11 +2239,11 @@ func hermesArchiveEffectiveFileInfo(stateDB string) (int64, int64) {
 	}
 	size := info.Size()
 	mtime := info.ModTime().UnixNano()
-	// A zero-length WAL is a read-side artifact of opening the database and
+	// A WAL with no frames is a read-side artifact of opening the database and
 	// carries no committed frames; hermesArchiveFingerprint ignores it for the
 	// same reason, and the two aggregations must agree.
 	if walInfo, err := os.Stat(stateDB + "-wal"); err == nil &&
-		!walInfo.IsDir() && walInfo.Size() > 0 {
+		SQLiteWALInfoHasFrames(walInfo) {
 		size += walInfo.Size()
 		if walMtime := walInfo.ModTime().UnixNano(); walMtime > mtime {
 			mtime = walMtime
@@ -1784,17 +2293,37 @@ func hermesArchiveTranscriptFiles(sessionsDir string) []string {
 	return paths
 }
 
+// hermesFingerprintName names a file by its slash-separated path under the
+// Hermes root, the folder holding state.db and sessions/. Fingerprints hash
+// this name instead of the absolute path so the same files extracted under a
+// different local folder, as legacy HTTP remote imports do on every import,
+// keep the same fingerprint.
+func hermesFingerprintName(root, path string) (string, error) {
+	name, err := filepath.Rel(root, path)
+	if err != nil {
+		return "", fmt.Errorf("name %s under hermes root %s: %w", path, root, err)
+	}
+	return filepath.ToSlash(name), nil
+}
+
+// addHermesFingerprintPart hashes one file's name under root, size, mtime,
+// and contents. The file is read from its absolute path.
 func addHermesFingerprintPart(
 	h hash.Hash,
+	root string,
 	label string,
 	path string,
 	info os.FileInfo,
 ) error {
+	name, err := hermesFingerprintName(root, path)
+	if err != nil {
+		return err
+	}
 	if _, err := fmt.Fprintf(
 		h,
 		"%s\x00%s\x00%d\x00%d\x00",
 		label,
-		path,
+		name,
 		info.Size(),
 		info.ModTime().UnixNano(),
 	); err != nil {
@@ -1814,16 +2343,18 @@ func addHermesFingerprintPart(
 func hermesProviderCapabilities() Capabilities {
 	return Capabilities{
 		Source: SourceCapabilities{
-			DiscoverSources:      CapabilitySupported,
-			StreamingDiscovery:   CapabilitySupported,
-			WatchSources:         CapabilitySupported,
-			ClassifyChangedPath:  CapabilitySupported,
-			FindSource:           CapabilitySupported,
-			CompositeFingerprint: CapabilitySupported,
-			MultiSessionSource:   CapabilitySupported,
-			PerSessionErrors:     CapabilityNotApplicable,
-			ExcludedSessions:     CapabilityNotApplicable,
-			ForceReplaceOnParse:  CapabilitySupported,
+			DiscoverSources:              CapabilitySupported,
+			StreamingDiscovery:           CapabilitySupported,
+			WatchSources:                 CapabilitySupported,
+			ClassifyChangedPath:          CapabilitySupported,
+			FindSource:                   CapabilitySupported,
+			CompositeFingerprint:         CapabilitySupported,
+			MultiSessionSource:           CapabilitySupported,
+			AppOwnedStore:                CapabilitySupported,
+			StoredMemberFreshnessListing: CapabilitySupported,
+			PerSessionErrors:             CapabilityNotApplicable,
+			ExcludedSessions:             CapabilityNotApplicable,
+			ForceReplaceOnParse:          CapabilitySupported,
 		},
 		Content: ContentCapabilities{
 			FirstMessage:         CapabilitySupported,
@@ -1837,6 +2368,9 @@ func hermesProviderCapabilities() Capabilities {
 		},
 		Sync: ProviderSyncSemantics{
 			FingerprintHashRequiredForFreshness: true,
+			BatchFingerprintCache:               true,
+			PartialDiscovery:                    true,
+			MemberFreshnessOverridesFileForce:   true,
 		},
 	}
 }

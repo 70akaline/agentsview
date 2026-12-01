@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -70,7 +71,7 @@ func browserURLWithPlatform(
 			host = "127.0.0.1"
 		}
 	}
-	return fmt.Sprintf("http://%s:%d", host, cfg.Port)
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(cfg.Port))
 }
 
 func runningInWSL() bool {
@@ -131,7 +132,7 @@ func rewriteConfiguredPublicURLPort(
 		)
 	}
 
-	shouldRewrite := false
+	var shouldRewrite bool
 	if port := u.Port(); port != "" {
 		explicitPort, err := strconv.Atoi(port)
 		if err != nil {
@@ -163,16 +164,17 @@ func rewriteConfiguredPublicURLPort(
 }
 
 func validateServeConfig(cfg config.Config) error {
-	// A persistent non-loopback bind from config.toml exposes the
-	// API on every restart, so it must not silently ship without
-	// authentication. An explicit --host flag stays exempt: it is
-	// a deliberate, per-invocation choice and existing behavior.
+	// A persistent non-loopback bind from config.toml or the environment
+	// exposes the API on every restart, so it must not silently ship without
+	// authentication. An explicit --host flag stays exempt: it is a deliberate,
+	// per-invocation choice and existing behavior.
 	if !cfg.HostExplicit && !isLoopbackHost(cfg.Host) &&
 		!cfg.RequireAuth {
 		return fmt.Errorf(
-			"host = %q in config.toml exposes the API beyond this "+
-				"machine; set require_auth = true in config.toml to "+
-				"serve it with bearer-token authentication, or use "+
+			"host = %q exposes the API beyond this machine; set "+
+				"require_auth = true in config.toml or "+
+				"AGENTSVIEW_REQUIRE_AUTH=true to serve it with bearer-token "+
+				"authentication, or use "+
 				"the --host flag for a one-off unauthenticated bind",
 			cfg.Host,
 		)
@@ -184,7 +186,7 @@ func validateServeConfig(cfg config.Config) error {
 		return fmt.Errorf("unsupported proxy mode %q", cfg.Proxy.Mode)
 	}
 	if cfg.PublicURL == "" {
-		return fmt.Errorf("managed caddy requires public_url")
+		return errors.New("managed caddy requires public_url")
 	}
 	if !isLoopbackHost(cfg.Host) {
 		return fmt.Errorf(
@@ -198,9 +200,7 @@ func validateServeConfig(cfg config.Config) error {
 	}
 	if !isLoopbackHost(bindHost) &&
 		len(cfg.Proxy.AllowedSubnets) == 0 {
-		return fmt.Errorf(
-			"managed caddy non-loopback binds require at least one allowed_subnet",
-		)
+		return errors.New("managed caddy non-loopback binds require at least one allowed_subnet")
 	}
 	if _, err := exec.LookPath(cfg.Proxy.Bin); err != nil {
 		return fmt.Errorf(
@@ -214,14 +214,12 @@ func validateServeConfig(cfg config.Config) error {
 		return fmt.Errorf("parsing public url: %w", err)
 	}
 	if u == nil {
-		return fmt.Errorf("parsing public url: invalid URL")
+		return errors.New("parsing public url: invalid URL")
 	}
 	switch u.Scheme {
 	case "https":
 		if cfg.Proxy.TLSCert == "" || cfg.Proxy.TLSKey == "" {
-			return fmt.Errorf(
-				"managed caddy HTTPS mode requires both tls_cert and tls_key",
-			)
+			return errors.New("managed caddy HTTPS mode requires both tls_cert and tls_key")
 		}
 		if err := requireReadableFile(cfg.Proxy.TLSCert); err != nil {
 			return fmt.Errorf("tls_cert: %w", err)
@@ -231,14 +229,10 @@ func validateServeConfig(cfg config.Config) error {
 		}
 	case "http":
 		if cfg.Proxy.TLSCert != "" || cfg.Proxy.TLSKey != "" {
-			return fmt.Errorf(
-				"managed caddy HTTP mode must not set tls_cert or tls_key",
-			)
+			return errors.New("managed caddy HTTP mode must not set tls_cert or tls_key")
 		}
 	default:
-		return fmt.Errorf(
-			"managed caddy requires public_url to use http or https",
-		)
+		return errors.New("managed caddy requires public_url to use http or https")
 	}
 
 	return nil
@@ -279,7 +273,7 @@ func prepareManagedCaddyConfig(
 ) (path string, content string, err error) {
 	mode = strings.TrimSpace(mode)
 	if mode == "" {
-		return "", "", fmt.Errorf("managed caddy mode must not be empty")
+		return "", "", errors.New("managed caddy mode must not be empty")
 	}
 
 	path = managedCaddyConfigPath(cfg.DataDir, mode)
@@ -333,7 +327,10 @@ func startManagedCaddy(
 		return nil, fmt.Errorf("validating managed caddy config: %w", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	// Caddy outlives parent's cancellation on purpose: managedCaddy.Stop owns
+	// its lifetime, so the serve runtime stops it in order with the HTTP
+	// server shutdown and also releases the process guard.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
 	cmd := exec.CommandContext(
 		ctx,
 		cfg.Proxy.Bin,
@@ -372,7 +369,7 @@ func startManagedCaddy(
 		cancel()
 		_ = guard.Close()
 		if err == nil {
-			return nil, fmt.Errorf("managed caddy exited immediately")
+			return nil, errors.New("managed caddy exited immediately")
 		}
 		return nil, fmt.Errorf("managed caddy exited immediately: %w", err)
 	case <-time.After(managedCaddyStartGrace):
@@ -421,6 +418,21 @@ func buildManagedCaddyfile(
 	b.WriteString("{\n")
 	b.WriteString("\tadmin off\n")
 	b.WriteString("\tauto_https off\n")
+	// Caddy logs the full request URI on proxy errors, and its output lands
+	// in the daemon log. Event streams accept the bearer token as ?token=
+	// for native EventSource clients, so drop that parameter from logs.
+	// Caddy before 2.8 needs the fields block and an explicit wrap encoder;
+	// JSON is what Caddy already writes when its output is not a terminal.
+	b.WriteString("\tlog default {\n")
+	b.WriteString("\t\tformat filter {\n")
+	b.WriteString("\t\t\twrap json\n")
+	b.WriteString("\t\t\tfields {\n")
+	b.WriteString("\t\t\t\trequest>uri query {\n")
+	b.WriteString("\t\t\t\t\tdelete token\n")
+	b.WriteString("\t\t\t\t}\n")
+	b.WriteString("\t\t\t}\n")
+	b.WriteString("\t\t}\n")
+	b.WriteString("\t}\n")
 	b.WriteString("}\n\n")
 	b.WriteString(publicURL)
 	b.WriteString(" {\n")
@@ -479,7 +491,7 @@ func waitForLocalPort(
 			return err
 		default:
 		}
-		conn, err := net.DialTimeout("tcp", address, 200*time.Millisecond)
+		conn, err := (&net.Dialer{Timeout: 200 * time.Millisecond}).DialContext(ctx, "tcp", address)
 		if err == nil {
 			conn.Close()
 			return nil
@@ -555,7 +567,7 @@ func publicURLPort(publicURL string) (int, error) {
 		return 0, err
 	}
 	if u == nil {
-		return 0, fmt.Errorf("invalid public URL")
+		return 0, errors.New("invalid public URL")
 	}
 	if port := u.Port(); port != "" {
 		return strconv.Atoi(port)

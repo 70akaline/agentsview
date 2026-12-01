@@ -17,6 +17,7 @@ import (
 
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/money"
+	"go.kenn.io/agentsview/internal/storage"
 )
 
 const pgUsageBenchmarkSchemaPrefix = "agentsview_pg_usage_bench"
@@ -94,34 +95,42 @@ func pgUsageBenchmarkSchema(t testing.TB) string {
 
 func openPGUsageBenchmarkFixture(t testing.TB) *pgUsageBenchmarkFixture {
 	t.Helper()
-	req := require.New(t)
-	pgURL := testPGURL(t)
-	schema := pgUsageBenchmarkSchema(t)
-	admin, err := sql.Open("pgx", pgURL)
-	req.NoError(err)
-	_, err = admin.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE")
-	req.NoError(err)
-	req.NoError(admin.Close())
+	require := require.New(t)
+	// The first fixture in a test's database uses the copy of the template;
+	// later ones, such as one per benchmark round, get a new schema.
+	schema := usageTestSchema
+	pgURL := testPGSchemaURL(t, schema)
+	fresh := takeFreshSchemaCopy(t, pgURL, schema)
+	if !fresh {
+		schema = pgUsageBenchmarkSchema(t)
+		admin, err := sql.Open("pgx", pgURL)
+		require.NoError(err)
+		_, err = admin.ExecContext(t.Context(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
+		require.NoError(err)
+		require.NoError(admin.Close())
+	}
 
-	local, err := db.Open(t.TempDir() + "/usage-bench.db")
-	req.NoError(err)
+	local, err := db.Open(t.Context(), t.TempDir()+"/usage-bench.db")
+	require.NoError(err)
 	seedUsageParityFixture(t, local)
-	syncer, err := New(pgURL, schema, local, "bench-machine", true, SyncOptions{})
-	req.NoError(err)
-	req.NoError(EnsureSchema(t.Context(), syncer.pg, schema))
-	remote, err := NewStore(pgURL, schema, true)
-	req.NoError(err)
+	syncer, err := New(t.Context(), pgURL, schema, local, "bench-machine", true, storage.PusherOptions{})
+	require.NoError(err)
+	if !fresh {
+		require.NoError(EnsureSchema(t.Context(), syncer.pg, schema))
+	}
+	remote, err := NewStore(t.Context(), pgURL, schema, true)
+	require.NoError(err)
 	t.Cleanup(func() {
 		_ = remote.Close()
 		_ = syncer.Close()
 		_ = local.Close()
 		admin, _ := sql.Open("pgx", pgURL)
-		_, _ = admin.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE")
+		_, _ = admin.ExecContext(context.WithoutCancel(t.Context()), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
 		_ = admin.Close()
 	})
 
 	var version string
-	req.NoError(remote.DB().QueryRowContext(t.Context(), "SHOW server_version").Scan(&version))
+	require.NoError(remote.DB().QueryRowContext(t.Context(), "SHOW server_version").Scan(&version))
 	t.Logf("pg_version=%s fixture_baseline_sessions=%d fixture_baseline_messages=%d fixture_usage_events=%d", version, 6, 5, 1)
 	return &pgUsageBenchmarkFixture{
 		pgURL: pgURL, schema: schema,
@@ -184,9 +193,9 @@ func seedPGUsageBenchmarkBulkFixture(t testing.TB, local *db.DB, count int) {
 		{ModelPattern: "model-bulk-premium", InputPerMTok: money.Money{Microdollars: 2_000_000}, OutputPerMTok: money.Money{Microdollars: 3_000_000}},
 	}))
 	for i := range sessions {
-		require.NoError(t, local.UpsertSession(sessions[i]))
+		require.NoError(t, local.UpsertSession(t.Context(), sessions[i]))
 	}
-	require.NoError(t, local.InsertMessages(messages))
+	require.NoError(t, local.InsertMessages(t.Context(), messages))
 }
 
 func (f *pgUsageBenchmarkFixture) prime(t testing.TB) {
@@ -219,7 +228,7 @@ func (f *pgUsageBenchmarkFixture) resetRemoteEmpty(t testing.TB) {
 
 func (f *pgUsageBenchmarkFixture) requireFixedCardinality(t testing.TB) {
 	t.Helper()
-	messageCount, err := f.local.MessageCount("snapshot-winner")
+	messageCount, err := f.local.MessageCount(t.Context(), "snapshot-winner")
 	require.NoError(t, err)
 	require.Equal(t, 1, messageCount)
 	sessions, messages := pgUsageRemoteCardinality(t, f.remote)
@@ -244,13 +253,14 @@ func (f *pgUsageBenchmarkFixture) replaceDeltaSessionMessage(
 	require.NoError(t, err)
 	require.Len(t, messages, expectedCount)
 	messages[0].TokenUsage = []byte(payload)
-	require.NoError(t, f.local.ReplaceSessionMessages(sessionID, messages))
-	messageCount, err := f.local.MessageCount(sessionID)
+	require.NoError(t, f.local.ReplaceSessionMessages(t.Context(), sessionID, messages))
+	messageCount, err := f.local.MessageCount(t.Context(), sessionID)
 	require.NoError(t, err)
 	require.Equal(t, expectedCount, messageCount)
 }
 
 func TestPGUsageBenchmarkFixture(t *testing.T) {
+	t.Parallel()
 	fixture := openPGUsageBenchmarkFixture(t)
 	sessions, messages := pgUsageRemoteCardinality(t, fixture.remote)
 	require.Zero(t, sessions)
@@ -289,6 +299,7 @@ func TestPGUsageBenchmarkFixture(t *testing.T) {
 }
 
 func TestPGUsageBenchmarkActivityOnlySessionCoverage(t *testing.T) {
+	t.Parallel()
 	fixture := openPGUsageBenchmarkFixture(t)
 	fixture.prime(t)
 	filter := db.UsageFilter{Timezone: "UTC"}
@@ -324,6 +335,7 @@ func (s pgUsageCountsOverride) GetUsageSessionCounts(
 }
 
 func TestPGUsageBenchmarkReadPreflightRejectsMismatchedCompleteResult(t *testing.T) {
+	t.Parallel()
 	fixture := openPGUsageBenchmarkFixture(t)
 	fixture.prime(t)
 	filter := pgUsageBenchmarkFilter(pgUsageBenchmarkCases()[0])
@@ -331,7 +343,7 @@ func TestPGUsageBenchmarkReadPreflightRejectsMismatchedCompleteResult(t *testing
 	require.NoError(t, err)
 	counts.Total++
 	remote := pgUsageCountsOverride{Store: fixture.remote, counts: counts}
-	require.Error(t, completeUsageParity(t.Context(), fixture.local, remote, filter),
+	require.Error(t, completeUsageParity(t.Context(), fixture.local, remote, filter, "snapshot-winner", true),
 		"complete preflight must reject a non-empty PostgreSQL count mismatch")
 
 	recorded := &pgUsageMethodRecorder{Store: fixture.remote}
@@ -390,7 +402,7 @@ func BenchmarkPGUsageRead(b *testing.B) {
 	loadedSessions, loadedMessages := pgUsageRemoteCardinality(b, fixture.remote)
 	require.Equal(b, 6+pgUsageBenchmarkBulkSessions, loadedSessions)
 	require.Equal(b, 5+pgUsageBenchmarkBulkSessions*pgUsageBenchmarkBulkMessagesPerSession, loadedMessages)
-	ctx := context.Background()
+	ctx := b.Context()
 	for _, tc := range pgUsageBenchmarkCases() {
 		b.Run(tc.name, func(b *testing.B) {
 			filter := pgUsageBenchmarkFilter(tc)
@@ -504,7 +516,7 @@ func pgUsageBenchmarkWindow(column string, filter db.UsageFilter) (string, []any
 }
 
 func BenchmarkPGUsageRefresh(b *testing.B) {
-	ctx := context.Background()
+	ctx := b.Context()
 	b.Run("ColdPush", func(b *testing.B) {
 		fixture := openPGUsageBenchmarkFixture(b)
 		var sessionsPushed, messagesPushed int
@@ -588,7 +600,7 @@ func BenchmarkPGUsageRefresh(b *testing.B) {
 }
 
 func BenchmarkPGUsageRefreshLarge(b *testing.B) {
-	ctx := context.Background()
+	ctx := b.Context()
 	b.Run("ColdPush", func(b *testing.B) {
 		fixture := openPGUsageBenchmarkFixture(b)
 		fixture.addBulk(b, pgUsageBenchmarkBulkSessions)

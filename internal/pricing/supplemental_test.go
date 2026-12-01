@@ -50,14 +50,186 @@ func TestSupplementalPricing_KimiK3StaticAliases(t *testing.T) {
 	assert.False(t, ok,
 		"gpt-reserve must not have a static row; it prices through %s",
 		GPT56LunaCanonical)
+	_, ok = byPattern[CodexAutoReviewModelName]
+	assert.False(t, ok,
+		"codex-auto-review must not have a static row; it prices through %s",
+		GPT56LunaCanonical)
 }
 
-func TestDateAliasedModels(t *testing.T) {
-	assert.Equal(t, []string{
-		"daimon-kimi-code",
-		"daimon-kimi-messages",
-		"kimi-for-coding",
-	}, DateAliasedModels())
+// TestSupplementalPricing_StepFunStep5Preview pins the curated StepFun
+// row. The pinned LiteLLM snapshot has no stepfun entries at all, so a
+// step-5-preview session otherwise reports unpriced. Rates are
+// StepFun's published USD list prices, read 2026-09-21 from
+// <https://platform.stepfun.ai/docs/en/guides/pricing/details>. That
+// page notes the cache-miss input price includes writing new content
+// to the cache, so cache creation bills at the input rate.
+func TestSupplementalPricing_StepFunStep5Preview(t *testing.T) {
+	fallback := requireEmbeddedFallbackPricing(t)
+	byPattern := make(map[string]ModelPricing, len(fallback))
+	for _, p := range fallback {
+		byPattern[p.ModelPattern] = p
+	}
+
+	want := ModelPricing{
+		ModelPattern:         "step-5-preview",
+		InputPerMTok:         money.MustParseDollars("1.00"),
+		OutputPerMTok:        money.MustParseDollars("2.70"),
+		CacheCreationPerMTok: money.MustParseDollars("1.00"),
+		CacheReadPerMTok:     money.MustParseDollars("0.05"),
+	}
+	// The bare name and the provider-qualified spelling both resolve to
+	// the same curated row.
+	for _, model := range []string{"step-5-preview", "stepfun/step-5-preview"} {
+		got, ok := Resolve(byPattern, model)
+		require.True(t, ok, "Resolve(%q) found no pricing", model)
+		assertFlatPricing(t, want, got)
+	}
+
+	// An unrelated model keeps resolving to its own catalog row.
+	var unrelated ModelPricing
+	for _, p := range requireEmbeddedFallbackSnapshot(t).Models {
+		if p.ModelPattern == "claude-opus-4-6" {
+			unrelated = p
+			break
+		}
+	}
+	require.NotEmpty(t, unrelated.ModelPattern)
+	got, ok := Resolve(byPattern, unrelated.ModelPattern)
+	require.True(t, ok, "unrelated model %q should still resolve",
+		unrelated.ModelPattern)
+	assert.Equal(t, unrelated, got)
+}
+
+// TestPricingMuseModels pins how Muse Code's reported model ids price.
+// Bare Muse Spark ids match both meta/ and openrouter/meta/ catalog rows,
+// so fixed aliases send them to Meta's rows. Muse Wonder is absent from
+// the snapshot and uses Meta's published rate, read 2026-10-13 from
+// <https://dev.meta.ai/docs/pricing-rate-limits>.
+func TestPricingMuseModels(t *testing.T) {
+	fallback := requireEmbeddedFallbackPricing(t)
+	byPattern := make(map[string]ModelPricing, len(fallback))
+	for _, p := range fallback {
+		byPattern[p.ModelPattern] = p
+	}
+	tests := []struct {
+		model       string
+		wantPattern string
+		wantInput   string
+		wantOutput  string
+		wantRead    string
+	}{
+		{"muse-spark-1.1", "meta/muse-spark-1.1", "1.25", "4.25", "0.15"},
+		{"muse-spark-1.2", "meta/muse-spark-1.2", "1.25", "4.25", "0.15"},
+		{"muse-spark-1.3", "meta/muse-spark-1.3", "1.25", "4.25", "0.15"},
+		{"muse-spark-1.2-contributor", "meta/muse-spark-1.2-contributor", "0.10", "0.20", "0.002"},
+		{"muse-spark-1.3-contributor", "meta/muse-spark-1.3-contributor", "0.10", "0.20", "0.002"},
+		{"meta/muse-spark-1.3", "meta/muse-spark-1.3", "1.25", "4.25", "0.15"},
+		{"muse-wonder-1.0", "muse-wonder-1.0", "4.00", "20.00", "0.20"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.model, func(t *testing.T) {
+			model := tt.model
+			if canonical := CanonicalModelForDate(model, time.Time{}); canonical != "" {
+				model = canonical
+			}
+			match := ResolveMatch(model, byPattern)
+			require.True(t, match.OK, "%q found no pricing", tt.model)
+			assert.Equal(t, tt.wantPattern, match.Pattern)
+			assert.Equal(t, money.MustParseDollars(tt.wantInput), match.Value.InputPerMTok)
+			assert.Equal(t, money.MustParseDollars(tt.wantOutput), match.Value.OutputPerMTok)
+			assert.Equal(t, money.MustParseDollars(tt.wantRead), match.Value.CacheReadPerMTok)
+		})
+	}
+}
+
+// TestPricingGemini4Models verifies that bare Gemini 4 model ids resolve to
+// Google's gemini/ catalog rows instead of tying across competing provider
+// prefixes (gemini/, vertex_ai/, github_copilot/).
+func TestPricingGemini4Models(t *testing.T) {
+	byPattern := map[string]ModelPricing{
+		"gemini/gemini-4-argon": {
+			ModelPattern:     "gemini/gemini-4-argon",
+			InputPerMTok:     money.MustParseDollars("2"),
+			OutputPerMTok:    money.MustParseDollars("10"),
+			CacheReadPerMTok: money.MustParseDollars("0.1"),
+		},
+		"vertex_ai/gemini-4-argon": {
+			ModelPattern:     "vertex_ai/gemini-4-argon",
+			InputPerMTok:     money.MustParseDollars("2"),
+			OutputPerMTok:    money.MustParseDollars("10"),
+			CacheReadPerMTok: money.MustParseDollars("0.1"),
+		},
+		"gemini/gemini-4-carbon": {
+			ModelPattern:     "gemini/gemini-4-carbon",
+			InputPerMTok:     money.MustParseDollars("2"),
+			OutputPerMTok:    money.MustParseDollars("10"),
+			CacheReadPerMTok: money.MustParseDollars("0.1"),
+		},
+		"github_copilot/gemini-4-carbon": {
+			ModelPattern:     "github_copilot/gemini-4-carbon",
+			InputPerMTok:     money.MustParseDollars("2"),
+			OutputPerMTok:    money.MustParseDollars("10"),
+			CacheReadPerMTok: money.MustParseDollars("0.1"),
+		},
+		"gemini/gemini-4-hydrogen": {
+			ModelPattern:     "gemini/gemini-4-hydrogen",
+			InputPerMTok:     money.MustParseDollars("1.5"),
+			OutputPerMTok:    money.MustParseDollars("7.5"),
+			CacheReadPerMTok: money.MustParseDollars("0.075"),
+		},
+		"vertex_ai/gemini-4-hydrogen": {
+			ModelPattern:     "vertex_ai/gemini-4-hydrogen",
+			InputPerMTok:     money.MustParseDollars("1.5"),
+			OutputPerMTok:    money.MustParseDollars("7.5"),
+			CacheReadPerMTok: money.MustParseDollars("0.075"),
+		},
+		"gemini/gemini-4-neon": {
+			ModelPattern:     "gemini/gemini-4-neon",
+			InputPerMTok:     money.MustParseDollars("3"),
+			OutputPerMTok:    money.MustParseDollars("15"),
+			CacheReadPerMTok: money.MustParseDollars("0.15"),
+		},
+		"vertex_ai/gemini-4-neon": {
+			ModelPattern:     "vertex_ai/gemini-4-neon",
+			InputPerMTok:     money.MustParseDollars("3"),
+			OutputPerMTok:    money.MustParseDollars("15"),
+			CacheReadPerMTok: money.MustParseDollars("0.15"),
+		},
+		"github_copilot/gemini-4-neon": {
+			ModelPattern:     "github_copilot/gemini-4-neon",
+			InputPerMTok:     money.MustParseDollars("3"),
+			OutputPerMTok:    money.MustParseDollars("15"),
+			CacheReadPerMTok: money.MustParseDollars("0.15"),
+		},
+	}
+
+	tests := []struct {
+		model       string
+		wantPattern string
+		wantInput   string
+		wantOutput  string
+		wantRead    string
+	}{
+		{"gemini-4-argon", "gemini/gemini-4-argon", "2", "10", "0.1"},
+		{"gemini-4-carbon", "gemini/gemini-4-carbon", "2", "10", "0.1"},
+		{"gemini-4-hydrogen", "gemini/gemini-4-hydrogen", "1.5", "7.5", "0.075"},
+		{"gemini-4-neon", "gemini/gemini-4-neon", "3", "15", "0.15"},
+		{"vertex_ai/gemini-4-neon", "vertex_ai/gemini-4-neon", "3", "15", "0.15"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.model, func(t *testing.T) {
+			model := tt.model
+			if canonical := CanonicalModelForDate(model, time.Time{}); canonical != "" {
+				model = canonical
+			}
+			match := ResolveMatch(model, byPattern)
+			require.True(t, match.OK, "%q found no pricing", tt.model)
+			assert.Equal(t, tt.wantPattern, match.Pattern)
+			assert.Equal(t, money.MustParseDollars(tt.wantInput), match.Value.InputPerMTok)
+			assert.Equal(t, money.MustParseDollars(tt.wantOutput), match.Value.OutputPerMTok)
+			assert.Equal(t, money.MustParseDollars(tt.wantRead), match.Value.CacheReadPerMTok)
+		})
+	}
 }
 
 func TestKimiK26Aliases(t *testing.T) {
@@ -96,6 +268,17 @@ func TestCanonicalModelForDate(t *testing.T) {
 		{"gpt-reserve maps to Luna after cutoff", GPTReserveModelName, post, GPT56LunaCanonical},
 		{"gpt-reserve ignores zero time", GPTReserveModelName, time.Time{}, GPT56LunaCanonical},
 		{"provider-prefixed gpt-reserve", "openai/" + GPTReserveModelName, post, GPT56LunaCanonical},
+		{"codex-auto-review maps to Luna", CodexAutoReviewModelName, post, GPT56LunaCanonical},
+		{"codex-auto-review ignores zero time", CodexAutoReviewModelName, time.Time{}, GPT56LunaCanonical},
+		{"provider-prefixed codex-auto-review", "openai/" + CodexAutoReviewModelName, post, GPT56LunaCanonical},
+		{"near-miss codex-auto-reviewer passes through", "codex-auto-reviewer", post, ""},
+		{"near-miss codex-auto-review-preview passes through", "codex-auto-review-preview", post, ""},
+		{"Codex GPT-5.4 maps to standard Bedrock model", CodexGPT54ModelName, post, BedrockGPT54Canonical},
+		{"Codex GPT-5.6 Luna maps to standard Bedrock model", CodexGPT56LunaModelName, post, BedrockGPT56LunaCanonical},
+		{"Codex GPT-5.6 Terra maps to standard Bedrock model", CodexGPT56TerraModelName, post, BedrockGPT56TerraCanonical},
+		{"Codex Astra maps to Bedrock model", "openai.gpt-6-astra", post, "bedrock_mantle/openai.gpt-6-astra"},
+		{"qualified Bedrock model passes through", "bedrock_mantle/openai.gpt-5.4", post, ""},
+		{"GovCloud model passes through", "bedrock_mantle/us-gov-west-1/openai.gpt-5.4", post, ""},
 		{"flat k3 alias is not date-ambiguous", "k3", pre, ""},
 		{"flat k3-agent alias is not date-ambiguous", "k3-agent", pre, ""},
 		{"canonical k2.6 model passes through", KimiK26Canonical, pre, ""},
@@ -126,6 +309,8 @@ func TestCanonicalModelForTimestamp(t *testing.T) {
 		{"garbage timestamp falls back to K3", "kimi-for-coding", "not-a-time", KimiK3Canonical},
 		{"explicit K2.6 alias ignores timestamp", "k2d6-agent", "not-a-time", KimiK26Canonical},
 		{"gpt-reserve ignores garbage timestamp", GPTReserveModelName, "not-a-time", GPT56LunaCanonical},
+		{"codex-auto-review ignores garbage timestamp", CodexAutoReviewModelName, "not-a-time", GPT56LunaCanonical},
+		{"Codex GPT-5.6 Luna ignores garbage timestamp", CodexGPT56LunaModelName, "not-a-time", BedrockGPT56LunaCanonical},
 		{"non-alias passes through", "k3", "2026-07-18T12:00:00Z", ""},
 	}
 	for _, tt := range tests {
@@ -138,7 +323,7 @@ func TestCanonicalModelForTimestamp(t *testing.T) {
 
 // TestFallbackPricing_IncludesSupplementals proves the supplementals
 // ride the same FallbackPricing set every seed path consumes, so the
-// aliases reach the server seed, CLI seed, postgres, duckdb, and the
+// aliases reach the server seed, CLI seed, postgres, clickhouse, and the
 // in-memory fallback rate maps consistently.
 func TestFallbackPricing_IncludesSupplementals(t *testing.T) {
 	byPattern := make(map[string]ModelPricing)
@@ -154,20 +339,41 @@ func TestFallbackPricing_IncludesSupplementals(t *testing.T) {
 	}
 }
 
-// TestFallbackPricing_DateAliasTargetsResolvable proves both canonical
-// models the date-ambiguous aliases map onto exist in the fallback
-// set, so a mapped lookup always resolves: KimiK26Canonical from the
-// embedded snapshot, KimiK3Canonical from the supplemental rows.
-func TestFallbackPricing_DateAliasTargetsResolvable(t *testing.T) {
+// TestFallbackPricing_AliasTargetsResolvable proves every canonical model
+// runtime aliases map onto exists in the fallback set.
+func TestFallbackPricing_AliasTargetsResolvable(t *testing.T) {
 	byPattern := make(map[string]ModelPricing)
 	for _, p := range requireEmbeddedFallbackPricing(t) {
 		byPattern[p.ModelPattern] = p
 	}
-	for _, model := range []string{KimiK26Canonical, KimiK3Canonical, GPT56LunaCanonical} {
+	for _, model := range []string{
+		KimiK26Canonical,
+		KimiK3Canonical,
+		GPT56LunaCanonical,
+		BedrockGPT54Canonical,
+		BedrockGPT56LunaCanonical,
+		BedrockGPT56TerraCanonical,
+		GPT6AstraCanonical,
+	} {
 		_, ok := byPattern[model]
-		assert.True(t, ok,
-			"date-alias target %q missing from FallbackPricing", model)
+		require.True(t, ok,
+			"alias target %q missing from FallbackPricing", model)
 	}
+
+	astra := byPattern[GPT6AstraCanonical]
+	assert.Equal(t, money.MustParseDollars("11"), astra.InputPerMTok)
+	assert.Equal(t, money.MustParseDollars("55"), astra.OutputPerMTok)
+	assert.Equal(t, money.MustParseDollars("13.75"),
+		astra.CacheCreationPerMTok)
+	assert.Equal(t, money.MustParseDollars("1.1"), astra.CacheReadPerMTok)
+	require.Len(t, astra.Bands, 1)
+	assert.Equal(t, PricingBand{
+		AboveInputTokens:     272_000,
+		InputPerMTok:         money.MustParseDollars("22"),
+		OutputPerMTok:        money.MustParseDollars("82.5"),
+		CacheCreationPerMTok: money.MustParseDollars("27.5"),
+		CacheReadPerMTok:     money.MustParseDollars("2.2"),
+	}, astra.Bands[0])
 }
 
 // TestFallbackPricing_SupplementalsDoNotCollideWithSnapshot guards
@@ -195,12 +401,29 @@ func TestFallbackPricing_SupplementalsDoNotCollideWithSnapshot(t *testing.T) {
 func TestSeedVersion_FoldsInSupplementalVersion(t *testing.T) {
 	snapshot := requireEmbeddedFallbackSnapshot(t)
 	assert.Equal(t, snapshot.Version, FallbackVersion)
-	assert.True(t,
-		strings.HasPrefix(SeedVersion, FallbackVersion+"+supplemental-"),
+	assert.True(t, strings.HasPrefix(SeedVersion, FallbackVersion+"+supplemental-"),
 		"SeedVersion %q must be FallbackVersion plus a supplemental suffix",
 		SeedVersion)
 	assert.NotEqual(t, FallbackVersion, SeedVersion,
 		"SeedVersion must differ from FallbackVersion")
+}
+
+func TestSetConfiguredAliases(t *testing.T) {
+	t.Cleanup(func() { SetConfiguredAliases(nil) })
+	SetConfiguredAliases(map[string]string{
+		"gateway-sol":       "gpt-6-sol",
+		"gateway/exact-sol": "gpt-6.1-sol",
+		"exact-sol":         "gpt-5.6-sol",
+	})
+	for model, want := range map[string]string{
+		"gateway-sol":       "gpt-6-sol",
+		"any/gateway-sol":   "gpt-6-sol",
+		"gateway/exact-sol": "gpt-6.1-sol",
+		"other/exact-sol":   "gpt-5.6-sol",
+		"gateway-sol-2":     "",
+	} {
+		assert.Equal(t, want, ConfiguredAliasTarget(model), model)
+	}
 }
 
 func TestFixedPricingAliasesReturnsCopy(t *testing.T) {
@@ -214,8 +437,8 @@ func TestFixedPricingAliasesReturnsCopy(t *testing.T) {
 func TestSupplementalPricing_ReturnsCopy(t *testing.T) {
 	first := SupplementalPricing()
 	require.NotEmpty(t, first)
+	original := first[0].InputPerMTok
 	first[0].InputPerMTok = money.Money{Microdollars: -1}
-	assert.NotEqual(t, money.Money{Microdollars: -1},
-		SupplementalPricing()[0].InputPerMTok,
+	assert.Equal(t, original, SupplementalPricing()[0].InputPerMTok,
 		"SupplementalPricing must return an independent copy")
 }

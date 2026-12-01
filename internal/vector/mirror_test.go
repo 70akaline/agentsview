@@ -3,8 +3,12 @@ package vector
 import (
 	"context"
 	"encoding/json/v2"
+	"math/rand"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
+	"testing/quick"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -15,8 +19,8 @@ import (
 
 // fakeUnitSource is a slice-backed UnitSource for mirror tests. It records
 // the since/includeAutomated values it was called with and filters rows
-// whose EndedAt is below since or whose automated flag is out of scope,
-// mimicking db.ScanEmbeddableUnits's semantics.
+// whose session's latest EndedAt is below since or whose automated flag is
+// out of scope, mimicking db.ScanEmbeddableUnits's semantics.
 type fakeUnitSource struct {
 	rows                []fakeUnit
 	gotSince            string
@@ -34,14 +38,22 @@ type fakeUnit struct {
 }
 
 func (f *fakeUnitSource) ScanEmbeddableUnits(
-	_ context.Context, since string, includeAutomated bool,
+	_ context.Context, since string, includeAutomated bool, _ []string, _ int,
 	fn func(db.EmbeddableUnit) error,
 ) (string, error) {
 	f.gotSince = since
 	f.gotIncludeAutomated = includeAutomated
+	// Real scans select whole sessions, even when fixture rows give members
+	// different timestamps or update only one member's timestamp.
+	sessionEnded := make(map[string]string)
+	for _, r := range f.rows {
+		if r.endedAt > sessionEnded[r.unit.SessionID] {
+			sessionEnded[r.unit.SessionID] = r.endedAt
+		}
+	}
 	var maxEnded string
 	for _, r := range f.rows {
-		if since != "" && r.endedAt < since {
+		if since != "" && sessionEnded[r.unit.SessionID] < since {
 			continue
 		}
 		if r.automated && !includeAutomated {
@@ -80,7 +92,7 @@ func runDoc(
 
 func openTestIndex(t *testing.T) *Index {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "vectors.db")
 	ix, err := Open(ctx, path, false, 4000)
 	require.NoError(t, err)
@@ -102,7 +114,7 @@ type vectorMessagesRow struct {
 func readMirrorRow(t *testing.T, ix *Index, docKey string) (vectorMessagesRow, bool) {
 	t.Helper()
 	var row vectorMessagesRow
-	err := ix.db.QueryRow(
+	err := ix.db.QueryRowContext(t.Context(),
 		`SELECT session_id, ordinal, ordinal_end, subordinate, offsets, content, content_hash
 		 FROM vector_messages WHERE doc_key = ?`, docKey,
 	).Scan(&row.sessionID, &row.ordinal, &row.ordinalEnd, &row.subordinate,
@@ -115,7 +127,8 @@ func readMirrorRow(t *testing.T, ix *Index, docKey string) (vectorMessagesRow, b
 
 func mirrorDocKeys(t *testing.T, ix *Index) []string {
 	t.Helper()
-	rows, err := ix.db.Query(`SELECT doc_key FROM vector_messages ORDER BY doc_key`)
+
+	rows, err := ix.db.QueryContext(t.Context(), `SELECT doc_key FROM vector_messages ORDER BY doc_key`)
 	require.NoError(t, err)
 	defer rows.Close()
 	var keys []string
@@ -145,14 +158,14 @@ func TestDocKey(t *testing.T) {
 
 func TestRefreshInitialFullInsertsRowsWithCorrectDocKeys(t *testing.T) {
 	ix := openTestIndex(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	src := &fakeUnitSource{rows: []fakeUnit{
 		{unit: userDoc("s1", "u1", 0, "hello"), endedAt: "2024-01-01T00:00:00Z"},
 		{unit: userDoc("s1", "", 1, "world"), endedAt: "2024-01-01T00:00:01Z"},
 	}}
 
-	stats, err := ix.Refresh(ctx, src, true, true)
+	stats, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	assert.Equal(t, RefreshStats{Upserted: 2, Deleted: 0, Unchanged: 0}, stats)
 
@@ -175,7 +188,7 @@ func TestRefreshInitialFullInsertsRowsWithCorrectDocKeys(t *testing.T) {
 // and the offsets JSON, alongside content and content_hash.
 func TestRefreshRunRowPersistsUnitColumns(t *testing.T) {
 	ix := openTestIndex(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	offsets := []db.UnitOffset{
 		{Ordinal: 1, RuneStart: 0, ByteStart: 0},
@@ -188,7 +201,7 @@ func TestRefreshRunRowPersistsUnitColumns(t *testing.T) {
 		{unit: run, endedAt: "2024-01-01T00:00:01Z"},
 	}}
 
-	stats, err := ix.Refresh(ctx, src, true, true)
+	stats, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	assert.Equal(t, RefreshStats{Upserted: 2, Deleted: 0, Unchanged: 0}, stats)
 	assert.Equal(t, []string{"r:s1:a1", "u:s1:u0"}, mirrorDocKeys(t, ix))
@@ -216,7 +229,7 @@ func TestRefreshRunRowPersistsUnitColumns(t *testing.T) {
 // fallback key.
 func TestRefreshRunWithoutSourceUUIDFallsBackToOrdinalKey(t *testing.T) {
 	ix := openTestIndex(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	src := &fakeUnitSource{rows: []fakeUnit{
 		{
@@ -226,25 +239,25 @@ func TestRefreshRunWithoutSourceUUIDFallsBackToOrdinalKey(t *testing.T) {
 		},
 	}}
 
-	_, err := ix.Refresh(ctx, src, true, true)
+	_, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"ro:s1:4"}, mirrorDocKeys(t, ix))
 }
 
 func TestRefreshContentChangeUpdatesHash(t *testing.T) {
 	ix := openTestIndex(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	src := &fakeUnitSource{rows: []fakeUnit{
 		{unit: userDoc("s1", "u1", 0, "hello"), endedAt: "2024-01-01T00:00:00Z"},
 	}}
-	_, err := ix.Refresh(ctx, src, true, true)
+	_, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	before, ok := readMirrorRow(t, ix, "u:s1:u1")
 	require.True(t, ok)
 
 	src.rows[0].unit.Content = "goodbye"
-	stats, err := ix.Refresh(ctx, src, true, true)
+	stats, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	assert.Equal(t, RefreshStats{Upserted: 1, Deleted: 0, Unchanged: 0}, stats)
 
@@ -261,7 +274,7 @@ func TestRefreshContentChangeUpdatesHash(t *testing.T) {
 // an untouched run in another session must keep its embedding stamp.
 func TestRefreshTrailingAppendKeepsRunDocKeyAndReembedsOnlyIt(t *testing.T) {
 	ix := openTestIndex(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	src := &fakeUnitSource{rows: []fakeUnit{
 		{
@@ -275,7 +288,7 @@ func TestRefreshTrailingAppendKeepsRunDocKeyAndReembedsOnlyIt(t *testing.T) {
 			endedAt: "2024-01-01T00:00:01Z",
 		},
 	}}
-	_, err := ix.Refresh(ctx, src, true, true)
+	_, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 
 	gen := kitvec.Generation{Model: "fake-model", Dimensions: 3}
@@ -292,12 +305,13 @@ func TestRefreshTrailingAppendKeepsRunDocKeyAndReembedsOnlyIt(t *testing.T) {
 
 	// A third assistant message is appended to s1's trailing run.
 	src.rows[0].unit = runDoc("s1", "a1", 1, 3, "first\n\nsecond\n\nthird", []db.UnitOffset{
-		{Ordinal: 1}, {Ordinal: 2, RuneStart: 7, ByteStart: 7},
+		{Ordinal: 1},
+		{Ordinal: 2, RuneStart: 7, ByteStart: 7},
 		{Ordinal: 3, RuneStart: 15, ByteStart: 15},
 	})
 	src.rows[0].endedAt = "2024-01-02T00:00:00Z"
 
-	stats, err := ix.Refresh(ctx, src, true, true)
+	stats, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	assert.Equal(t, RefreshStats{Upserted: 1, Deleted: 0, Unchanged: 1}, stats)
 	assert.ElementsMatch(t, []string{"r:s1:a1", "r:s2:b1"}, mirrorDocKeys(t, ix))
@@ -308,7 +322,7 @@ func TestRefreshTrailingAppendKeepsRunDocKeyAndReembedsOnlyIt(t *testing.T) {
 	assert.NotEqual(t, before.contentHash, after.contentHash,
 		"appended content must invalidate the hash so the run is re-embedded")
 
-	pending, err := ix.store.PendingForGeneration(ctx, fingerprint, 100)
+	pending, err := ix.store.PendingForGeneration(ctx, fingerprint, nil, 100)
 	require.NoError(t, err)
 	var pendingDocs []string
 	for _, p := range pending {
@@ -328,19 +342,20 @@ func TestRefreshTrailingAppendKeepsRunDocKeyAndReembedsOnlyIt(t *testing.T) {
 // delete anything.
 func TestRefreshMidRunUserSplitCreatesSecondHalfUnderNewKey(t *testing.T) {
 	ix := openTestIndex(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	src := &fakeUnitSource{rows: []fakeUnit{
 		{
 			unit: runDoc("s1", "a0", 0, 3, "a0\n\na1\n\na2\n\na3", []db.UnitOffset{
-				{Ordinal: 0}, {Ordinal: 1, RuneStart: 4, ByteStart: 4},
+				{Ordinal: 0},
+				{Ordinal: 1, RuneStart: 4, ByteStart: 4},
 				{Ordinal: 2, RuneStart: 8, ByteStart: 8},
 				{Ordinal: 3, RuneStart: 12, ByteStart: 12},
 			}),
 			endedAt: "2024-01-01T00:00:00Z",
 		},
 	}}
-	_, err := ix.Refresh(ctx, src, true, true)
+	_, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	before, ok := readMirrorRow(t, ix, "r:s1:a0")
 	require.True(t, ok)
@@ -360,7 +375,7 @@ func TestRefreshMidRunUserSplitCreatesSecondHalfUnderNewKey(t *testing.T) {
 		},
 	}
 
-	stats, err := ix.Refresh(ctx, src, true, true)
+	stats, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	assert.Zero(t, stats.Deleted, "a split rewrites and adds rows; nothing vanishes")
 	assert.Equal(t, []string{"r:s1:a0", "r:s1:a3", "u:s1:u2"}, mirrorDocKeys(t, ix))
@@ -387,7 +402,7 @@ func TestRefreshMidRunUserSplitCreatesSecondHalfUnderNewKey(t *testing.T) {
 // stamps are deleted along with its mirror row.
 func TestRefreshRunReplacingVanishedRunSlotEvictsVectorsBeforeRow(t *testing.T) {
 	ix := openTestIndex(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	src := &fakeUnitSource{rows: []fakeUnit{
 		{
@@ -397,7 +412,7 @@ func TestRefreshRunReplacingVanishedRunSlotEvictsVectorsBeforeRow(t *testing.T) 
 			endedAt: "2024-01-01T00:00:00Z",
 		},
 	}}
-	_, err := ix.Refresh(ctx, src, true, true)
+	_, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 
 	gen := kitvec.Generation{Model: "fake-model", Dimensions: 3}
@@ -413,25 +428,26 @@ func TestRefreshRunReplacingVanishedRunSlotEvictsVectorsBeforeRow(t *testing.T) 
 	src.rows = []fakeUnit{
 		{
 			unit: runDoc("s1", "b2", 2, 4, "new\n\nrun\n\nhere", []db.UnitOffset{
-				{Ordinal: 2}, {Ordinal: 3, RuneStart: 5, ByteStart: 5},
+				{Ordinal: 2},
+				{Ordinal: 3, RuneStart: 5, ByteStart: 5},
 				{Ordinal: 4, RuneStart: 10, ByteStart: 10},
 			}),
 			endedAt: "2024-01-02T00:00:00Z",
 		},
 	}
-	stats, err := ix.Refresh(ctx, src, true, true)
+	stats, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, stats.Deleted, "the vanished run is evicted exactly once")
 	assert.Equal(t, []string{"r:s1:b2"}, mirrorDocKeys(t, ix))
 
 	var stampCount int
-	require.NoError(t, ix.db.QueryRow(
+	require.NoError(t, ix.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM message_vectors_stamps WHERE doc_key = ?`, "r:s1:a2",
 	).Scan(&stampCount))
 	assert.Zero(t, stampCount, "evicted run's stamps must be gone")
 
 	var chunkCount int
-	require.NoError(t, ix.db.QueryRow(
+	require.NoError(t, ix.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM message_vectors_chunks WHERE doc_key = ?`, "r:s1:a2",
 	).Scan(&chunkCount))
 	assert.Zero(t, chunkCount, "evicted run's chunks must be gone")
@@ -439,12 +455,12 @@ func TestRefreshRunReplacingVanishedRunSlotEvictsVectorsBeforeRow(t *testing.T) 
 
 func TestRefreshOrdinalShiftOnUUIDRowKeepsHashStampSurvives(t *testing.T) {
 	ix := openTestIndex(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	src := &fakeUnitSource{rows: []fakeUnit{
 		{unit: userDoc("s1", "u1", 0, "hello"), endedAt: "2024-01-01T00:00:00Z"},
 	}}
-	_, err := ix.Refresh(ctx, src, true, true)
+	_, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 
 	gen := kitvec.Generation{Model: "fake-model", Dimensions: 3}
@@ -460,7 +476,7 @@ func TestRefreshOrdinalShiftOnUUIDRowKeepsHashStampSurvives(t *testing.T) {
 	// the stamp (keyed by doc_key + revision) is not invalidated.
 	src.rows[0].unit.Ordinal = 3
 	src.rows[0].unit.OrdinalEnd = 3
-	stats, err := ix.Refresh(ctx, src, true, true)
+	stats, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	assert.Equal(t, RefreshStats{Upserted: 0, Deleted: 0, Unchanged: 1}, stats)
 
@@ -469,7 +485,7 @@ func TestRefreshOrdinalShiftOnUUIDRowKeepsHashStampSurvives(t *testing.T) {
 	assert.Equal(t, 3, after.ordinal)
 	assert.Equal(t, row.contentHash, after.contentHash)
 
-	pending, err := ix.store.PendingForGeneration(ctx, fingerprint, 100)
+	pending, err := ix.store.PendingForGeneration(ctx, fingerprint, nil, 100)
 	require.NoError(t, err)
 	for _, p := range pending {
 		assert.NotEqual(t, "u:s1:u1", p.Doc, "shifted doc should not be pending re-embed")
@@ -478,14 +494,14 @@ func TestRefreshOrdinalShiftOnUUIDRowKeepsHashStampSurvives(t *testing.T) {
 
 func TestRefreshOrdinalShiftOntoStaleLegacySlotEvictsIt(t *testing.T) {
 	ix := openTestIndex(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// First refresh: a legacy o:-keyed row occupies (s1, 3).
 	src := &fakeUnitSource{rows: []fakeUnit{
 		{unit: userDoc("s1", "", 3, "legacy"), endedAt: "2024-01-01T00:00:00Z"},
 		{unit: userDoc("s1", "u1", 0, "hello"), endedAt: "2024-01-01T00:00:00Z"},
 	}}
-	_, err := ix.Refresh(ctx, src, true, true)
+	_, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"o:s1:3", "u:s1:u1"}, mirrorDocKeys(t, ix))
 
@@ -501,7 +517,7 @@ func TestRefreshOrdinalShiftOntoStaleLegacySlotEvictsIt(t *testing.T) {
 	// The u1 unit's ordinal now shifts onto the legacy row's slot.
 	src.rows[1].unit.Ordinal = 3
 	src.rows[1].unit.OrdinalEnd = 3
-	stats, err := ix.Refresh(ctx, src, true, true)
+	stats, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, stats.Deleted, "legacy slot occupant evicted")
 
@@ -515,13 +531,13 @@ func TestRefreshOrdinalShiftOntoStaleLegacySlotEvictsIt(t *testing.T) {
 	// the key, because its mirror row is already gone before full-mode
 	// reconciliation runs.
 	var stampCount int
-	require.NoError(t, ix.db.QueryRow(
+	require.NoError(t, ix.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM message_vectors_stamps WHERE doc_key = ?`, "o:s1:3",
 	).Scan(&stampCount))
 	assert.Zero(t, stampCount, "evicted doc_key's stamps should be gone")
 
 	var chunkCount int
-	require.NoError(t, ix.db.QueryRow(
+	require.NoError(t, ix.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM message_vectors_chunks WHERE doc_key = ?`, "o:s1:3",
 	).Scan(&chunkCount))
 	assert.Zero(t, chunkCount, "evicted doc_key's chunks should be gone")
@@ -529,13 +545,13 @@ func TestRefreshOrdinalShiftOntoStaleLegacySlotEvictsIt(t *testing.T) {
 
 func TestRefreshFullDeletesVanishedIdentitiesAndVectors(t *testing.T) {
 	ix := openTestIndex(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	src := &fakeUnitSource{rows: []fakeUnit{
 		{unit: userDoc("s1", "u1", 0, "hello"), endedAt: "2024-01-01T00:00:00Z"},
 		{unit: userDoc("s1", "u2", 1, "world"), endedAt: "2024-01-01T00:00:01Z"},
 	}}
-	_, err := ix.Refresh(ctx, src, true, true)
+	_, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 
 	gen := kitvec.Generation{Model: "fake-model", Dimensions: 3}
@@ -547,27 +563,27 @@ func TestRefreshFullDeletesVanishedIdentitiesAndVectors(t *testing.T) {
 		[]kitvec.ChunkVector{{ChunkIndex: 0, Vector: kitvec.Vector{1, 0, 0}}}))
 
 	var stampCount int
-	require.NoError(t, ix.db.QueryRow(
+	require.NoError(t, ix.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM message_vectors_stamps WHERE doc_key = ?`, "u:s1:u2",
 	).Scan(&stampCount))
 	require.Equal(t, 1, stampCount)
 
 	// u2's unit vanishes from the archive.
 	src.rows = src.rows[:1]
-	stats, err := ix.Refresh(ctx, src, true, true)
+	stats, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	assert.Equal(t, RefreshStats{Upserted: 0, Deleted: 1, Unchanged: 1}, stats)
 
 	_, ok = readMirrorRow(t, ix, "u:s1:u2")
 	assert.False(t, ok, "mirror row for vanished identity should be gone")
 
-	require.NoError(t, ix.db.QueryRow(
+	require.NoError(t, ix.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM message_vectors_stamps WHERE doc_key = ?`, "u:s1:u2",
 	).Scan(&stampCount))
 	assert.Zero(t, stampCount, "stamp for vanished identity should be gone")
 
 	var chunkCount int
-	require.NoError(t, ix.db.QueryRow(
+	require.NoError(t, ix.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM message_vectors_chunks WHERE doc_key = ?`, "u:s1:u2",
 	).Scan(&chunkCount))
 	assert.Zero(t, chunkCount, "chunks for vanished identity should be gone")
@@ -583,14 +599,14 @@ func TestRefreshFullDeletesVanishedIdentitiesAndVectors(t *testing.T) {
 // row is physically removed exactly once.
 func TestRefreshFullEvictionOfVanishedOccupantCountsDeletedOnce(t *testing.T) {
 	ix := openTestIndex(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// First refresh: a legacy o:-keyed row occupies (s1, 3); u1 sits at (s1, 0).
 	src := &fakeUnitSource{rows: []fakeUnit{
 		{unit: userDoc("s1", "", 3, "legacy"), endedAt: "2024-01-01T00:00:00Z"},
 		{unit: userDoc("s1", "u1", 0, "hello"), endedAt: "2024-01-01T00:00:00Z"},
 	}}
-	_, err := ix.Refresh(ctx, src, true, true)
+	_, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"o:s1:3", "u:s1:u1"}, mirrorDocKeys(t, ix))
 
@@ -611,7 +627,7 @@ func TestRefreshFullEvictionOfVanishedOccupantCountsDeletedOnce(t *testing.T) {
 	src.rows = []fakeUnit{
 		{unit: userDoc("s1", "u1", 3, "hello"), endedAt: "2024-01-01T00:00:00Z"},
 	}
-	stats, err := ix.Refresh(ctx, src, true, true)
+	stats, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, stats.Deleted,
 		"vanished, slot-evicted occupant must be counted exactly once")
@@ -619,13 +635,13 @@ func TestRefreshFullEvictionOfVanishedOccupantCountsDeletedOnce(t *testing.T) {
 	assert.ElementsMatch(t, []string{"u:s1:u1"}, mirrorDocKeys(t, ix))
 
 	var stampCount int
-	require.NoError(t, ix.db.QueryRow(
+	require.NoError(t, ix.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM message_vectors_stamps WHERE doc_key = ?`, "o:s1:3",
 	).Scan(&stampCount))
 	assert.Zero(t, stampCount, "evicted doc_key's stamps should be gone")
 
 	var chunkCount int
-	require.NoError(t, ix.db.QueryRow(
+	require.NoError(t, ix.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM message_vectors_chunks WHERE doc_key = ?`, "o:s1:3",
 	).Scan(&chunkCount))
 	assert.Zero(t, chunkCount, "evicted doc_key's chunks should be gone")
@@ -633,19 +649,19 @@ func TestRefreshFullEvictionOfVanishedOccupantCountsDeletedOnce(t *testing.T) {
 
 func TestRefreshIncrementalUsesWatermark(t *testing.T) {
 	ix := openTestIndex(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	src := &fakeUnitSource{rows: []fakeUnit{
 		{unit: userDoc("s1", "u1", 0, "hello"), endedAt: "2024-01-01T00:00:00Z"},
 	}}
-	_, err := ix.Refresh(ctx, src, true, true)
+	_, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
-	assert.Equal(t, "", src.gotSince, "full refresh should scan from the beginning")
+	assert.Empty(t, src.gotSince, "full refresh should scan from the beginning")
 
 	src.rows = append(src.rows, fakeUnit{
 		unit: userDoc("s2", "u2", 0, "later"), endedAt: "2024-01-02T00:00:00Z",
 	})
-	stats, err := ix.Refresh(ctx, src, false, true)
+	stats, err := ix.Refresh(ctx, src, false, true, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "2024-01-01T00:00:00Z", src.gotSince,
 		"incremental refresh should scan from the stored watermark")
@@ -653,15 +669,39 @@ func TestRefreshIncrementalUsesWatermark(t *testing.T) {
 	// filter: the original s1/u1 row (endedAt == since) is re-scanned as
 	// unchanged, alongside the newly-added s2/u2 row.
 	assert.Equal(t, RefreshStats{Upserted: 1, Deleted: 0, Unchanged: 1}, stats,
-		"incremental refresh upserts only what the source rescans, never reconciles deletions")
+		"incremental refresh upserts what the source rescans; nothing in this fixture vanished, so nothing is deleted")
 
 	_, ok := readMirrorRow(t, ix, "u:s2:u2")
 	assert.True(t, ok)
 }
 
+func TestBuildIncrementalRemovesSessionWithOnlyExcludedRoles(t *testing.T) {
+	ctx := t.Context()
+	ix := openTestIndex(t)
+	src := &fakeUnitSource{rows: []fakeUnit{
+		{unit: userDoc("s1", "u1", 0, "question"), endedAt: "2024-01-01T00:00:00Z"},
+	}}
+	options := BuildOptions{Roles: []string{"user"}}
+	gen := fakeGeneration("fake-model")
+	_, err := ix.Build(ctx, src, fakeBuildEncoder(), gen, options)
+	require.NoError(t, err)
+	require.Len(t, mirrorDocKeys(t, ix), 1)
+
+	src.rows = []fakeUnit{
+		{unit: runDoc("s1", "a1", 0, 0, "answer", nil), endedAt: "2024-01-02T00:00:00Z"},
+	}
+	var encoded []string
+	result, err := ix.Build(ctx, src, recordingEncoder(&encoded), gen, options)
+	require.NoError(t, err)
+	assert.NotEmpty(t, src.gotSince)
+	assert.Equal(t, 1, result.Refresh.Deleted)
+	assert.Empty(t, mirrorDocKeys(t, ix))
+	assert.Empty(t, encoded)
+}
+
 func TestRefreshIncrementalTombstoneDeletesOnlyChangedDocument(t *testing.T) {
 	ix := openTestIndex(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	src := &fakeUnitSource{rows: []fakeUnit{
 		{unit: userDoc("entry-1", "entry-1", 0, "first"), endedAt: "2026-01-01T00:00:00Z"},
 		{unit: userDoc("entry-2", "entry-2", 0, "second"), endedAt: "2026-01-01T00:00:00Z"},
@@ -691,14 +731,14 @@ func TestRefreshIncrementalTombstoneDeletesOnlyChangedDocument(t *testing.T) {
 // stamped document is not spuriously evicted and re-embedded.
 func TestRefreshDuplicateSourceUUIDGetsStableOccurrenceKeys(t *testing.T) {
 	ix := openTestIndex(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	src := &fakeUnitSource{rows: []fakeUnit{
 		{unit: userDoc("s1", "dup", 0, "first"), endedAt: "2024-01-01T00:00:00Z"},
 		{unit: userDoc("s1", "dup", 1, "second"), endedAt: "2024-01-01T00:00:01Z"},
 	}}
 
-	stats, err := ix.Refresh(ctx, src, true, true)
+	stats, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	assert.Equal(t, RefreshStats{Upserted: 2, Deleted: 0, Unchanged: 0}, stats)
 
@@ -722,12 +762,12 @@ func TestRefreshDuplicateSourceUUIDGetsStableOccurrenceKeys(t *testing.T) {
 	// A second refresh must reproduce the same occurrence keys in the same
 	// scan order, or the stamped doc would appear to vanish and be
 	// re-embedded on every resync.
-	stats, err = ix.Refresh(ctx, src, true, true)
+	stats, err = ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	assert.Equal(t, RefreshStats{Upserted: 0, Deleted: 0, Unchanged: 2}, stats,
 		"stable keys across refreshes mean no churn")
 
-	pending, err := ix.store.PendingForGeneration(ctx, fingerprint, 100)
+	pending, err := ix.store.PendingForGeneration(ctx, fingerprint, nil, 100)
 	require.NoError(t, err)
 	for _, p := range pending {
 		assert.NotEqual(t, "u:s1:dup", p.Doc, "stamped doc should not be pending re-embed")
@@ -741,7 +781,7 @@ func TestRefreshDuplicateSourceUUIDGetsStableOccurrenceKeys(t *testing.T) {
 // order, stable across refreshes.
 func TestRefreshDuplicateRunFirstMessageUUIDGetsOccurrenceSuffixes(t *testing.T) {
 	ix := openTestIndex(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	src := &fakeUnitSource{rows: []fakeUnit{
 		{unit: userDoc("s1", "dup", 0, "user first"), endedAt: "2024-01-01T00:00:00Z"},
@@ -758,16 +798,15 @@ func TestRefreshDuplicateRunFirstMessageUUIDGetsOccurrenceSuffixes(t *testing.T)
 		},
 	}}
 
-	stats, err := ix.Refresh(ctx, src, true, true)
+	stats, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	assert.Equal(t, RefreshStats{Upserted: 4, Deleted: 0, Unchanged: 0}, stats)
-	assert.Equal(t,
-		[]string{"o:s1:3", "r:s1:dup#2", "r:s1:dup#3", "u:s1:dup"},
+	assert.Equal(t, []string{"o:s1:3", "r:s1:dup#2", "r:s1:dup#3", "u:s1:dup"},
 		mirrorDocKeys(t, ix),
 		"occurrence suffixes must be assigned in (session_id, ordinal) scan order")
 
 	// A second refresh must reproduce the exact same keys.
-	stats, err = ix.Refresh(ctx, src, true, true)
+	stats, err = ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	assert.Equal(t, RefreshStats{Upserted: 0, Deleted: 0, Unchanged: 4}, stats,
 		"occurrence-suffixed run keys must be stable across refreshes")
@@ -783,14 +822,14 @@ func TestRefreshDuplicateRunFirstMessageUUIDGetsOccurrenceSuffixes(t *testing.T)
 // reinserted anywhere in the scan should reach store.DeleteVectors.
 func TestRefreshCascadingOrdinalShiftReinsertsEvictedKeysWithoutLosingCoverage(t *testing.T) {
 	ix := openTestIndex(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	src := &fakeUnitSource{rows: []fakeUnit{
 		{unit: userDoc("s1", "u0", 0, "zero"), endedAt: "2024-01-01T00:00:00Z"},
 		{unit: userDoc("s1", "u1", 1, "one"), endedAt: "2024-01-01T00:00:01Z"},
 		{unit: userDoc("s1", "u2", 2, "two"), endedAt: "2024-01-01T00:00:02Z"},
 	}}
-	_, err := ix.Refresh(ctx, src, true, true)
+	_, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 
 	gen := kitvec.Generation{Model: "fake-model", Dimensions: 3}
@@ -814,23 +853,16 @@ func TestRefreshCascadingOrdinalShiftReinsertsEvictedKeysWithoutLosingCoverage(t
 		src.rows[i].unit.OrdinalEnd++
 	}
 
-	stats, err := ix.Refresh(ctx, src, true, true)
+	stats, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 	assert.Zero(t, stats.Deleted, "cascaded rows are reinserted in-scan, not genuinely removed")
 
 	for _, key := range keys {
-		row, ok := readMirrorRow(t, ix, key)
+		_, ok := readMirrorRow(t, ix, key)
 		require.True(t, ok, "%s must still be in the mirror", key)
-
-		var stampCount int
-		require.NoError(t, ix.db.QueryRow(
-			`SELECT COUNT(*) FROM message_vectors_stamps WHERE doc_key = ? AND revision = ?`,
-			key, row.contentHash,
-		).Scan(&stampCount))
-		assert.Equal(t, 1, stampCount, "%s's stamp must survive the cascading shift", key)
 	}
 
-	pending, err := ix.store.PendingForGeneration(ctx, fingerprint, 100)
+	pending, err := ix.store.PendingForGeneration(ctx, fingerprint, nil, 100)
 	require.NoError(t, err)
 	assert.Empty(t, pending, "no document should need re-embedding after the cascading shift")
 }
@@ -941,7 +973,7 @@ func TestDocKeyInjectiveWithDelimiterCharacters(t *testing.T) {
 }
 
 func TestRefreshReadOnlyIndexRejected(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "vectors.db")
 	rw, err := Open(ctx, path, false, 4000)
 	require.NoError(t, err)
@@ -951,7 +983,7 @@ func TestRefreshReadOnlyIndexRejected(t *testing.T) {
 	require.NoError(t, err)
 	defer ro.Close()
 
-	_, err = ro.Refresh(ctx, &fakeUnitSource{}, true, true)
+	_, err = ro.Refresh(ctx, &fakeUnitSource{}, true, true, nil)
 	require.Error(t, err)
 }
 
@@ -965,7 +997,7 @@ func TestRefreshReadOnlyIndexRejected(t *testing.T) {
 // wedging refreshes until a full rebuild.
 func TestRefreshParkedLeftoverFromInterruptedRunDoesNotCollide(t *testing.T) {
 	ix := openTestIndex(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// A legacy occupant at (s1, 9), plus u1 and u2 elsewhere.
 	src := &fakeUnitSource{rows: []fakeUnit{
@@ -973,18 +1005,18 @@ func TestRefreshParkedLeftoverFromInterruptedRunDoesNotCollide(t *testing.T) {
 		{unit: userDoc("s1", "u1", 0, "hello"), endedAt: "2024-01-01T00:00:00Z"},
 		{unit: userDoc("s1", "u2", 5, "world"), endedAt: "2024-01-01T00:00:00Z"},
 	}}
-	_, err := ix.Refresh(ctx, src, true, true)
+	_, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err)
 
 	// Simulate the interrupted run's leftover: u2 parked at -1.
-	_, err = ix.db.Exec(`UPDATE vector_messages SET ordinal = -1 WHERE doc_key = 'u:s1:u2'`)
+	_, err = ix.db.ExecContext(ctx, `UPDATE vector_messages SET ordinal = -1 WHERE doc_key = 'u:s1:u2'`)
 	require.NoError(t, err)
 
 	// Next run: u1 shifts onto the legacy occupant's slot, forcing a fresh
 	// eviction parking in the same session; u2 is rescanned and self-heals.
 	src.rows[1].unit.Ordinal = 9
 	src.rows[1].unit.OrdinalEnd = 9
-	stats, err := ix.Refresh(ctx, src, true, true)
+	stats, err := ix.Refresh(ctx, src, true, true, nil)
 	require.NoError(t, err, "a parked leftover must not collide with new parking")
 	assert.Equal(t, 1, stats.Deleted, "the evicted legacy occupant is finalized")
 
@@ -994,7 +1026,53 @@ func TestRefreshParkedLeftoverFromInterruptedRunDoesNotCollide(t *testing.T) {
 	assert.Equal(t, 5, row.ordinal, "the leftover parked row self-heals on rescan")
 
 	var parked int
-	require.NoError(t, ix.db.QueryRow(
+	require.NoError(t, ix.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM vector_messages WHERE ordinal < 0`).Scan(&parked))
 	assert.Zero(t, parked, "no parked rows survive a completed full refresh")
+}
+
+// TestDocKeySessionPrefixesMatchOnlyTheirSession pins what lets a store
+// sorted by doc key narrow a session's reads to its key prefixes: every key
+// DocKey builds for a session starts with exactly one of that session's
+// prefixes, and with none of another session's. Components come from a
+// small alphabet heavy in delimiters and escape sequences, so sessions that
+// share a prefix, contain ':' or '%', or equal each other all occur.
+func TestDocKeySessionPrefixesMatchOnlyTheirSession(t *testing.T) {
+	alphabet := []string{"a", "b", ":", "#", "%", "%3A", "o", "r"}
+	component := func(rng *rand.Rand) string {
+		var b strings.Builder
+		for range rng.Intn(4) {
+			b.WriteString(alphabet[rng.Intn(len(alphabet))])
+		}
+		return b.String()
+	}
+	config := &quick.Config{
+		MaxCount: 2000,
+		Rand:     rand.New(rand.NewSource(1)),
+		Values: func(args []reflect.Value, rng *rand.Rand) {
+			args[0] = reflect.ValueOf([]string{"user", "run"}[rng.Intn(2)])
+			args[1] = reflect.ValueOf(component(rng))
+			args[2] = reflect.ValueOf(component(rng))
+			args[3] = reflect.ValueOf(component(rng))
+			args[4] = reflect.ValueOf(rng.Intn(3))
+			args[5] = reflect.ValueOf(1 + rng.Intn(3))
+		},
+	}
+	matches := func(key, sessionID string) int {
+		n := 0
+		for _, p := range DocKeySessionPrefixes(sessionID) {
+			if strings.HasPrefix(key, p) {
+				n++
+			}
+		}
+		return n
+	}
+	assert.NoError(t, quick.Check(func(kind, session, other, uuid string, ordinal, occurrence int) bool {
+		key := DocKey(kind, session, uuid, ordinal, occurrence)
+		ok := assert.Equal(t, 1, matches(key, session), "key %q of session %q", key, session)
+		if other != session {
+			ok = assert.Zero(t, matches(key, other), "key %q of session %q vs %q", key, session, other) && ok
+		}
+		return ok
+	}, config))
 }

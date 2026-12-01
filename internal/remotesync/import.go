@@ -30,12 +30,14 @@ func (im Importer) ImportExtracted(
 	if err != nil {
 		return stats, err
 	}
+	config.ArchiveContent = im.DB.ArchiveContent()
+	config.CompleteSourceMirror = im.completeSourceMirror
 
-	engine := syncpkg.NewEngine(im.DB, config)
+	engine := syncpkg.NewEngine(ctx, im.DB, config)
 	defer engine.Close()
 
 	if !im.Full {
-		if err := loadImportSkipCache(im.DB, im.Host, engine, layout); err != nil {
+		if err := loadImportSkipCache(ctx, im.DB, im.Host, engine, layout); err != nil {
 			return stats, err
 		}
 	}
@@ -50,13 +52,13 @@ func (im Importer) ImportExtracted(
 	} else {
 		engineStats = engine.SyncAll(ctx, hostProgress(im.Host, im.Progress))
 	}
-	stats.SessionsSynced = engineStats.Synced
+	stats.SessionsSynced = engineStats.Synced + engineStats.TitlesUpdated
 	stats.SessionsTotal = engineStats.TotalSessions
 	stats.Skipped = engineStats.Skipped
 	stats.Failed = engineStats.Failed
 	stats.Deferred = engineStats.Deferred
 	stats.incomplete = !engineStats.ProcessingComplete()
-	if err := saveEngineSkipCache(im.DB, engine, layout.paths); err != nil {
+	if err := saveEngineSkipCache(ctx, im.DB, engine, layout.paths); err != nil {
 		return stats, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -81,7 +83,7 @@ func requireCompleteProcessing(stats syncpkg.SyncStats) error {
 }
 
 // importLayout maps stable remote paths to one prepared source root. Keeping
-// this mapping independent from Importer lets prepared HTTP imports and future
+// this mapping independent from Importer lets prepared remote imports and future
 // rebuild contributors share the exact engine inputs and cache translation.
 type importLayout struct {
 	engineDirs   map[parser.AgentType][]string
@@ -90,10 +92,11 @@ type importLayout struct {
 }
 
 type remotePathMap struct {
-	host       string
-	root       string
-	remoteDirs []string
-	localDirs  []string
+	host           string
+	root           string
+	remoteDirs     []string
+	localDirs      []string
+	forbiddenRoots []string
 }
 
 func newImportLayout(targets TargetSet, root string) (importLayout, error) {
@@ -101,6 +104,7 @@ func newImportLayout(targets TargetSet, root string) (importLayout, error) {
 		engineDirs: make(map[parser.AgentType][]string),
 	}
 	layout.paths.root = root
+	layout.paths.forbiddenRoots = targets.ForbiddenRoots
 	for agentType, agentDirList := range targets.Dirs {
 		for _, remoteDir := range agentDirList {
 			local, err := safeRemappedRemotePath(root, remoteDir)
@@ -185,6 +189,12 @@ func (p remotePathMap) storedPathResolver() func(string) (string, bool) {
 		) {
 			return "", false
 		}
+		remotePath, memberSuffix := splitHermesMemberPath(remotePath)
+		for _, forbiddenRoot := range p.forbiddenRoots {
+			if _, forbidden := remoteArchiveRel(forbiddenRoot, remotePath); forbidden {
+				return "", false
+			}
+		}
 		for i, remoteDir := range p.remoteDirs {
 			rel, withinRoot := remoteArchiveRel(remoteDir, remotePath)
 			if !withinRoot {
@@ -194,7 +204,7 @@ func (p remotePathMap) storedPathResolver() func(string) (string, bool) {
 			if err != nil {
 				return "", false
 			}
-			return local, true
+			return local + memberSuffix, true
 		}
 		return "", false
 	}
@@ -209,23 +219,28 @@ func importEngineConfig(
 		AgentDirs:               layout.engineDirs,
 		ProviderMetadata:        layout.metadataDirs,
 		Machine:                 host,
-		IDPrefix:                rebuildIDPrefix(host),
+		IDPrefix:                HostIDPrefix(host),
 		PathRewriter:            layout.paths.pathRewriter(),
 		StoredPathResolver:      layout.paths.storedPathResolver(),
 		Ephemeral:               true,
 		BlockedResultCategories: blockedResultCategories,
+		// Recorded working directories belong to the source machine, including
+		// during project metadata preservation after parsing.
+		DisableFilesystemProjectDiscovery: true,
 	}
 }
 
-func rebuildIDPrefix(host string) string { return host + "~" }
+// HostIDPrefix returns the session ID prefix used to namespace sessions
+// imported from host.
+func HostIDPrefix(host string) string { return host + "~" }
 
-func loadImportSkipCache(
+func loadImportSkipCache(ctx context.Context,
 	database *db.DB,
 	host string,
 	engine *syncpkg.Engine,
 	layout importLayout,
 ) error {
-	translated, err := translatedImportSkipCache(database, host, layout)
+	translated, err := translatedImportSkipCache(ctx, database, host, layout)
 	if err != nil {
 		return err
 	}
@@ -233,16 +248,16 @@ func loadImportSkipCache(
 	return nil
 }
 
-func translatedImportSkipCache(
+func translatedImportSkipCache(ctx context.Context,
 	database *db.DB,
 	host string,
 	layout importLayout,
 ) (map[string]int64, error) {
-	remoteCache, err := database.LoadRemoteSkippedFiles(host)
+	remoteCache, err := database.LoadRemoteSkippedFiles(ctx, host)
 	if err != nil {
 		return nil, fmt.Errorf("load skip cache: %w", err)
 	}
-	remoteCache = migrateVisualStudioCopilotRemoteSkips(database, host, remoteCache)
+	remoteCache = migrateVisualStudioCopilotRemoteSkips(ctx, database, host, remoteCache)
 	return translateRemoteCacheToTemp(
 		remoteCache, layout.paths.remoteDirs, layout.paths.localDirs,
 	), nil
@@ -260,11 +275,11 @@ func hostProgress(host string, progress syncpkg.ProgressFunc) syncpkg.ProgressFu
 func transformHostProgress(host string, p syncpkg.Progress) syncpkg.Progress {
 	switch {
 	case p.Phase == syncpkg.PhaseDiscovering:
-		p.Detail = fmt.Sprintf("Discovering sessions from %s", host)
+		p.Detail = "Discovering sessions from " + host
 	case p.Phase == syncpkg.PhaseSyncing && p.SessionsTotal > 0:
-		p.Detail = fmt.Sprintf("Processing sessions from %s", host)
+		p.Detail = "Processing sessions from " + host
 	case p.Phase == syncpkg.PhaseDone && p.SessionsTotal > 0:
-		p.Detail = fmt.Sprintf("Processing sessions from %s", host)
+		p.Detail = "Processing sessions from " + host
 	}
 	return p
 }
@@ -277,13 +292,14 @@ func translateRemoteCacheToTemp(
 	translated := make(map[string]int64, len(remoteCache))
 	for remoteKey, mtime := range remoteCache {
 		remotePath, suffix := syncpkg.SplitProviderSkipCachePath(remoteKey)
+		remotePath, memberSuffix := splitHermesMemberPath(remotePath)
 		for i, rd := range remoteDirs {
 			if rel, ok := remoteArchiveRel(rd, remotePath); ok {
 				local, err := safeLocalArchivePath(tempDirs[i], rel)
 				if err != nil {
 					break
 				}
-				translated[local+suffix] = mtime
+				translated[local+memberSuffix+suffix] = mtime
 				break
 			}
 		}
@@ -291,13 +307,13 @@ func translateRemoteCacheToTemp(
 	return translated
 }
 
-func saveEngineSkipCache(
+func saveEngineSkipCache(ctx context.Context,
 	database *db.DB,
 	engine *syncpkg.Engine,
 	paths remotePathMap,
 ) error {
 	remoteCache := remoteEngineSkipCache(engine, paths)
-	if err := database.ReplaceRemoteSkippedFiles(paths.host, remoteCache); err != nil {
+	if err := database.ReplaceRemoteSkippedFiles(ctx, paths.host, remoteCache); err != nil {
 		return fmt.Errorf("save skip cache: %w", err)
 	}
 	return nil
@@ -334,17 +350,17 @@ func remoteTempSkipCache(
 	return remoteCache
 }
 
-func ensureVisualStudioCopilotRemoteSkipMigration(database *db.DB, host string) {
-	done, err := database.GetSyncState(visualStudioCopilotRemoteSkipMigrationKey(host))
+func ensureVisualStudioCopilotRemoteSkipMigration(ctx context.Context, database *db.DB, host string) {
+	done, err := database.GetSyncState(ctx, visualStudioCopilotRemoteSkipMigrationKey(host))
 	if err != nil || done != "" {
 		return
 	}
-	remoteCache, err := database.LoadRemoteSkippedFiles(host)
+	remoteCache, err := database.LoadRemoteSkippedFiles(ctx, host)
 	if err != nil {
 		log.Printf("visual studio copilot remote skip migration (%s): %v", host, err)
 		return
 	}
-	migrateVisualStudioCopilotRemoteSkips(database, host, remoteCache)
+	migrateVisualStudioCopilotRemoteSkips(ctx, database, host, remoteCache)
 }
 
 // visualStudioCopilotRemoteSkipMigrationKey returns the per-host
@@ -372,13 +388,13 @@ func visualStudioCopilotRemoteSkipMigrationKey(host string) string {
 // the flag is set, so a partial failure is retried on the next
 // sync rather than being falsely marked complete. On any error
 // it logs and returns the input unchanged so the sync proceeds.
-func migrateVisualStudioCopilotRemoteSkips(
+func migrateVisualStudioCopilotRemoteSkips(ctx context.Context,
 	database *db.DB,
 	host string,
 	remoteCache map[string]int64,
 ) map[string]int64 {
 	key := visualStudioCopilotRemoteSkipMigrationKey(host)
-	done, err := database.GetSyncState(key)
+	done, err := database.GetSyncState(ctx, key)
 	if err != nil {
 		log.Printf(
 			"visual studio copilot remote skip migration (%s): %v",
@@ -401,7 +417,7 @@ func migrateVisualStudioCopilotRemoteSkips(
 	}
 
 	if stale > 0 {
-		if err := database.ReplaceRemoteSkippedFiles(
+		if err := database.ReplaceRemoteSkippedFiles(ctx,
 			host, cleaned,
 		); err != nil {
 			log.Printf(
@@ -418,7 +434,7 @@ func migrateVisualStudioCopilotRemoteSkips(
 		)
 	}
 
-	if err := database.SetSyncState(key, "done"); err != nil {
+	if err := database.SetSyncState(ctx, key, "done"); err != nil {
 		log.Printf(
 			"visual studio copilot remote skip migration (%s): "+
 				"set flag: %v",

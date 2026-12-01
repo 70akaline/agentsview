@@ -1,8 +1,8 @@
 package db
 
 import (
-	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -81,7 +81,7 @@ func TestSystemPrefixSQL(t *testing.T) {
 	assert.NotContains(t, postgresSQL, "instr(")
 
 	d := testDB(t)
-	rows, err := d.getReader().QueryContext(context.Background(), `
+	rows, err := d.getReader().QueryContext(t.Context(), `
 		WITH candidates(label, role, content) AS (
 			VALUES
 				('normal', 'user', 'regular message'),
@@ -129,6 +129,91 @@ real prompt'),
 		"reminder-ordinary",
 		"reminder-plus-prompt",
 	}, got)
+}
+
+func TestHasFTSColumnFilter(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		query string
+		want  bool
+	}{
+		{"empty", "", false},
+		{"words", "alpha beta", false},
+		{"phrase", `"alpha beta"`, false},
+		{"quoted colon", `"content:alpha"`, false},
+		{"escaped quote before colon", `"alpha"":beta"`, false},
+		{"escaped quotes around colon", `"alpha"":""beta"`, false},
+		{"or expression", `"alpha beta" OR absent`, false},
+		{"and expression", `"alpha beta" AND gamma`, false},
+		{"not expression", `"alpha beta" NOT absent`, false},
+		{"column", `content:alpha`, true},
+		{"column after phrase", `"alpha" AND content:alpha`, true},
+		{"column before phrase", `rendered:"alpha beta"`, true},
+		{"column set", `{content rendered}:alpha`, true},
+		{"column after escaped quote", `"alpha""beta" AND content:gamma`, true},
+		{"empty phrase then colon", `"":alpha`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, hasFTSColumnFilter(tc.query))
+		})
+	}
+}
+
+func TestSearchRenderedTranscript(t *testing.T) {
+	d := testDB(t)
+	requireFTS(t, d)
+	insertSession(t, d, "classified", "proj")
+	insertMessages(t, d, Message{
+		SessionID: "classified", Role: "assistant",
+		Content:      "alpha [Thinking] consider options [/Thinking] beta [Bash: go test ./widget] gamma delta",
+		DialogueText: new("alpha beta gamma delta"),
+	})
+	insertSession(t, d, "legacy", "proj")
+	insertMessages(t, d, Message{
+		SessionID: "legacy", Role: "user", Content: "legacy phrase",
+	})
+	for _, tc := range []struct {
+		query   string
+		id      string
+		snippet string
+	}{
+		{`"alpha beta"`, "", ""},
+		{`"alpha beta" OR absent`, "", ""},
+		{`"alpha beta" NOT absent`, "", ""},
+		{`"alpha" NOT "alpha beta"`, "classified", "<mark>alpha</mark>"},
+		{`"alpha beta" AND gamma`, "", ""},
+		{`alpha`, "classified", "<mark>alpha</mark>"},
+		{`"alpha" AND content:alpha`, "classified", "<mark>alpha</mark>"},
+		{`"go test"`, "classified", "[Bash: <mark>go test</mark> ./widget]"},
+		{`"gamma delta"`, "classified", "<mark>gamma delta</mark>"},
+		{`"gamma delta" AND alpha`, "classified", "<mark>gamma delta</mark>"},
+		{`"legacy phrase"`, "legacy", "<mark>legacy phrase</mark>"},
+		{`"legacy phrase" OR absent`, "legacy", "<mark>legacy phrase</mark>"},
+		{`"legacy phrase" NOT absent`, "legacy", "<mark>legacy phrase</mark>"},
+		{`"legacy phrase" AND content:legacy`, "legacy", "<mark>legacy phrase</mark>"},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			page, err := d.Search(t.Context(), SearchFilter{Query: tc.query, Project: "proj"})
+			require.NoError(t, err)
+			if tc.id == "" {
+				assert.Empty(t, page.Results)
+				return
+			}
+			require.Len(t, page.Results, 1)
+			assert.Equal(t, tc.id, page.Results[0].SessionID)
+			assert.Contains(t, page.Results[0].Snippet, tc.snippet)
+			if tc.id == "classified" && tc.query != `"alpha" AND content:alpha` {
+				assert.Contains(t, page.Results[0].Snippet, "[Thinking]")
+			}
+		})
+	}
+	_, err := d.getWriter().Exec(t.Context(), "UPDATE sessions SET display_name = 'alpha beta' WHERE id = 'classified'")
+	require.NoError(t, err)
+	page, err := d.Search(t.Context(), SearchFilter{Query: `"alpha beta"`, Project: "proj"})
+	require.NoError(t, err)
+	require.Len(t, page.Results, 1)
+	assert.Equal(t, "classified", page.Results[0].SessionID)
+	assert.Equal(t, -1, page.Results[0].Ordinal, "dialogue-only phrases must leave the name match visible")
 }
 
 func TestSearch(t *testing.T) {
@@ -240,7 +325,7 @@ func TestSearch(t *testing.T) {
 		"<system-reminder>remember this</system-reminder>\n\nreminderpromptterm real prompt"))
 
 	t.Run("deduplication: two messages in same session → one result", func(t *testing.T) {
-		page, err := d.Search(context.Background(), SearchFilter{
+		page, err := d.Search(t.Context(), SearchFilter{
 			Query: "alpha", Limit: 10,
 		})
 		require.NoError(t, err, "Search")
@@ -249,7 +334,7 @@ func TestSearch(t *testing.T) {
 	})
 
 	t.Run("agent field populated from sessions join", func(t *testing.T) {
-		page, err := d.Search(context.Background(), SearchFilter{
+		page, err := d.Search(t.Context(), SearchFilter{
 			Query: "alpha beta", Limit: 10,
 		})
 		require.NoError(t, err, "Search")
@@ -259,7 +344,7 @@ func TestSearch(t *testing.T) {
 	})
 
 	t.Run("session_ended_at populated from COALESCE(ended_at, started_at)", func(t *testing.T) {
-		page, err := d.Search(context.Background(), SearchFilter{
+		page, err := d.Search(t.Context(), SearchFilter{
 			Query: "alpha beta", Limit: 10,
 		})
 		require.NoError(t, err, "Search")
@@ -268,7 +353,7 @@ func TestSearch(t *testing.T) {
 	})
 
 	t.Run("sort recency: newer session appears first", func(t *testing.T) {
-		page, err := d.Search(context.Background(), SearchFilter{
+		page, err := d.Search(t.Context(), SearchFilter{
 			Query: "alpha", Limit: 10, Sort: "recency",
 		})
 		require.NoError(t, err, "Search")
@@ -278,7 +363,7 @@ func TestSearch(t *testing.T) {
 	})
 
 	t.Run("system messages excluded from results", func(t *testing.T) {
-		page, err := d.Search(context.Background(), SearchFilter{
+		page, err := d.Search(t.Context(), SearchFilter{
 			Query: "system hidden", Limit: 10,
 		})
 		require.NoError(t, err, "Search")
@@ -288,7 +373,7 @@ func TestSearch(t *testing.T) {
 	t.Run("name branch excludes system-only sessions via session_name", func(t *testing.T) {
 		// s-sysonly-dn has session_name matching "sysonlydnterm" but only
 		// system messages. The EXISTS guard must prevent it from appearing.
-		page, err := d.Search(context.Background(), SearchFilter{
+		page, err := d.Search(t.Context(), SearchFilter{
 			Query: "sysonlydnterm", Limit: 10,
 		})
 		require.NoError(t, err, "Search")
@@ -299,7 +384,7 @@ func TestSearch(t *testing.T) {
 	t.Run("name branch excludes system-only sessions via first_message", func(t *testing.T) {
 		// s-sysonly-fm has first_message matching "sysonlyfmterm" but only
 		// system messages. The EXISTS guard must prevent it from appearing.
-		page, err := d.Search(context.Background(), SearchFilter{
+		page, err := d.Search(t.Context(), SearchFilter{
 			Query: "sysonlyfmterm", Limit: 10,
 		})
 		require.NoError(t, err, "Search")
@@ -311,7 +396,7 @@ func TestSearch(t *testing.T) {
 		// s-prefixonly has session_name matching "prefixonlydnterm" but only
 		// prefix-detected system messages (is_system=false). The EXISTS guard
 		// with prefix exclusion must prevent it from appearing.
-		page, err := d.Search(context.Background(), SearchFilter{
+		page, err := d.Search(t.Context(), SearchFilter{
 			Query: "prefixonlydnterm", Limit: 10,
 		})
 		require.NoError(t, err, "Search")
@@ -319,7 +404,7 @@ func TestSearch(t *testing.T) {
 	})
 
 	t.Run("name branch excludes system-reminder-only sessions", func(t *testing.T) {
-		page, err := d.Search(context.Background(), SearchFilter{
+		page, err := d.Search(t.Context(), SearchFilter{
 			Query: "reminderonlydnterm", Limit: 10,
 		})
 		require.NoError(t, err, "Search")
@@ -327,7 +412,7 @@ func TestSearch(t *testing.T) {
 	})
 
 	t.Run("content branch keeps reminder-prefixed real prompts", func(t *testing.T) {
-		page, err := d.Search(context.Background(), SearchFilter{
+		page, err := d.Search(t.Context(), SearchFilter{
 			Query: "reminderpromptterm", Limit: 10,
 		})
 		require.NoError(t, err, "Search")
@@ -337,7 +422,7 @@ func TestSearch(t *testing.T) {
 
 	t.Run("invalid sort value defaults to relevance (SQL injection guard)", func(t *testing.T) {
 		// Must not return an error or panic — just treats as relevance
-		_, err := d.Search(context.Background(), SearchFilter{
+		_, err := d.Search(t.Context(), SearchFilter{
 			Query: "alpha", Limit: 10, Sort: "'; DROP TABLE sessions; --",
 		})
 		assert.NoError(t, err, "invalid Sort caused error")
@@ -345,7 +430,7 @@ func TestSearch(t *testing.T) {
 
 	t.Run("pagination at session level", func(t *testing.T) {
 		// Limit 1 should return 1 session with a NextCursor
-		page, err := d.Search(context.Background(), SearchFilter{
+		page, err := d.Search(t.Context(), SearchFilter{
 			Query: "alpha", Limit: 1,
 		})
 		require.NoError(t, err, "Search")
@@ -361,12 +446,12 @@ func TestSearch(t *testing.T) {
 			s.Agent = "claude"
 			s.StartedAt = new("2024-01-06T10:00:00Z")
 		})
-		require.NoError(t, d.RenameSession("s6", new("unique phrase session")),
+		require.NoError(t, d.RenameSession(t.Context(), "s6", new("unique phrase session")),
 			"RenameSession")
 		insertMessages(t, d, userMsg("s6", 0, "no match here"))
 
 		// Simulate prepareFTSQuery wrapping: multi-word queries get quoted.
-		page, err := d.Search(context.Background(), SearchFilter{
+		page, err := d.Search(t.Context(), SearchFilter{
 			Query: `"unique phrase"`, Limit: 10,
 		})
 		require.NoError(t, err, "Search")
@@ -381,12 +466,12 @@ func TestSearch(t *testing.T) {
 			s.Agent = "claude"
 			s.StartedAt = new("2024-01-04T10:00:00Z")
 		})
-		require.NoError(t, d.RenameSession("s4", new("my uniquename session")),
+		require.NoError(t, d.RenameSession(t.Context(), "s4", new("my uniquename session")),
 			"RenameSession")
 		// message that does NOT contain "uniquename"
 		insertMessages(t, d, userMsg("s4", 0, "hello world"))
 
-		page, err := d.Search(context.Background(), SearchFilter{
+		page, err := d.Search(t.Context(), SearchFilter{
 			Query: "uniquename", Limit: 10,
 		})
 		require.NoError(t, err, "Search")
@@ -396,7 +481,7 @@ func TestSearch(t *testing.T) {
 	})
 
 	t.Run("name field populated on message-content match", func(t *testing.T) {
-		page, err := d.Search(context.Background(), SearchFilter{
+		page, err := d.Search(t.Context(), SearchFilter{
 			Query: "alpha", Limit: 10,
 		})
 		require.NoError(t, err, "Search")
@@ -414,12 +499,12 @@ func TestSearch(t *testing.T) {
 			s.FirstMessage = new("firstmsgonlyterm present here")
 			s.StartedAt = new("2024-01-07T10:00:00Z")
 		})
-		require.NoError(t, d.RenameSession("s7", new("unrelated display name")),
+		require.NoError(t, d.RenameSession(t.Context(), "s7", new("unrelated display name")),
 			"RenameSession")
 		// message that does NOT contain the search term
 		insertMessages(t, d, userMsg("s7", 0, "no match content"))
 
-		page, err := d.Search(context.Background(), SearchFilter{
+		page, err := d.Search(t.Context(), SearchFilter{
 			Query: "firstmsgonlyterm", Limit: 10,
 		})
 		require.NoError(t, err, "Search")
@@ -438,11 +523,11 @@ func TestSearch(t *testing.T) {
 			s.Agent = "claude"
 			s.StartedAt = new("2024-01-05T10:00:00Z")
 		})
-		require.NoError(t, d.RenameSession("s5", new("doublehit session")),
+		require.NoError(t, d.RenameSession(t.Context(), "s5", new("doublehit session")),
 			"RenameSession")
 		insertMessages(t, d, userMsg("s5", 0, "doublehit in message too"))
 
-		page, err := d.Search(context.Background(), SearchFilter{
+		page, err := d.Search(t.Context(), SearchFilter{
 			Query: "doublehit", Limit: 10,
 		})
 		require.NoError(t, err, "Search")
@@ -472,9 +557,141 @@ func TestSearchEmptyQueryGuard(t *testing.T) {
 	insertMessages(t, d, userMsg("s1", 0, "hello world"))
 
 	for _, q := range []string{"", `""`} {
-		page, err := d.Search(context.Background(), SearchFilter{Query: q, Limit: 10})
+		page, err := d.Search(t.Context(), SearchFilter{Query: q, Limit: 10})
 		require.NoError(t, err, "Search(%q)", q)
 		assert.Empty(t, page.Results, "Search(%q) results", q)
+	}
+}
+
+func TestSearchSnippetsAfterPaginationAndRecencyMatchPosition(t *testing.T) {
+	for _, index := range []struct {
+		name, query, content, snippet string
+	}{
+		{"standard", "alpha", "alpha message", "<mark>alpha</mark> message"},
+		{"cjk", `"アルファ"`, "アルファ message", "<mark>アルファ</mark> message"},
+	} {
+		t.Run(index.name, func(t *testing.T) {
+			if index.name == "cjk" && !simpleFTSRuntimeConfig.available() {
+				t.Skip("simple FTS5 runtime is not installed for this test process")
+			}
+			d := testDB(t)
+			requireFTS(t, d)
+			for _, id := range []string{"a", "b", "c", "d", "e", "f"} {
+				insertSession(t, d, id, "project-a")
+				insertMessages(t, d, userMsg(id, 0, index.content))
+			}
+			d.rawReader().SetMaxOpenConns(1)
+			conn, err := d.getReader().Conn(t.Context())
+			require.NoError(t, err)
+			// FTS5 loads snippet bodies through its external-content view. Instrument
+			// that boundary so this checks the actual snippet() calls and output.
+			reads := map[string]int{}
+			contentLowerCalls := 0
+			require.NoError(t, conn.Raw(func(driverConn any) error {
+				register := driverConn.(interface{ RegisterFunc(string, any, bool) error }).RegisterFunc
+				if err := register("lower", func(value string) string {
+					if value == index.content {
+						contentLowerCalls++
+					}
+					return strings.ToLower(value)
+				}, false); err != nil {
+					return err
+				}
+				return register("snippet_body", func(id, content string) string {
+					reads[id]++
+					return content
+				}, false)
+			}))
+			require.NoError(t, conn.Close())
+			_, err = d.getWriter().Exec(t.Context(), `
+		DROP VIEW message_search_content;
+		CREATE VIEW message_search_content AS
+		SELECT id, session_id, snippet_body(session_id, content) AS rendered,
+			snippet_body(session_id, COALESCE(dialogue_text, content)) AS content
+		FROM messages`)
+			require.NoError(t, err)
+			for _, sort := range []string{"relevance", "recency"} {
+				for _, tc := range []struct {
+					cursor, wantNext        int
+					wantIDs, wantSnippetIDs []string
+				}{
+					{0, 2, []string{"a", "b"}, []string{"a", "b", "c"}},
+					{4, 0, []string{"e", "f"}, []string{"e", "f"}},
+				} {
+					t.Run(fmt.Sprintf("%s/offset-%d", sort, tc.cursor), func(t *testing.T) {
+						clear(reads)
+						contentLowerCalls = 0
+						page, err := d.Search(t.Context(), SearchFilter{Query: index.query, Sort: sort, Cursor: tc.cursor, Limit: 2})
+						require.NoError(t, err)
+						if sort == "recency" {
+							assert.Zero(t, contentLowerCalls)
+						} else {
+							assert.Positive(t, contentLowerCalls)
+						}
+						for _, id := range tc.wantSnippetIDs {
+							assert.GreaterOrEqual(t, reads[id], 2)
+							delete(reads, id)
+						}
+						if index.name == "cjk" {
+							// The index availability probe may read one other row.
+							assert.LessOrEqual(t, len(reads), 1)
+						} else {
+							assert.Empty(t, reads)
+						}
+						assert.Equal(t, tc.wantNext, page.NextCursor)
+						var ids []string
+						for _, hit := range page.Results {
+							ids = append(ids, hit.SessionID)
+							assert.Equal(t, index.snippet, hit.Snippet)
+						}
+						assert.Equal(t, tc.wantIDs, ids)
+					})
+				}
+			}
+		})
+	}
+}
+
+func TestSearchPagedSnippetOutput(t *testing.T) {
+	d := testDB(t)
+	requireFTS(t, d)
+	for _, fixture := range []struct {
+		id, project, date, content string
+	}{
+		{"a", "project-a", "2024-06-01T12:00:00Z", "alpha tail"},
+		{"b", "project-b", "2024-06-02T12:00:00Z", "lead alpha"},
+		{"c", "project-a", "2024-06-03T12:00:00Z", "other text"},
+	} {
+		insertSession(t, d, fixture.id, fixture.project, func(s *Session) {
+			s.StartedAt = new(fixture.date)
+			s.EndedAt = new(fixture.date)
+			s.SessionName = new("alpha session")
+		})
+		insertMessages(t, d, userMsg(fixture.id, 0, fixture.content))
+	}
+	for _, tc := range []struct {
+		name   string
+		filter SearchFilter
+		ids    []string
+		snips  []string
+	}{
+		{"relevance", SearchFilter{Query: "alpha"}, []string{"a", "b", "c"}, []string{"<mark>alpha</mark> tail", "lead <mark>alpha</mark>", "alpha session"}},
+		{"recency", SearchFilter{Query: "alpha", Sort: "recency"}, []string{"c", "b", "a"}, []string{"alpha session", "lead <mark>alpha</mark>", "<mark>alpha</mark> tail"}},
+		{"project", SearchFilter{Query: "alpha", Project: "project-a"}, []string{"a", "c"}, []string{"<mark>alpha</mark> tail", "alpha session"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filter := tc.filter
+			filter.Limit = 1
+			for i, id := range tc.ids {
+				page, err := d.Search(t.Context(), filter)
+				require.NoError(t, err)
+				require.Len(t, page.Results, 1)
+				hit := page.Results[0]
+				assert.Equal(t, id, hit.SessionID)
+				assert.Equal(t, tc.snips[i], hit.Snippet)
+				filter.Cursor++
+			}
+		})
 	}
 }
 
@@ -580,7 +797,7 @@ func TestSearchOperatorTokenNoError(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			page, err := d.Search(context.Background(), SearchFilter{
+			page, err := d.Search(t.Context(), SearchFilter{
 				Query: PrepareFTSQuery(tt.raw), Limit: 10,
 			})
 			require.NoError(t, err, "Search(%q)", tt.raw)
@@ -604,7 +821,7 @@ func TestSearchNormalizesRawOperatorToken(t *testing.T) {
 		userMsg("s1", 0, "encountered error-401 from the api"),
 	)
 
-	page, err := d.Search(context.Background(), SearchFilter{
+	page, err := d.Search(t.Context(), SearchFilter{
 		Query: "error-401", Limit: 10,
 	})
 	require.NoError(t, err, "Search should normalize raw FTS input")
@@ -634,7 +851,7 @@ func TestSearchMultiTermAND(t *testing.T) {
 	})
 	insertMessages(t, d, userMsg("one", 0, "only quick here"))
 
-	page, err := d.Search(context.Background(), SearchFilter{
+	page, err := d.Search(t.Context(), SearchFilter{
 		Query: PrepareFTSQuery("quick fox"), Limit: 10,
 	})
 	require.NoError(t, err, "Search")
@@ -654,7 +871,7 @@ func TestSearchContentFTSOperatorToken(t *testing.T) {
 	})
 
 	for _, raw := range []string{"error-401", "status:500"} {
-		got, err := d.SearchContent(context.Background(), ContentSearchFilter{
+		got, err := d.SearchContent(t.Context(), ContentSearchFilter{
 			Pattern: raw, Mode: "fts",
 			Sources: []string{"messages"}, Limit: 50,
 		})
@@ -692,7 +909,7 @@ func TestSearchDeduplicationManyMessages(t *testing.T) {
 	// insert additional matching messages in a separate batch. This creates a
 	// second segment, reproducing the multi-segment state that caused the outer
 	// JOIN to return duplicate rows before the MATCH clause was added.
-	_, err := d.getWriter().Exec(
+	_, err := d.getWriter().Exec(t.Context(),
 		"INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
 	)
 	require.NoError(t, err, "fts optimize")
@@ -703,7 +920,7 @@ func TestSearchDeduplicationManyMessages(t *testing.T) {
 	}
 	insertMessages(t, d, extra...)
 
-	page, err := d.Search(context.Background(), SearchFilter{
+	page, err := d.Search(t.Context(), SearchFilter{
 		Query: "needle", Limit: 10,
 	})
 	require.NoError(t, err, "Search")
@@ -734,7 +951,7 @@ func TestSearchTieBreak(t *testing.T) {
 		userMsg("s1", 0, "tiebreak unique phrase alpha"),
 	)
 
-	page, err := d.Search(context.Background(), SearchFilter{
+	page, err := d.Search(t.Context(), SearchFilter{
 		Query: "tiebreak unique phrase alpha", Limit: 10,
 	})
 	require.NoError(t, err, "Search")
@@ -934,7 +1151,7 @@ func TestSearchSession(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := d.SearchSession(context.Background(), tt.sessionID, tt.query)
+			got, err := d.SearchSession(t.Context(), tt.sessionID, tt.query)
 			require.NoError(t, err, "SearchSession(%q, %q)", tt.sessionID, tt.query)
 			if got == nil {
 				got = []int{}
@@ -965,7 +1182,7 @@ func TestSearchPaginationStability(t *testing.T) {
 	var allIDs []string
 	cursor := 0
 	for i := range 3 {
-		page, err := d.Search(context.Background(), SearchFilter{
+		page, err := d.Search(t.Context(), SearchFilter{
 			Query:  "stability",
 			Sort:   "recency",
 			Limit:  1,
@@ -989,7 +1206,7 @@ func TestSearchPaginationStability(t *testing.T) {
 
 func TestSearch_DateRange(t *testing.T) {
 	store := testDB(t)
-	require.True(t, store.HasFTS(), "run with -tags fts5")
+	require.True(t, store.HasFTS(t.Context()), "run with -tags fts5")
 	fixtures := []struct{ id, start, end string }{
 		{"early", "2024-06-01T10:00:00Z", "2024-06-01T11:00:00Z"},
 		{"boundary", "2024-06-02T23:59:59Z", "2024-06-02T23:59:59Z"},
@@ -1019,7 +1236,7 @@ func TestSearch_DateRange(t *testing.T) {
 				filter := SearchFilter{Query: query, Project: "project-a", DateFrom: tc.from, DateTo: tc.to, Limit: 1}
 				var ids []string
 				for range len(fixtures) + 1 {
-					out, err := store.Search(context.Background(), filter)
+					out, err := store.Search(t.Context(), filter)
 					require.NoError(t, err)
 					for _, hit := range out.Results {
 						ids = append(ids, hit.SessionID)

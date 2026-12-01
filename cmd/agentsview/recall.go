@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,12 +20,19 @@ import (
 	"go.kenn.io/agentsview/internal/pathutil"
 	corerecall "go.kenn.io/agentsview/internal/recall"
 	"go.kenn.io/agentsview/internal/service"
+	"go.kenn.io/agentsview/internal/servicehttp"
+	"go.kenn.io/agentsview/internal/stringutil"
 )
 
 func newRecallCommand() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:          "recall",
-		Short:        "Build and inspect recalled knowledge from past sessions",
+		Use:   "recall",
+		Short: "Build and inspect recalled knowledge from past sessions",
+		Long: "Build and inspect accepted knowledge derived from past conversations. " +
+			"Recall entries are curated records, separate from raw transcript search. " +
+			"Extract manages a configured extraction recipe.",
+		Example: "  agentsview recall list --json\n" +
+			"  agentsview recall query 'deployment troubleshooting' --json",
 		GroupID:      groupData,
 		SilenceUsage: true,
 		Args:         cobra.NoArgs,
@@ -64,7 +72,7 @@ func resolveRecallEntryService(
 	if err != nil {
 		return nil, nil, err
 	}
-	return service.NewHTTPBackend(remote, token, false), func() {}, nil
+	return servicehttp.NewHTTPBackend(remote, token, false, ""), func() {}, nil
 }
 
 // resolveWritableRecallEntryService is the write-capable counterpart of
@@ -83,7 +91,7 @@ func resolveWritableRecallEntryService(
 	if err != nil {
 		return nil, nil, err
 	}
-	return service.NewHTTPBackend(remote, token, false), func() {}, nil
+	return servicehttp.NewHTTPBackend(remote, token, false, ""), func() {}, nil
 }
 
 func newRecallListCommand() *cobra.Command {
@@ -93,7 +101,7 @@ func newRecallListCommand() *cobra.Command {
 	var currentWorktree bool
 	cmd := &cobra.Command{
 		Use:          "list",
-		Short:        "List accepted entries",
+		Short:        "List recall entries",
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -102,7 +110,7 @@ func newRecallListCommand() *cobra.Command {
 				return err
 			}
 			defer cleanup()
-			if err := applyRecallEntryCurrentScope(
+			if err := applyRecallEntryCurrentScope(cmd.Context(),
 				&f.CWD, &f.GitBranch, currentCWD, currentGitBranch,
 				currentWorktree,
 			); err != nil {
@@ -117,10 +125,22 @@ func newRecallListCommand() *cobra.Command {
 			}
 			out := cmd.OutOrStdout()
 			printRecallEntryTrustedOnlyHuman(out, list.TrustedOnly)
-			return printRecallResultsHuman(out, list.RecallEntries)
+			if err := printRecallResultsDetailedHumanWithOptions(out, list.RecallEntries, recallDetailedPrintOptions{
+				ShowEvidence: f.UpdatedSince != "" || f.CreatedSince != "",
+				ShowBody:     f.UpdatedSince != "" || f.CreatedSince != "",
+			}); err != nil {
+				return err
+			}
+			if list.NextCursor != "" {
+				fmt.Fprintf(out, "next_cursor: %s\n", list.NextCursor)
+			}
+			return nil
 		},
 	}
 	addRecallFilterFlags(cmd, &f)
+	cmd.Flags().StringVar(&f.UpdatedSince, "updated-since", "", "Include entries updated at or after this RFC3339 timestamp")
+	cmd.Flags().StringVar(&f.CreatedSince, "created-since", "", "Include entries created at or after this RFC3339 timestamp")
+	cmd.Flags().StringVar(&f.Cursor, "cursor", "", "Continue from a previous cursor")
 	addRecallEntryCurrentCWDFlag(cmd, &currentCWD)
 	addRecallEntryCurrentGitBranchFlag(cmd, &currentGitBranch)
 	addRecallEntryCurrentWorktreeFlag(cmd, &currentWorktree)
@@ -163,7 +183,7 @@ func newRecallStatsCommand() *cobra.Command {
 				return err
 			}
 			defer cleanup()
-			if err := applyRecallEntryCurrentScope(
+			if err := applyRecallEntryCurrentScope(cmd.Context(),
 				&f.CWD, &f.GitBranch, currentCWD, currentGitBranch,
 				currentWorktree,
 			); err != nil {
@@ -365,7 +385,7 @@ func newRecallQueryCommand() *cobra.Command {
 			defer cleanup()
 			req.Query = args[0]
 			req.Surface = db.RecallQuerySurfaceQuery
-			if err := applyRecallEntryCurrentScope(
+			if err := applyRecallEntryCurrentScope(cmd.Context(),
 				&req.CWD, &req.GitBranch, currentCWD, currentGitBranch,
 				currentWorktree,
 			); err != nil {
@@ -530,7 +550,7 @@ func newRecallBriefCommand() *cobra.Command {
 			req.Query = args[0]
 			req.Surface = db.RecallQuerySurfaceBrief
 			req.IncludeContext = true
-			if err := applyRecallEntryCurrentScope(
+			if err := applyRecallEntryCurrentScope(cmd.Context(),
 				&req.CWD, &req.GitBranch, currentCWD, currentGitBranch,
 				currentWorktree,
 			); err != nil {
@@ -887,7 +907,7 @@ func newRecallImportCommand() *cobra.Command {
 	var yes bool
 	var allowRemoteImport bool
 	var allowProductionImport bool
-	var requireExistingSessions = true
+	requireExistingSessions := true
 	var allowPlaceholderSessions bool
 	cmd := &cobra.Command{
 		Use:          "import <accepted-recall.jsonl>",
@@ -896,17 +916,15 @@ func newRecallImportCommand() *cobra.Command {
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !dryRun && !yes {
-				return fmt.Errorf(
-					"recall import writes to the active agentsview database; " +
-						"run --dry-run first, then pass --yes to import",
+				return errors.New("recall import writes to the active agentsview database; " +
+					"run --dry-run first, then pass --yes to import",
 				)
 			}
 			remote, _ := cmd.Flags().GetString("server")
 			if strings.TrimSpace(remote) != "" && !dryRun && !allowRemoteImport {
-				return fmt.Errorf(
-					"recall import --server writes to a remote daemon; " +
-						"run --dry-run first, then pass --yes " +
-						"--allow-remote-import to import",
+				return errors.New("recall import --server writes to a remote daemon; " +
+					"run --dry-run first, then pass --yes " +
+					"--allow-remote-import to import",
 				)
 			}
 			if strings.TrimSpace(remote) == "" && !allowProductionImport {
@@ -1156,7 +1174,7 @@ func addRecallEntryCurrentWorktreeFlag(cmd *cobra.Command, currentWorktree *bool
 	)
 }
 
-func applyRecallEntryCurrentScope(
+func applyRecallEntryCurrentScope(ctx context.Context,
 	cwd *string,
 	gitBranch *string,
 	currentCWD bool,
@@ -1168,16 +1186,15 @@ func applyRecallEntryCurrentScope(
 			strings.TrimSpace(*cwd) != "" ||
 			currentGitBranch ||
 			strings.TrimSpace(*gitBranch) != "" {
-			return fmt.Errorf(
-				"use --current-worktree without --cwd, --current-cwd, " +
-					"--git-branch, or --current-git-branch",
+			return errors.New("use --current-worktree without --cwd, --current-cwd, " +
+				"--git-branch, or --current-git-branch",
 			)
 		}
-		root, err := currentGitRoot()
+		root, err := currentGitRoot(ctx)
 		if err != nil {
 			return err
 		}
-		branch, err := currentGitBranchName()
+		branch, err := currentGitBranchName(ctx)
 		if err != nil {
 			return err
 		}
@@ -1188,7 +1205,7 @@ func applyRecallEntryCurrentScope(
 	if err := applyRecallEntryCurrentCWD(cwd, currentCWD); err != nil {
 		return err
 	}
-	return applyRecallEntryCurrentGitBranch(gitBranch, currentGitBranch)
+	return applyRecallEntryCurrentGitBranch(ctx, gitBranch, currentGitBranch)
 }
 
 func applyRecallEntryCurrentCWD(cwd *string, currentCWD bool) error {
@@ -1196,7 +1213,7 @@ func applyRecallEntryCurrentCWD(cwd *string, currentCWD bool) error {
 		return nil
 	}
 	if strings.TrimSpace(*cwd) != "" {
-		return fmt.Errorf("use either --cwd or --current-cwd, not both")
+		return errors.New("use either --cwd or --current-cwd, not both")
 	}
 	wd, err := os.Getwd()
 	if err != nil {
@@ -1206,14 +1223,14 @@ func applyRecallEntryCurrentCWD(cwd *string, currentCWD bool) error {
 	return nil
 }
 
-func applyRecallEntryCurrentGitBranch(gitBranch *string, currentGitBranch bool) error {
+func applyRecallEntryCurrentGitBranch(ctx context.Context, gitBranch *string, currentGitBranch bool) error {
 	if !currentGitBranch {
 		return nil
 	}
 	if strings.TrimSpace(*gitBranch) != "" {
-		return fmt.Errorf("use either --git-branch or --current-git-branch, not both")
+		return errors.New("use either --git-branch or --current-git-branch, not both")
 	}
-	branch, err := currentGitBranchName()
+	branch, err := currentGitBranchName(ctx)
 	if err != nil {
 		return err
 	}
@@ -1221,25 +1238,25 @@ func applyRecallEntryCurrentGitBranch(gitBranch *string, currentGitBranch bool) 
 	return nil
 }
 
-func currentGitBranchName() (string, error) {
-	cmd := exec.Command("git", "symbolic-ref", "--quiet", "--short", "HEAD")
+func currentGitBranchName(ctx context.Context) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", "symbolic-ref", "--quiet", "--short", "HEAD")
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("resolving current git branch: %w", err)
 	}
 	branch := strings.TrimSpace(string(out))
 	if branch == "" {
-		return "", fmt.Errorf("resolving current git branch: empty branch name")
+		return "", errors.New("resolving current git branch: empty branch name")
 	}
 	return branch, nil
 }
 
-func currentGitRoot() (string, error) {
+func currentGitRoot(ctx context.Context) (string, error) {
 	wd, err := os.Getwd()
 	if err != nil {
 		return "", fmt.Errorf("resolving current git root: %w", err)
 	}
-	cmd := exec.Command("git", "rev-parse", "--show-prefix")
+	cmd := exec.CommandContext(ctx, "git", "rev-parse", "--show-prefix")
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("resolving current git root: %w", err)
@@ -1380,7 +1397,10 @@ func printRecallResultsDetailedHuman(
 type recallDetailedPrintOptions struct {
 	ShowScores   bool
 	ShowEvidence bool
-	ContextMeta  *service.RecallContextMeta
+	// ShowBody adds each entry's timestamps and body, which recall list needs
+	// for reading changes and saving a checkpoint.
+	ShowBody    bool
+	ContextMeta *service.RecallContextMeta
 }
 
 func printRecallResultsDetailedHumanWithOptions(
@@ -1402,6 +1422,11 @@ func printRecallResultsDetailedHumanWithOptions(
 			fmt.Fprintf(w, "    %s %s\n",
 				sanitizeTerminal(recall.Project),
 				sanitizeTerminal(recall.Agent))
+		}
+		if options.ShowBody {
+			fmt.Fprintf(w, "    created_at=%s\n", sanitizeTerminal(recall.CreatedAt))
+			fmt.Fprintf(w, "    updated_at=%s\n", sanitizeTerminal(recall.UpdatedAt))
+			fmt.Fprintf(w, "    body: %s\n", sanitizeTerminal(recall.Body))
 		}
 		printRecallEntryReviewLine(w, recall.RecallEntry)
 		printRecallEntryLifecycleLine(w, recall.RecallEntry)
@@ -1483,11 +1508,7 @@ func printRecallEvidenceDetailsHuman(w io.Writer, evidence []db.RecallEvidence) 
 
 func recallEvidenceSnippet(snippet string) string {
 	snippet = strings.Join(strings.Fields(snippet), " ")
-	if len([]rune(snippet)) <= recallEvidenceSnippetMaxChars {
-		return snippet
-	}
-	runes := []rune(snippet)
-	return string(runes[:recallEvidenceSnippetMaxChars]) + "..."
+	return stringutil.TruncateRunes(snippet, recallEvidenceSnippetMaxChars, "...")
 }
 
 func formatRecallEntryMatchedTerms(terms []string) string {

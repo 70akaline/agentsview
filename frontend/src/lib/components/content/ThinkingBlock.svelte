@@ -1,63 +1,59 @@
 <script lang="ts">
-  import { applyHighlight, escapeHTML } from "../../utils/highlight.js";
+  import { searchBlock } from "../../search/session-block.svelte.js";
+  import { searchCollapsed } from "../../search/component-state.js";
+  import { inSessionSearch } from "../../stores/inSessionSearch.svelte.js";
+  import SearchMatchCount from "./SearchMatchCount.svelte";
   import { ChevronRightIcon } from "../../icons.js";
   import { m } from "../../i18n/index.js";
 
   interface Props {
     content: string;
-    highlightQuery?: string;
-    isCurrentHighlight?: boolean;
+    searchKey?: string;
   }
 
-  let { content, highlightQuery = "", isCurrentHighlight = false }: Props = $props();
-  let userCollapsed: boolean = $state(true);
-  let userOverride: boolean = $state(false);
-  let searchExpanded: boolean = $state(false);
-  let prevQuery: string = "";
-
-  // Auto-expand when a search match exists in this block.
-  // Only reset the user override when the query itself changes,
-  // not when content updates (e.g. during streaming).
-  $effect(() => {
-    const q = highlightQuery;
-    const hasMatch =
-      q.trim() !== "" &&
-      content.toLowerCase().includes(q.toLowerCase());
-    searchExpanded = hasMatch;
-    if (q !== prevQuery) {
-      userOverride = false;
-      prevQuery = q;
-    }
-  });
-
-  let collapsed = $derived(
-    userOverride ? userCollapsed
-      : searchExpanded ? false
-      : userCollapsed,
-  );
+  let { content, searchKey }: Props = $props();
+  let userCollapsed = $state(true);
+  let overrideSeq = $state(-1);
+  let collapsed = $derived(searchCollapsed(
+    userCollapsed, inSessionSearch.isCurrentBlock(searchKey),
+    inSessionSearch.navigationRevision, overrideSeq,
+  ));
 </script>
 
 <div class="thinking-block">
   <button
     class="thinking-header"
-    onclick={() => { userCollapsed = !userCollapsed; userOverride = true; }}
+    aria-expanded={!collapsed}
+    onclick={() => {
+      userCollapsed = !collapsed;
+      overrideSeq = inSessionSearch.navigationRevision;
+    }}
   >
     <span class="thinking-chevron" class:open={!collapsed}>
-      <ChevronRightIcon size="10" strokeWidth="2.4" aria-hidden="true" />
+      <ChevronRightIcon size="12" aria-hidden="true" />
     </span>
     <span class="thinking-label">{m.thinking_block_label()}</span>
+    <SearchMatchCount {searchKey} />
   </button>
   {#if !collapsed}
     <div
       class="thinking-content"
-      use:applyHighlight={{ q: highlightQuery, current: isCurrentHighlight, content }}
-    >{@html escapeHTML(content)}</div>
+      {@attach searchBlock(searchKey)}
+    >{content}</div>
   {/if}
 </div>
 
 <style>
+  /* Inside a tool group the group rail already marks the run, so a nested
+     thinking row drops its own rail but keeps the faint thinking band, so
+     it reads as a quiet step between tool rows rather than a link. */
+  :global(.tool-group-body) .thinking-block {
+    border-left: none;
+    background: var(--thinking-bg);
+  }
+
   .thinking-block {
-    border-left: 2px solid var(--accent-purple);
+    border-left: var(--role-thinking-bar-width) var(--role-thinking-bar-style) var(--role-thinking-accent);
     background: var(--thinking-bg);
     border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
     margin: 0;
@@ -71,8 +67,10 @@
     width: 100%;
     text-align: left;
     font-size: 12px;
-    font-weight: 600;
-    color: var(--accent-purple);
+    font-weight: 500;
+    font-style: italic;
+    /* Muted ink with a hint of the thinking hue: a quiet label, not a link. */
+    color: color-mix(in srgb, var(--role-thinking-ink) 40%, var(--text-muted));
     letter-spacing: 0.01em;
     border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
     transition: background 0.1s;

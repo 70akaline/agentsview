@@ -1,7 +1,6 @@
 package sync
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -16,6 +15,7 @@ import (
 // The session takes the APPEND branch of writeBatch (fresh Claude session),
 // validating Edit A's append path end-to-end.
 func TestSyncPersistsSecretFindings(t *testing.T) {
+	t.Parallel()
 	fx := newEngineFixture(t)
 
 	// Build a session with two user messages; the second carries a
@@ -47,17 +47,17 @@ func TestSyncPersistsSecretFindings(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
 
-	stats := fx.engine.SyncAll(context.Background(), nil)
+	stats := fx.engine.SyncAll(t.Context(), nil)
 	require.NotZero(t, stats.Synced, "expected Synced > 0, got %+v", stats)
 
 	sessionID := fx.sessionIDFor(t, path)
 
-	sess, err := fx.db.GetSession(context.Background(), sessionID)
+	sess, err := fx.db.GetSession(t.Context(), sessionID)
 	require.NoError(t, err)
 	require.NotNil(t, sess, "session %q not found after SyncAll", sessionID)
 	assert.GreaterOrEqual(t, sess.SecretLeakCount, 1, "SecretLeakCount = %d, want >= 1", sess.SecretLeakCount)
 
-	findings, err := fx.db.SessionSecretFindings(context.Background(), sessionID)
+	findings, err := fx.db.SessionSecretFindings(t.Context(), sessionID)
 	require.NoError(t, err)
 	require.NotEmpty(t, findings, "expected non-empty findings slice, got 0")
 
@@ -81,6 +81,7 @@ func TestSyncPersistsSecretFindings(t *testing.T) {
 // and a zero secret_leak_count, exercising the empty-findings path through
 // the sync write (replaceSecretFindingsTx deletes with nothing to insert).
 func TestSyncNoSecretsLeavesZero(t *testing.T) {
+	t.Parallel()
 	fx := newEngineFixture(t)
 	content := testjsonl.NewSessionBuilder().
 		AddClaudeUser("2024-01-01T00:00:00Z", "hello, please help me").
@@ -90,14 +91,14 @@ func TestSyncNoSecretsLeavesZero(t *testing.T) {
 	path := filepath.Join(fx.claudeDir, "proj", "clean-session.jsonl")
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
-	stats := fx.engine.SyncAll(context.Background(), nil)
+	stats := fx.engine.SyncAll(t.Context(), nil)
 	require.NotZero(t, stats.Synced, "expected Synced > 0, got %+v", stats)
 	sessionID := fx.sessionIDFor(t, path)
-	sess, err := fx.db.GetSession(context.Background(), sessionID)
+	sess, err := fx.db.GetSession(t.Context(), sessionID)
 	require.NoError(t, err)
 	require.NotNil(t, sess, "session %q not found after SyncAll", sessionID)
 	assert.Equal(t, 0, sess.SecretLeakCount)
-	findings, err := fx.db.SessionSecretFindings(context.Background(), sessionID)
+	findings, err := fx.db.SessionSecretFindings(t.Context(), sessionID)
 	require.NoError(t, err)
 	assert.Empty(t, findings, "expected 0 findings, got %d: %+v", len(findings), findings)
 }

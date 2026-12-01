@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"context"
 	"encoding/json/v2"
 	"fmt"
 	"os"
@@ -13,7 +14,7 @@ import (
 const deepSeekTUIPrefix = "deepseek-tui:"
 
 func parseDeepSeekTUISession(
-	path, machine string,
+	ctx context.Context, path, machine string,
 ) (*ParsedSession, []ParsedMessage, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -39,7 +40,7 @@ func parseDeepSeekTUISession(
 
 	metadata := root.Get("metadata")
 	workspace := metadata.Get("workspace").Str
-	project := ExtractProjectFromCwd(workspace)
+	project := ExtractProjectFromCwdWithBranchContext(ctx, workspace, "")
 	if project == "" {
 		project = "deepseek_tui"
 	}
@@ -70,8 +71,7 @@ func parseDeepSeekTUISession(
 			}
 		}
 
-		content, thinking, hasThinking, hasToolUse, calls, results :=
-			extractDeepSeekTUIContent(msg.Get("content"))
+		content, thinking, hasThinking, hasToolUse, calls, results := extractDeepSeekTUIContent(msg.Get("content"))
 		if strings.TrimSpace(content) == "" && len(calls) == 0 &&
 			len(results) == 0 {
 			return true
@@ -207,8 +207,9 @@ func extractDeepSeekTUIContent(
 		case "tool_use", "server_tool_use":
 			if call, ok := deepSeekTUIToolCall(block); ok {
 				hasToolUse = true
+				call.Rendering = formatToolUse(block)
 				calls = append(calls, call)
-				parts = append(parts, formatToolUse(block))
+				parts = append(parts, call.Rendering)
 			}
 		case "tool_result", "tool_search_tool_result",
 			"code_execution_tool_result":

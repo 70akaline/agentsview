@@ -12,7 +12,9 @@
 package parser
 
 import (
+	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
@@ -23,6 +25,7 @@ import (
 	"time"
 
 	"github.com/tidwall/gjson"
+	"go.kenn.io/agentsview/internal/stringutil"
 )
 
 const poolsideIDPrefix = "poolside:"
@@ -124,6 +127,7 @@ type poolsideSessionError struct {
 
 // parsePoolsideSession parses a poolside trajectory NDJSON file.
 func parsePoolsideSession(
+	ctx context.Context,
 	trajectoryPath string,
 	projectHint string,
 	machine string,
@@ -193,7 +197,7 @@ func parsePoolsideSession(
 	sessionID := poolsideIDPrefix + strings.TrimPrefix(fileName, "trajectory-")
 	sessionID = strings.TrimSuffix(sessionID, ".ndjson")
 
-	lr := newLineReader(file, maxLineSize)
+	lr := newLineReaderContext(ctx, file, maxLineSize)
 	defer releaseLineReader(lr)
 	var malformedLines int
 	var lastLineWasMalformed bool
@@ -323,7 +327,7 @@ func parsePoolsideSession(
 				// Extract skill name from skill tool calls.
 				// For other tools, infer from SKILL.md references in read/shell.
 				var skillName string
-				skillName = inferToolSkillName(name, inputJSON)
+				skillName = inferToolSkillName(ctx, name, inputJSON)
 				if name == "skill" && skillName == "" {
 					skillName = gjson.Get(inputJSON, "skill").Str
 					if skillName == "" {
@@ -532,7 +536,7 @@ func parsePoolsideSession(
 	// Extract project from working directories.
 	project := projectHint
 	if sessionStart != nil && len(sessionStart.WorkingDirectories) > 0 {
-		if p := ExtractProjectFromCwd(sessionStart.WorkingDirectories[0]); p != "" {
+		if p := ExtractProjectFromCwdWithBranchContext(ctx, sessionStart.WorkingDirectories[0], ""); p != "" {
 			project = p
 		}
 	}
@@ -542,7 +546,7 @@ func parsePoolsideSession(
 	for _, msg := range messages {
 		if msg.Role == RoleUser && !msg.IsSystem &&
 			strings.TrimSpace(msg.Content) != "" {
-			firstMsg = truncateFirstMessage(msg.Content)
+			firstMsg = stringutil.TruncateRunes(msg.Content, 300, "")
 			break
 		}
 	}
@@ -578,7 +582,7 @@ func parsePoolsideSession(
 		IsTruncated:       lastLineWasMalformed,
 		MessageCount:      len(messages),
 		UserMessageCount:  userMsgCount,
-		MalformedLines:    malformedLines,
+		MalformedLines:    malformedLines + lr.SkippedLines(),
 		SourceSessionID:   strings.TrimPrefix(sessionID, poolsideIDPrefix),
 		SourceVersion:     "poolside-trajectory-v1",
 		File:              fileInfo,
@@ -689,5 +693,5 @@ func hashPoolsideSourceFile(path string) (string, int64, int64, error) {
 		return "", 0, 0, err
 	}
 
-	return fmt.Sprintf("%x", h.Sum(nil)), size, mtime, nil
+	return hex.EncodeToString(h.Sum(nil)), size, mtime, nil
 }

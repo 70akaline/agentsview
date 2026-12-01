@@ -1,7 +1,6 @@
 package parser
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,40 +10,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func TestQoderRegistry(t *testing.T) {
-	def, ok := AgentByType(AgentQoder)
-	require.True(t, ok, "AgentQoder missing from Registry")
-	assert.Equal(t, "Qoder", def.DisplayName)
-	assert.Equal(t, "QODER_PROJECTS_DIR", def.EnvVar)
-	assert.Equal(t, "qoder_project_dirs", def.ConfigKey)
-	assert.Equal(t, qoderIDPrefix, def.IDPrefix)
-	assert.True(t, def.FileBased)
-	assert.False(t, def.ShallowWatch)
-	// DefaultDirs is sourced from qoderDefaultDirs(); legacy export paths
-	// stay listed alongside the SharedClientCache paths.
-	wantDirs := qoderDefaultDirs()
-	require.NotEmpty(t, wantDirs)
-	assert.Equal(t, wantDirs, def.DefaultDirs)
-	assert.Contains(t, def.DefaultDirs, ".qoder/projects")
-	assert.Contains(t, def.DefaultDirs, ".qoderwork/projects")
-	assert.Contains(t, def.DefaultDirs,
-		"AppData/Roaming/Qoder/SharedClientCache/cli/projects")
-	factory, ok := ProviderFactoryByType(AgentQoder)
-	require.True(t, ok, "AgentQoder provider missing")
-	assert.Equal(t, AgentQoder, factory.Definition().Type)
-	caps := factory.Capabilities()
-	assert.Equal(t, CapabilitySupported, caps.Source.DiscoverSources)
-	assert.Equal(t, CapabilitySupported, caps.Source.ClassifyChangedPath)
-	assert.Equal(t, CapabilitySupported, caps.Source.FindSource)
-	assert.Equal(t, CapabilitySupported, caps.Source.MultiSessionSource)
-	assert.Equal(t, CapabilitySupported, caps.Source.ExcludedSessions)
-	assert.Equal(t, CapabilitySupported, caps.Source.ForceReplaceOnParse)
-	assert.Equal(t, CapabilitySupported, caps.Content.Subagents)
-	provider, ok := NewProvider(AgentQoder, ProviderConfig{Roots: []string{t.TempDir()}})
-	require.True(t, ok)
-	require.NotNil(t, provider)
-}
 
 func TestParseQoderSession(t *testing.T) {
 	root := t.TempDir()
@@ -65,8 +30,8 @@ func TestParseQoderSession(t *testing.T) {
 	sess := results[0].Session
 	assert.Equal(t, "qoder:11111111-1111-4111-8111-111111111111", sess.ID)
 	assert.Equal(t, AgentQoder, sess.Agent)
-	assert.Equal(t, "", sess.AgentLabel)
-	assert.Equal(t, "", sess.Entrypoint)
+	assert.Empty(t, sess.AgentLabel)
+	assert.Empty(t, sess.Entrypoint)
 	assert.Equal(t, "sample-project", sess.Project)
 	assert.Equal(t, cwd, sess.Cwd)
 	assert.Equal(t, "help me", sess.FirstMessage)
@@ -147,13 +112,13 @@ func TestQoderProviderParseStampsCompositeFingerprint(t *testing.T) {
 		Machine: "local",
 	})
 	require.True(t, ok)
-	sources, err := provider.Discover(context.Background())
+	sources, err := provider.Discover(t.Context())
 	require.NoError(t, err)
 	require.Len(t, sources, 1)
-	fingerprint, err := provider.Fingerprint(context.Background(), sources[0])
+	fingerprint, err := provider.Fingerprint(t.Context(), sources[0])
 	require.NoError(t, err)
 
-	outcome, err := provider.Parse(context.Background(), ParseRequest{
+	outcome, err := provider.Parse(t.Context(), ParseRequest{
 		Source:      sources[0],
 		Fingerprint: fingerprint,
 	})
@@ -190,7 +155,7 @@ func TestParseQoderSubagentExclusionIDs(t *testing.T) {
 `
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
 
-	results, excluded, err := ParseQoderSessionWithExclusions(path, "proj", "local")
+	results, excluded, err := ParseQoderSessionWithExclusions(t.Context(), path, "proj", "local")
 	require.NoError(t, err)
 	assert.Empty(t, results)
 	assert.Equal(t, []string{
@@ -199,12 +164,12 @@ func TestParseQoderSubagentExclusionIDs(t *testing.T) {
 
 	provider, ok := NewProvider(AgentQoder, ProviderConfig{Roots: []string{root}})
 	require.True(t, ok)
-	source, found, err := provider.FindSource(context.Background(), FindSourceRequest{
+	source, found, err := provider.FindSource(t.Context(), FindSourceRequest{
 		RawSessionID: "11111111-1111-4111-8111-111111111111:subagent:agent-123",
 	})
 	require.NoError(t, err)
 	require.True(t, found)
-	outcome, err := provider.Parse(context.Background(), ParseRequest{
+	outcome, err := provider.Parse(t.Context(), ParseRequest{
 		Source:  source,
 		Machine: "local",
 	})
@@ -403,22 +368,6 @@ func TestIsValidQoderSessionID(t *testing.T) {
 			assert.Equalf(t, tt.want, got, "IsValidQoderSessionID(%q)", tt.id)
 		})
 	}
-}
-
-func TestQoderDefaultDirs(t *testing.T) {
-	dirs := qoderDefaultDirs()
-	// Legacy export paths retained.
-	assert.Contains(t, dirs, ".qoder/projects")
-	assert.Contains(t, dirs, ".qoderwork/projects")
-	// Qoder CLI CN stores the same project-scoped layout under a separate root.
-	assert.Contains(t, dirs, ".qoder-cn/projects")
-	// SharedClientCache paths for the three target platforms.
-	assert.Contains(t, dirs,
-		"Library/Application Support/Qoder/SharedClientCache/cli/projects")
-	assert.Contains(t, dirs,
-		".config/Qoder/SharedClientCache/cli/projects")
-	assert.Contains(t, dirs,
-		"AppData/Roaming/Qoder/SharedClientCache/cli/projects")
 }
 
 func TestQoderFlatProjectHint(t *testing.T) {

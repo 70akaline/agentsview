@@ -3,7 +3,6 @@
 package postgres
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -11,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.kenn.io/agentsview/internal/db"
+	"go.kenn.io/agentsview/internal/storage"
 )
 
 // TestPushThinkingText_SanitizesNullAndInvalidUTF8 verifies that
@@ -19,20 +19,19 @@ import (
 // or invalid UTF-8 in a thinking block would make the PG INSERT
 // reject the entire batch and stall the push.
 func TestPushThinkingText_SanitizesNullAndInvalidUTF8(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	local := testDB(t)
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"thinking-test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating sync")
 	defer ps.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	require.NoError(t, ps.EnsureSchema(ctx), "ensure schema")
 
 	started := time.Now().UTC().Format(time.RFC3339)
@@ -46,13 +45,13 @@ func TestPushThinkingText_SanitizesNullAndInvalidUTF8(t *testing.T) {
 		StartedAt:    &started,
 		MessageCount: 1,
 	}
-	require.NoError(t, local.UpsertSession(sess), "upsert")
+	require.NoError(t, local.UpsertSession(t.Context(), sess), "upsert")
 
 	// Message whose thinking_text contains a NUL byte and a
 	// truncated multi-byte UTF-8 sequence. Before the fix the
 	// insert would fail with "invalid byte sequence".
 	thinking := "plan\x00step\xe2"
-	require.NoError(t, local.InsertMessages([]db.Message{{
+	require.NoError(t, local.InsertMessages(t.Context(), []db.Message{{
 		SessionID:    "think-1",
 		Ordinal:      0,
 		Role:         "assistant",
@@ -64,7 +63,7 @@ func TestPushThinkingText_SanitizesNullAndInvalidUTF8(t *testing.T) {
 	_, err = ps.Push(ctx, false, nil)
 	require.NoError(t, err, "push")
 
-	store, err := NewStore(pgURL, "agentsview", true)
+	store, err := NewStore(t.Context(), pgURL, "agentsview", true)
 	require.NoError(t, err, "NewStore")
 	defer store.Close()
 

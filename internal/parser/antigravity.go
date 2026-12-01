@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"context"
 	"database/sql"
 	"encoding/binary"
 	"fmt"
@@ -32,12 +33,13 @@ var antigravityUUIDLikeRE = regexp.MustCompile(
 )
 
 // AntigravityFileInfo returns the effective file info for an IDE
-// session .db, combining the main file with its -wal/-shm sidecars,
+// session .db, combining the main file with its -wal sidecar,
 // the annotations/<id>.pbtxt sidecar, and the brain/<id> artifacts
 // the parse renders as messages. WAL-only commits and annotation or
 // brain updates do not touch the main file, so skip checks and
 // persisted file metadata must use this composite or live sessions
-// never reparse.
+// never reparse. The -shm index is left out; see
+// sqliteDBJournalSuffixes.
 func AntigravityFileInfo(path string) (os.FileInfo, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -50,17 +52,28 @@ func AntigravityFileInfo(path string) (os.FileInfo, error) {
 }
 
 func antigravityIDECompanionPaths(path string) []string {
+	if _, _, ok := antigravityBrainTranscriptConversation(path); ok {
+		// A brain transcript standing as its own session has no companions:
+		// it is the whole of what that session is parsed from.
+		return nil
+	}
 	id := strings.TrimSuffix(filepath.Base(path), ".db")
 	root := filepath.Dir(filepath.Dir(path))
 	companions := []string{
+		// No "-shm": the parse's own read-only open rewrites that index,
+		// so including it made every parse schedule the next one.
+		// Committed writes land in the main file or the -wal.
 		path + "-wal",
-		path + "-shm",
 		filepath.Join(root, "annotations", id+".pbtxt"),
 		// The agy-reader trajectory sidecar is a transcript source for
 		// IDE sessions too (see parseSession), so a sidecar write must
 		// change the fingerprint even when the database files themselves
 		// are untouched.
 		strings.TrimSuffix(path, ".db") + ".trajectory.json",
+		// The brain transcript is folded into this session's messages (see
+		// parseSession), so a transcript write must reparse the session even
+		// when the database files are untouched.
+		antigravityBrainTranscriptPath(root, id),
 	}
 	return append(companions, antigravityBrainCompanions(
 		filepath.Join(root, "brain", id),
@@ -70,9 +83,17 @@ func antigravityIDECompanionPaths(path string) []string {
 // parseSession parses one IDE session DB. It is owned by the
 // antigravityProvider; the package-level ParseAntigravitySession
 // entrypoint was folded onto the provider.
-func (p *antigravityProvider) parseSession(
+func (p *antigravityProvider) parseSession(ctx context.Context,
 	path, project, machine string,
 ) (*ParsedSession, []ParsedMessage, []ParsedUsageEvent, error) {
+	if _, id, ok := antigravityBrainTranscriptConversation(path); ok {
+		// A conversation with no database of its own: the brain's
+		// plaintext transcript is the session. It carries no token usage.
+		sess, msgs, err := parseAntigravityBrainTranscriptSession(
+			path, id, project, machine,
+		)
+		return sess, msgs, nil, err
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("stat %s: %w", path, err)
@@ -85,23 +106,10 @@ func (p *antigravityProvider) parseSession(
 	}
 	root := filepath.Dir(filepath.Dir(path))
 
-	// Open read-only; SQLite session files have WAL/SHM
-	// sidecars that the driver expects in the same dir.
-	dsn := "file:" + sqliteURIPath(path) + "?mode=ro&immutable=0"
-	db, err := sql.Open("sqlite3", dsn)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf(
-			"open antigravity db %s: %w", path, err,
-		)
-	}
-	defer db.Close()
-
-	// Schema-fingerprint label for the producing agy build. Computed from
-	// the open DB so IDE and CLI classify identically; empty when the
-	// schema cannot be read.
-	sourceVersion := antigravitySourceVersion(db)
-
-	dbResult, err := loadAntigravityStepsWithRawCount(db)
+	// Open read-only (falling back to immutable=1 when a checkpointed WAL DB
+	// lives on a read-only mount without a .db-shm file).
+	dbResult, err := loadAntigravityCLIDBSteps(ctx, path)
+	sourceVersion := dbResult.sourceVersion
 	if err != nil {
 		// Fail closed on an unreadable steps table, deliberately: a
 		// covering sidecar cannot rescue an unreadable DB because
@@ -165,6 +173,16 @@ func (p *antigravityProvider) parseSession(
 			filepath.Join(root, "brain", id),
 		)...,
 	)
+	// The brain's own transcript of this conversation, when it wrote one. It is
+	// folded in here rather than stored as a second session so one conversation
+	// stays one session.
+	brainMessages, err := collectAntigravityBrainTranscriptMessages(
+		antigravityBrainTranscriptPath(root, id),
+	)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, nil, nil, err
+	}
+	messages = append(messages, brainMessages...)
 
 	sort.SliceStable(messages, func(i, j int) bool {
 		return messages[i].Timestamp.Before(messages[j].Timestamp)
@@ -253,8 +271,14 @@ func (p *antigravityProvider) parseSession(
 }
 
 type antigravityStepLoadResult struct {
-	messages    []ParsedMessage
-	usageEvents []ParsedUsageEvent
+	messages []ParsedMessage
+	steps    []antigravityLoadedStep
+	// metadataSteps carry gen_metadata usage for output steps the steps
+	// table has not written yet, so a brain transcript entry at that index
+	// can still claim the generation's model and tokens.
+	metadataSteps         []antigravityLoadedStep
+	usageEvents           []ParsedUsageEvent
+	usageEventStepIndices []int
 	// executors is retained for preferred trajectory sidecars so their
 	// generatorMetadata uses the same range-qualified model attribution as
 	// SQLite gen_metadata.
@@ -354,17 +378,17 @@ func roleForAntigravityStepKind(kind antigravityStepKind) RoleType {
 	}
 }
 
-func loadAntigravityStepsWithRawCount(
+func loadAntigravityStepsWithRawCount(ctx context.Context,
 	db *sql.DB,
 ) (antigravityStepLoadResult, error) {
-	generations := loadAntigravityGenerationMetadata(db)
-	executors := loadAntigravityExecutorMetadata(db)
+	generations := loadAntigravityGenerationMetadata(ctx, db)
+	executors := loadAntigravityExecutorMetadata(ctx, db)
 	result := antigravityStepLoadResult{
 		executors:      executors,
 		hasGenMetadata: len(generations) > 0,
 	}
-	rows, err := db.Query(
-		`SELECT idx, step_type, step_payload FROM steps ` +
+	rows, err := db.QueryContext(ctx,
+		`SELECT idx, step_type, step_payload FROM steps `+
 			`ORDER BY idx`,
 	)
 	if err != nil {
@@ -392,7 +416,7 @@ func loadAntigravityStepsWithRawCount(
 		}
 		stepPositions[idx] = len(steps)
 		steps = append(steps, antigravityLoadedStep{
-			kind: kind, msg: msg, decoded: decoded,
+			idx: idx, kind: kind, msg: msg, decoded: decoded,
 		})
 		result.rawStepCount++
 	}
@@ -405,18 +429,32 @@ func loadAntigravityStepsWithRawCount(
 			generation, steps, stepPositions,
 		)
 		executorModel := ""
-		if stepIndex, known := generation.maxStepIndex(); known {
-			executorModel = executorModelForStep(executors, stepIndex)
+		maxStepIdx, known := generation.maxStepIndex()
+		if known {
+			executorModel = executorModelForStep(executors, maxStepIdx)
 		}
 		if !found {
-			result.appendGenMetadataUsage(
-				generation.data, ParsedMessage{}, false, executorModel,
+			// The usage is recorded as an event only. When the
+			// generation's last step has no row yet, it is most likely the
+			// missing output, so a carrier at that index keeps the model
+			// and tokens for the brain transcript. A last step that exists
+			// but is not the planner gets nothing.
+			stepIdx := -1
+			if _, exists := stepPositions[maxStepIdx]; known && !exists {
+				stepIdx = maxStepIdx
+			}
+			genMsg := result.appendGenMetadataUsage(
+				stepIdx, generation.data, ParsedMessage{}, false, executorModel,
 			)
+			if stepIdx >= 0 {
+				result.metadataSteps = append(result.metadataSteps,
+					antigravityLoadedStep{idx: stepIdx, msg: genMsg})
+			}
 			continue
 		}
 		step := &steps[position]
 		step.msg = result.appendGenMetadataUsage(
-			generation.data, step.msg, step.decoded, executorModel,
+			step.idx, generation.data, step.msg, step.decoded, executorModel,
 		)
 	}
 	for _, step := range steps {
@@ -424,10 +462,12 @@ func loadAntigravityStepsWithRawCount(
 			result.messages = append(result.messages, step.msg)
 		}
 	}
+	result.steps = steps
 	return result, nil
 }
 
 type antigravityLoadedStep struct {
+	idx     int
 	kind    antigravityStepKind
 	msg     ParsedMessage
 	decoded bool
@@ -466,10 +506,10 @@ type antigravityExecutorMetadata struct {
 	modelName     string
 }
 
-func loadAntigravityGenerationMetadata(
+func loadAntigravityGenerationMetadata(ctx context.Context,
 	db *sql.DB,
 ) []antigravityGenerationMetadata {
-	rows, err := db.Query("SELECT idx, data FROM gen_metadata ORDER BY idx")
+	rows, err := db.QueryContext(ctx, "SELECT idx, data FROM gen_metadata ORDER BY idx")
 	if err != nil {
 		return nil
 	}
@@ -483,17 +523,19 @@ func loadAntigravityGenerationMetadata(
 		}
 		generation.stepIndices,
 			generation.hasStepIndices,
-			generation.stepIndicesValid =
-			extractAntigravityStepIndices(generation.data)
+			generation.stepIndicesValid = extractAntigravityStepIndices(generation.data)
 		generations = append(generations, generation)
+	}
+	if rows.Err() != nil {
+		return nil
 	}
 	return generations
 }
 
-func loadAntigravityExecutorMetadata(
+func loadAntigravityExecutorMetadata(ctx context.Context,
 	db *sql.DB,
 ) []antigravityExecutorMetadata {
-	rows, err := db.Query("SELECT data FROM executor_metadata ORDER BY idx")
+	rows, err := db.QueryContext(ctx, "SELECT data FROM executor_metadata ORDER BY idx")
 	if err != nil {
 		return nil
 	}
@@ -509,6 +551,9 @@ func loadAntigravityExecutorMetadata(
 		if ok {
 			executors = append(executors, executor)
 		}
+	}
+	if rows.Err() != nil {
+		return nil
 	}
 	sort.SliceStable(executors, func(i, j int) bool {
 		return executors[i].lastStepIndex < executors[j].lastStepIndex
@@ -597,18 +642,29 @@ func generationPlannerStep(
 	steps []antigravityLoadedStep,
 	positions map[int]int,
 ) (int, bool) {
+	// An undecoded planner row still carries the usage so a brain
+	// transcript can claim it by step index. An undecoded row of any other
+	// kind is not chosen: its step_type column cannot show it is the output.
+	plannerPos := -1
 	for _, idx := range generation.stepIndices {
 		position, ok := positions[idx]
 		if !ok {
 			continue
 		}
 		step := steps[position]
-		if step.kind == antigravityStepKindPlannerResponse &&
-			step.decoded {
-			return position, true
+		if step.kind == antigravityStepKindPlannerResponse {
+			if step.decoded {
+				return position, true
+			}
+			if plannerPos < 0 {
+				plannerPos = position
+			}
 		}
 	}
 	if generation.hasStepIndices {
+		if plannerPos >= 0 {
+			return plannerPos, true
+		}
 		return 0, false
 	}
 	position, ok := positions[generation.idx]
@@ -627,18 +683,19 @@ func executorModelForStep(
 }
 
 // appendGenMetadataUsage records a usage event from one gen_metadata
-// payload and, when the step decoded into a message, attaches token
-// counts and the model name to the returned copy. Usage extraction is
-// deliberately independent of message decoding: a step the heuristic
-// cannot render can still be rescued by the CLI trajectory sidecar
-// transcript, and its usage must not be dropped.
+// payload and attaches token counts and the model name to the returned
+// message copy. Usage extraction is deliberately independent of message
+// decoding: a step the heuristic cannot render can still be rescued by
+// the CLI trajectory sidecar or brain transcript, and its usage must not
+// be dropped.
 func (r *antigravityStepLoadResult) appendGenMetadataUsage(
+	stepIdx int,
 	data []byte,
 	msg ParsedMessage,
 	decoded bool,
 	executorModel string,
 ) ParsedMessage {
-	genModel := resolveAntigravityGenerationModel(data, executorModel)
+	genModel, genEffort := resolveAntigravityGenerationModel(data, executorModel)
 	block, okUsage := extractTokenUsage(data)
 	if okUsage {
 		// ModelUsageStats.input_tokens is uncached input,
@@ -655,12 +712,11 @@ func (r *antigravityStepLoadResult) appendGenMetadataUsage(
 			if !msg.Timestamp.IsZero() {
 				occurredAt = msg.Timestamp.Format(time.RFC3339Nano)
 			}
-			msg.ContextTokens = context
-			msg.OutputTokens = block.TotalOutput
-			msg.HasContextTokens = context > 0
-			msg.HasOutputTokens = block.TotalOutput > 0
-
 		}
+		msg.ContextTokens = context
+		msg.OutputTokens = block.TotalOutput
+		msg.HasContextTokens = context > 0
+		msg.HasOutputTokens = block.TotalOutput > 0
 		r.usageEvents = append(r.usageEvents, ParsedUsageEvent{
 			Source:               "generation",
 			Model:                eventModel,
@@ -670,9 +726,13 @@ func (r *antigravityStepLoadResult) appendGenMetadataUsage(
 			ReasoningTokens:      0, // not available in gen_metadata
 			OccurredAt:           occurredAt,
 		})
+		r.usageEventStepIndices = append(r.usageEventStepIndices, stepIdx)
 	}
-	if decoded && genModel != "" {
+	if genModel != "" {
 		msg.Model = genModel
+	}
+	if genEffort != "" {
+		msg.ReasoningEffort = genEffort
 	}
 	return msg
 }
@@ -826,22 +886,25 @@ func tokenBlockFrom(fs []agProtoField) (agTokenBlock, bool) {
 	return block, true
 }
 
-// extractModelName prefers ChatModelMetadata.model_display_name and falls back
-// to ChatModelMetadata.response_model.
+// extractModelName returns the raw model label from gen_metadata, preferring
+// ChatModelMetadata.model_display_name and falling back to response_model.
 func extractModelName(data []byte) string {
-	model, _ := extractAntigravityGenerationModel(data)
-	return model
+	displayName, responseModel := extractAntigravityGenerationModels(data)
+	if displayName != "" {
+		return displayName
+	}
+	return responseModel
 }
 
-func extractAntigravityGenerationModel(data []byte) (string, bool) {
+func extractAntigravityGenerationModels(data []byte) (displayName, responseModel string) {
 	fields, err := agProtoParse(data)
 	if err != nil {
-		return "", false
+		return "", ""
 	}
 	if chatModel, ok := extractAntigravityChatModel(fields); ok {
-		return extractAntigravityChatModelName(chatModel)
+		return extractAntigravityChatModelNames(chatModel)
 	}
-	return extractLegacyAntigravityGenerationModel(fields)
+	return extractLegacyAntigravityGenerationModels(fields)
 }
 
 func extractAntigravityChatModel(
@@ -871,17 +934,15 @@ func extractAntigravityChatModel(
 	return nil, false
 }
 
-func extractAntigravityChatModelName(
+func extractAntigravityChatModelNames(
 	fields []agProtoField,
-) (string, bool) {
-	if model := extractModelNameField(
-		fields, agChatModelMetadataModelDisplayNameField,
-	); model != "" {
-		return model, true
-	}
+) (displayName, responseModel string) {
 	return extractModelNameField(
-		fields, agChatModelMetadataResponseModelField,
-	), false
+			fields, agChatModelMetadataModelDisplayNameField,
+		),
+		extractModelNameField(
+			fields, agChatModelMetadataResponseModelField,
+		)
 }
 
 func extractModelNameField(fields []agProtoField, fieldNumber int) string {
@@ -896,20 +957,18 @@ func extractModelNameField(fields []agProtoField, fieldNumber int) string {
 	return model
 }
 
-// extractLegacyAntigravityGenerationModel preserves the recursive decoder for
+// extractLegacyAntigravityGenerationModels preserves the recursive decoder for
 // older persisted records that do not contain
 // CortexStepGeneratorMetadata.chat_model.
-func extractLegacyAntigravityGenerationModel(
+func extractLegacyAntigravityGenerationModels(
 	fields []agProtoField,
-) (string, bool) {
-	if model := extractModelNameFromFields(
-		fields, agChatModelMetadataModelDisplayNameField,
-	); model != "" {
-		return model, true
-	}
+) (displayName, responseModel string) {
 	return extractModelNameFromFields(
-		fields, agChatModelMetadataResponseModelField,
-	), false
+			fields, agChatModelMetadataModelDisplayNameField,
+		),
+		extractModelNameFromFields(
+			fields, agChatModelMetadataResponseModelField,
+		)
 }
 
 func extractModelNameFromFields(
@@ -935,49 +994,191 @@ func extractModelNameFromFields(
 	return ""
 }
 
+// antigravityEffortLevels maps recognized Antigravity reasoning-effort labels
+// (from parenthesized display names like "(High)" or hyphenated slugs like
+// "-high") to their normalized lowercase reasoning_effort values.
+var antigravityEffortLevels = map[string]string{
+	"minimal":  "minimal",
+	"low":      "low",
+	"medium":   "medium",
+	"high":     "high",
+	"xhigh":    "xhigh",
+	"max":      "max",
+	"thinking": "thinking",
+}
+
 func resolveAntigravityGenerationModel(
 	data []byte, executorModel string,
-) string {
-	generationModel, hasDisplayLabel :=
-		extractAntigravityGenerationModel(data)
-	return resolveAntigravityModelName(
-		generationModel, executorModel, hasDisplayLabel,
-	)
+) (model, effort string) {
+	displayName, responseModel := extractAntigravityGenerationModels(data)
+	return resolveAntigravityModel(displayName, responseModel, executorModel)
 }
 
-// resolveAntigravityModelName reconciles the model reported by downstream LLM
-// RPC generation metadata with the user's intended effort-qualified model from
-// the covering executor range.
+// resolveAntigravityModel normalizes Antigravity generation metadata into a
+// canonical base model slug and a separate reasoning effort value.
 //
-// Antigravity CLI does not record reasoning effort in generation metadata
-// (field 19 response_model), recording only the base model slug or an internal
-// serving canary identifier (e.g. "gemini-3.7-flash-exp-b"). The effort
-// qualification (-low, -medium, -high) is recorded only in the covering
-// ExecutorMetadata. If the generation model matches the executor's base model
-// after stripping known experimental serving variants, the effort-qualified
-// executor model is returned so dashboard usage accounting is not fragmented.
-// If hasDisplayLabel is true or the models do not match, generationModel is
-// preserved unchanged.
-func resolveAntigravityModelName(
-	generationModel, executorModel string, hasDisplayLabel bool,
-) string {
-	if hasDisplayLabel || executorModel == "" {
-		return generationModel
+// Antigravity stores human display labels with parenthesized reasoning levels
+// in ChatModelMetadata.model_display_name (field 21, e.g.
+// "Gemini 4 Neon (High)", "Gemini 4 Neon (Low)", "Gemini 3.5 Flash (High)"),
+// wire or serving identifiers in ChatModelMetadata.response_model (field 19,
+// e.g. "gemini-4-neon", "gemini-3-flash-a", "gemini-3.7-flash-exp-b"), and
+// effort-qualified slugs in ExecutorMetadata (field 28, e.g.
+// "gemini-4-neon-high", "gemini-3.7-flash-high").
+//
+// Storing the base model slug in model and the reasoning level in
+// reasoning_effort keeps all effort levels of one model grouped together in
+// usage reports while preserving the recorded effort alongside the model badge.
+func resolveAntigravityModel(
+	displayName, responseModel, executorModel string,
+) (string, string) {
+	if displayName != "" {
+		return resolveAntigravityDisplayModel(displayName, responseModel, executorModel)
 	}
-	normalizedGeneration := stripAntigravityExperimentalVariant(generationModel)
-	if antigravityBaseModel(executorModel) == normalizedGeneration {
-		return executorModel
+	if responseModel == "" {
+		return "", ""
 	}
-	return generationModel
+	if base, effort, ok := splitAntigravityDisplayEffort(responseModel); ok {
+		return slugifyAntigravityDisplayModel(base, true), effort
+	}
+	if strings.ContainsAny(responseModel, " \t") {
+		model := slugifyAntigravityDisplayModel(responseModel, false)
+		return model, executorEffortForModel(model, executorModel)
+	}
+	respBase, respEffort := splitAntigravitySlugEffort(responseModel)
+	if respEffort != "" {
+		return respBase, respEffort
+	}
+	if executorModel == "" {
+		return responseModel, ""
+	}
+	execBase, execEffort := splitAntigravitySlugEffort(executorModel)
+	normalizedResp := stripAntigravityExperimentalVariant(responseModel)
+	if execBase != "" && execBase == normalizedResp {
+		return execBase, execEffort
+	}
+	return responseModel, ""
 }
 
-func antigravityBaseModel(model string) string {
-	for _, suffix := range []string{"-low", "-medium", "-high"} {
-		if base, ok := strings.CutSuffix(model, suffix); ok {
-			return base
+func resolveAntigravityDisplayModel(
+	displayName, responseModel, executorModel string,
+) (string, string) {
+	base, effort, stripped := splitAntigravityDisplayEffort(displayName)
+	model := slugifyAntigravityDisplayModel(base, stripped)
+	if effort == "" {
+		model, effort = splitAntigravitySlugEffort(model)
+	}
+	if responseModel != "" {
+		respBase, respEffort := splitAntigravitySlugEffort(responseModel)
+		if antigravitySameModelKey(model, respBase) {
+			model = respBase
+			if effort == "" {
+				effort = respEffort
+			}
+		} else if !stripped && antigravitySameModelKey(displayName, respBase) {
+			model = respBase
+			if effort == "" {
+				effort = respEffort
+			}
 		}
 	}
-	return model
+	if effort == "" {
+		effort = executorEffortForModel(model, executorModel)
+	}
+	return model, effort
+}
+
+func splitAntigravityDisplayEffort(s string) (base, effort string, ok bool) {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasSuffix(trimmed, ")") {
+		return s, "", false
+	}
+	open := strings.LastIndex(trimmed, "(")
+	if open <= 0 {
+		return s, "", false
+	}
+	inside := strings.ToLower(strings.TrimSpace(trimmed[open+1 : len(trimmed)-1]))
+	effort, known := antigravityEffortLevels[inside]
+	if !known {
+		return s, "", false
+	}
+	base = strings.TrimSpace(trimmed[:open])
+	if !isPlausibleModelName(base) {
+		return s, "", false
+	}
+	return base, effort, true
+}
+
+func splitAntigravitySlugEffort(model string) (base, effort string) {
+	if strings.ContainsAny(model, " \t") {
+		return model, ""
+	}
+	idx := strings.LastIndex(model, "-")
+	if idx <= 0 {
+		return model, ""
+	}
+	effort, ok := antigravityEffortLevels[strings.ToLower(model[idx+1:])]
+	if !ok {
+		return model, ""
+	}
+	base = model[:idx]
+	if !isPlausibleModelName(base) {
+		return model, ""
+	}
+	return base, effort
+}
+
+func slugifyAntigravityDisplayModel(base string, hadEffort bool) string {
+	fields := strings.Fields(base)
+	if len(fields) == 0 {
+		return base
+	}
+	if len(fields) == 1 && !hadEffort {
+		return base
+	}
+	for _, field := range fields {
+		for _, r := range field {
+			if !isAntigravitySlugRune(r) {
+				return base
+			}
+		}
+	}
+	return strings.ToLower(strings.Join(fields, "-"))
+}
+
+func isAntigravitySlugRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') ||
+		(r >= 'A' && r <= 'Z') ||
+		(r >= '0' && r <= '9') ||
+		r == '.' || r == '-' || r == '_' || r == '/'
+}
+
+func antigravitySameModelKey(a, b string) bool {
+	ka := antigravityCanonicalModelKey(a)
+	return ka != "" && ka == antigravityCanonicalModelKey(b)
+}
+
+func antigravityCanonicalModelKey(s string) string {
+	var sb strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			sb.WriteRune(r)
+		}
+	}
+	return sb.String()
+}
+
+func executorEffortForModel(model, executorModel string) string {
+	if model == "" || executorModel == "" {
+		return ""
+	}
+	execBase, execEffort := splitAntigravitySlugEffort(executorModel)
+	if execEffort == "" {
+		return ""
+	}
+	if antigravitySameModelKey(model, execBase) {
+		return execEffort
+	}
+	return ""
 }
 
 // stripAntigravityExperimentalVariant strips internal backend serving
@@ -1030,7 +1231,8 @@ func isPlausibleModelName(s string) bool {
 //   - role: protobuf field 1 carries CortexStepType when present;
 //     USER_INPUT (14) is user, and PLANNER_RESPONSE (15) plus other
 //     non-user step kinds are assistant.
-//   - content: best-effort human-facing strings found in the
+//   - content: structured user-input text when available, otherwise
+//     best-effort human-facing strings found in the
 //     payload tree. Internal ids, local Antigravity config paths,
 //     model placeholders, and duplicate payload echoes are filtered
 //     out. User-input steps prefer a single prompt-like string.
@@ -1059,7 +1261,16 @@ func decodeAntigravityParsedStep(
 		calls = extractAntigravityToolCalls(step.idx, step.fields)
 	}
 
-	strs, urlOnly := cleanAntigravityStepStrings(step)
+	var typedPrompt string
+	if step.role == RoleUser {
+		typedPrompt = antigravityUserInputText(step.fields)
+	}
+	var strs, urlOnly []string
+	if typedPrompt != "" {
+		strs = []string{typedPrompt}
+	} else {
+		strs, urlOnly = cleanAntigravityStepStrings(step)
+	}
 
 	// A non-user step whose only displayable content is a URL would
 	// otherwise vanish: the URL noise filter drops it and there are no
@@ -1083,11 +1294,34 @@ func decodeAntigravityParsedStep(
 		ContentLength: len(content),
 		Timestamp:     step.timestamp,
 	}
+	msg.antigravityTypedPrompt = typedPrompt != ""
 	if len(calls) > 0 {
 		msg.ToolCalls = calls
 		msg.HasToolUse = true
 	}
 	return msg, true
+}
+
+// antigravityUserInputText returns the typed text of a user-input step
+// from field 19 -> first field 3 -> field 1, trimmed, or "" when absent.
+func antigravityUserInputText(fields []agProtoField) string {
+	input, ok := agProtoFind(fields, 19)
+	if !ok || input.Nested == nil {
+		return ""
+	}
+	item, ok := agProtoFind(input.Nested, 3)
+	if !ok || item.Nested == nil {
+		return ""
+	}
+	field, ok := agProtoFind(item.Nested, 1)
+	if !ok {
+		return ""
+	}
+	text, ok := agProtoString(field)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(text)
 }
 
 // knownAntigravityToolNames is the set of tool names that Antigravity

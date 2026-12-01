@@ -31,6 +31,7 @@ type issue1476WatchProvider struct {
 }
 
 func TestSyncStatsProcessingCompleteTruthTable(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name          string
 		stats         SyncStats
@@ -45,6 +46,7 @@ func TestSyncStatsProcessingCompleteTruthTable(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			assert.Equal(t, tt.wantOK, tt.stats.ProcessingComplete())
 			assert.Equal(t, tt.wantDiscovery, tt.stats.AuthoritativeDiscoveryComplete())
 		})
@@ -100,6 +102,7 @@ type issue1476WatchFactory struct{ provider *issue1476WatchProvider }
 
 func (f issue1476WatchFactory) Definition() parser.AgentDef       { return f.provider.Definition() }
 func (f issue1476WatchFactory) Capabilities() parser.Capabilities { return f.provider.Capabilities() }
+
 func (f issue1476WatchFactory) NewProvider(cfg parser.ProviderConfig) parser.Provider {
 	clone := *f.provider
 	clone.Config = cfg.Clone()
@@ -119,7 +122,7 @@ func newIssue1476WatchEngine(
 		agentDirs[agent] = []string{root}
 		modes[agent] = parser.ProviderMigrationProviderAuthoritative
 	}
-	engine := NewEngine(openTestDB(t), EngineConfig{
+	engine := NewEngine(t.Context(), openTestDB(t), EngineConfig{
 		AgentDirs: agentDirs, Machine: "local", ProviderFactories: factories,
 		ProviderMigrationModes: modes,
 	})
@@ -165,6 +168,7 @@ func issue1476WatchCapabilities() parser.Capabilities {
 }
 
 func TestSyncWatchBatchThenRunDeferredPathExecutesPlannedRoot(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	path := filepath.Join(root, "deferred.jsonl")
 	require.NoError(t, os.WriteFile(path, []byte("{}\n"), 0o600))
@@ -198,7 +202,7 @@ func TestSyncWatchBatchThenRunDeferredPathExecutesPlannedRoot(t *testing.T) {
 	require.Error(t, err)
 	assert.False(t, workCalled,
 		"deferred processing must not run post-sync acknowledgement work")
-	assert.Greater(t, discoverCalls.Load(), int32(0),
+	assert.Positive(t, discoverCalls.Load(),
 		"producer-marked defer-only paths must allow one planned root phase")
 	var retry interface{ WatchRetryBatch() WatchBatch }
 	require.ErrorAs(t, err, &retry)
@@ -211,6 +215,7 @@ func TestSyncWatchBatchThenRunDeferredPathExecutesPlannedRoot(t *testing.T) {
 }
 
 func TestSyncWatchBatchThenRunComposesDeferredPathAndRootFailure(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	path := filepath.Join(root, "deferred.jsonl")
 	rootPath := filepath.Join(root, "root-session.jsonl")
@@ -237,7 +242,7 @@ func TestSyncWatchBatchThenRunComposesDeferredPathAndRootFailure(t *testing.T) {
 		Paths: []string{path}, ReconcileRoots: []string{root}, LostEvents: true,
 	}, nil, nil)
 	require.Error(t, err)
-	assert.ErrorIs(t, err, rootCause)
+	require.ErrorIs(t, err, rootCause)
 	var retry interface{ WatchRetryBatch() WatchBatch }
 	require.ErrorAs(t, err, &retry)
 	assert.Equal(t, WatchBatch{
@@ -246,6 +251,7 @@ func TestSyncWatchBatchThenRunComposesDeferredPathAndRootFailure(t *testing.T) {
 }
 
 func TestSyncWatchBatchThenRunMixedDeferredErrorsSuppressRoots(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	path := filepath.Join(root, "deferred.jsonl")
 	require.NoError(t, os.WriteFile(path, []byte("{}\n"), 0o600))
@@ -270,7 +276,7 @@ func TestSyncWatchBatchThenRunMixedDeferredErrorsSuppressRoots(t *testing.T) {
 		Paths: []string{path}, ReconcileRoots: []string{root},
 	}, nil, nil)
 	require.Error(t, err)
-	assert.ErrorIs(t, err, classificationCause)
+	require.ErrorIs(t, err, classificationCause)
 	var deferOnly interface{ ReconciliationRetryDeferOnly() bool }
 	require.ErrorAs(t, err, &deferOnly)
 	assert.False(t, deferOnly.ReconciliationRetryDeferOnly())
@@ -281,6 +287,7 @@ func TestSyncWatchBatchThenRunMixedDeferredErrorsSuppressRoots(t *testing.T) {
 }
 
 func TestSyncWatchBatchThenRunDeferredCancellationSuppressesRoots(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	path := filepath.Join(root, "deferred.jsonl")
 	require.NoError(t, os.WriteFile(path, []byte("{}\n"), 0o600))
@@ -303,7 +310,7 @@ func TestSyncWatchBatchThenRunDeferredCancellationSuppressesRoots(t *testing.T) 
 		Paths: []string{path}, ReconcileRoots: []string{root},
 	}, nil, nil)
 	require.Error(t, err)
-	assert.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, context.Canceled)
 	var deferOnly interface{ ReconciliationRetryDeferOnly() bool }
 	require.ErrorAs(t, err, &deferOnly)
 	assert.False(t, deferOnly.ReconciliationRetryDeferOnly())
@@ -314,6 +321,7 @@ func TestSyncWatchBatchThenRunDeferredCancellationSuppressesRoots(t *testing.T) 
 }
 
 func TestSyncWatchBatchThenRunDeferredHardFailureSuppressesRoots(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	path := filepath.Join(root, "deferred.jsonl")
 	require.NoError(t, os.WriteFile(path, []byte("{}\n"), 0o600))
@@ -363,11 +371,12 @@ func TestIssue1476SourceProofWithheldCoversDeferredAndHardFailures(t *testing.T)
 			assert.True(t, tc.job.sourceProofWithheld(tc.hard))
 		})
 	}
-	assert.False(t, (processResult{}).sourceProofWithheld(false))
+	assert.False(t, (&processResult{}).sourceProofWithheld(false))
 	t.Log("proof gate: hard failure, deferred count, retry session IDs, and legacy retry all withhold")
 }
 
 func TestIssue1476DeferredRetryPathsRemainBounded(t *testing.T) {
+	t.Parallel()
 	stats := SyncStats{}
 	for i := range reconciliationRetryPathLimit + 1 {
 		stats.recordDeferred(strings.Repeat("x", 16) + strconv.Itoa(i))
@@ -382,6 +391,7 @@ func TestIssue1476DeferredRetryPathsRemainBounded(t *testing.T) {
 }
 
 func TestIssue1476OverflowRetryBatchReachesWatcherBackoff(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name        string
 		sourceCount int
@@ -394,6 +404,7 @@ func TestIssue1476OverflowRetryBatchReachesWatcherBackoff(t *testing.T) {
 		{name: "bytes", sourceCount: 1, pathLength: reconciliationRetryPathByteLimit + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			database := openTestDB(t)
 			root := t.TempDir()
 			const agent parser.AgentType = parser.AgentCodex
@@ -424,7 +435,7 @@ func TestIssue1476OverflowRetryBatchReachesWatcherBackoff(t *testing.T) {
 				}},
 				sources: sources, parseOutcomes: outcomes,
 			}
-			engine := NewEngine(database, EngineConfig{
+			engine := NewEngine(t.Context(), database, EngineConfig{
 				AgentDirs: map[parser.AgentType][]string{agent: {root}}, Machine: "local",
 				ProviderFactories: []parser.ProviderFactory{manyStreamingFactory{provider}},
 				ProviderMigrationModes: map[parser.AgentType]parser.ProviderMigrationMode{
@@ -477,6 +488,7 @@ func TestIssue1476OverflowRetryBatchReachesWatcherBackoff(t *testing.T) {
 }
 
 func TestIssue1476ChangedPathRetryBatchRetainsDeferredPath(t *testing.T) {
+	t.Parallel()
 	const agent parser.AgentType = parser.AgentCodex
 	_, engine, _, _, path := newChangedPathOutcomeEngine(
 		t, agent, func(path string) parser.ParseOutcome {
@@ -510,6 +522,7 @@ func TestIssue1476ChangedPathRetryBatchRetainsDeferredPath(t *testing.T) {
 }
 
 func TestIssue1476WatchBatchKeepsExactDeferredPath(t *testing.T) {
+	t.Parallel()
 	deferredPath := `C:\sessions\forked-child.jsonl`
 	cause := &incompleteReconciliationError{
 		failures: 1, deferred: 1,
@@ -519,13 +532,14 @@ func TestIssue1476WatchBatchKeepsExactDeferredPath(t *testing.T) {
 		cause, []string{`C:\sessions\changed.jsonl`}, []string{`C:\sessions`}, false, false,
 	)
 	var retry interface{ WatchRetryBatch() WatchBatch }
-	require.True(t, errors.As(err, &retry))
+	require.ErrorAs(t, err, &retry)
 	assert.Equal(t, []string{deferredPath}, retry.WatchRetryBatch().Paths)
 	assert.Equal(t, []string{`C:\sessions\hard-failure`}, retry.WatchRetryBatch().ReconcileRoots)
 	t.Logf("exact retry scope: retained path %q", deferredPath)
 }
 
 func TestIssue1476FullOriginKeepsTypedRetryScope(t *testing.T) {
+	t.Parallel()
 	deferredPath := `C:\\sessions\\forked-child.jsonl`
 	cause := &incompleteReconciliationError{
 		failures: 1, deferred: 1,

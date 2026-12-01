@@ -2,7 +2,9 @@ package parser
 
 import (
 	"database/sql"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.kenn.io/agentsview/internal/money"
+	"go.kenn.io/agentsview/internal/parsertest/hermesfixture"
 )
 
 // newHermesTestProvider builds a concrete hermesProvider for the given roots so
@@ -48,7 +51,7 @@ func parseHermesTestArchive(
 	t *testing.T, root, project, machine string,
 ) ([]ParseResult, error) {
 	t.Helper()
-	return newHermesTestProvider(t).parseArchive(root, project, machine)
+	return newHermesTestProvider(t).parseArchive(t.Context(), root, project, machine)
 }
 
 // discoverHermesTestSessions discovers Hermes sources under root through the
@@ -56,7 +59,13 @@ func parseHermesTestArchive(
 // DiscoverHermesSessions entrypoint.
 func discoverHermesTestSessions(t *testing.T, root string) []DiscoveredFile {
 	t.Helper()
-	return discoverHermesSessions(root)
+	sources, err := newHermesTestProvider(t, root).Discover(t.Context())
+	require.NoError(t, err)
+	var files []DiscoveredFile
+	for _, source := range sources {
+		files = append(files, DiscoveredFile{Path: source.DisplayPath, Agent: source.Provider})
+	}
+	return files
 }
 
 // findHermesTestSourceFile resolves a Hermes session ID to a transcript path
@@ -105,7 +114,7 @@ func createHermesStateDB(t *testing.T, root string) {
 	// cleanup. Tests delete state.db mid-run to exercise deletion handling, and
 	// Windows refuses to remove a file still held open by this process.
 	defer func() { _ = db.Close() }()
-	_, err = db.Exec(`
+	_, err = db.ExecContext(t.Context(), `
 		CREATE TABLE sessions (
 			id TEXT PRIMARY KEY,
 			source TEXT NOT NULL,
@@ -169,6 +178,308 @@ func createHermesStateDB(t *testing.T, root string) {
 		);
 	`)
 	require.NoError(t, err)
+}
+
+// hermesTestSessionRow and hermesTestMessageRow describe one row each for a
+// standalone state.db fixture built by createHermesTestStateDB. Proof rows
+// for the open-session EndedAt back-fill need session and message shapes
+// (a NULL ended_at, out-of-order inserts, dozens of sessions) that the
+// shared createHermesStateDB fixture cannot represent without changing the
+// "child" session's asserted shape, so those rows build their own archive
+// through this helper instead.
+type hermesTestSessionRow struct {
+	id              string
+	parentSessionID string
+	startedAt       float64
+	endedAt         float64
+}
+
+type hermesTestMessageRow struct {
+	sessionID string
+	role      string
+	content   string
+	timestamp float64
+}
+
+func createHermesTestStateDB(
+	t *testing.T, root string,
+	sessions []hermesTestSessionRow, messages []hermesTestMessageRow,
+) {
+	t.Helper()
+
+	db, err := sql.Open("sqlite3", filepath.Join(root, "state.db"))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	_, err = db.ExecContext(t.Context(), `
+		CREATE TABLE sessions (
+			id TEXT PRIMARY KEY,
+			source TEXT NOT NULL,
+			user_id TEXT,
+			model TEXT,
+			model_config TEXT,
+			system_prompt TEXT,
+			parent_session_id TEXT,
+			started_at REAL NOT NULL,
+			ended_at REAL,
+			end_reason TEXT,
+			message_count INTEGER DEFAULT 0,
+			tool_call_count INTEGER DEFAULT 0,
+			input_tokens INTEGER DEFAULT 0,
+			output_tokens INTEGER DEFAULT 0,
+			cache_read_tokens INTEGER DEFAULT 0,
+			cache_write_tokens INTEGER DEFAULT 0,
+			reasoning_tokens INTEGER DEFAULT 0,
+			billing_provider TEXT,
+			billing_base_url TEXT,
+			billing_mode TEXT,
+			estimated_cost_usd REAL,
+			actual_cost_usd REAL,
+			cost_status TEXT,
+			cost_source TEXT,
+			pricing_version TEXT,
+			title TEXT,
+			api_call_count INTEGER DEFAULT 0
+		);
+		CREATE TABLE messages (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			session_id TEXT NOT NULL,
+			role TEXT NOT NULL,
+			content TEXT,
+			tool_call_id TEXT,
+			tool_calls TEXT,
+			tool_name TEXT,
+			timestamp REAL NOT NULL,
+			token_count INTEGER,
+			finish_reason TEXT,
+			reasoning TEXT,
+			reasoning_content TEXT,
+			reasoning_details TEXT,
+			codex_reasoning_items TEXT,
+			codex_message_items TEXT
+		);
+	`)
+	require.NoError(t, err)
+	for _, s := range sessions {
+		var parent any
+		if s.parentSessionID != "" {
+			parent = s.parentSessionID
+		}
+		_, err = db.ExecContext(t.Context(), `
+			INSERT INTO sessions (
+				id, source, model, parent_session_id, started_at, ended_at,
+				message_count, input_tokens, output_tokens, cache_read_tokens,
+				cache_write_tokens, reasoning_tokens, estimated_cost_usd,
+				cost_status, cost_source, title, api_call_count
+			) VALUES (?, 'cli', 'gpt-5.4', ?, ?, NULLIF(?, 0), 0, 0, 0, 0, 0, 0, 0, 'estimated', 'hermes', ?, 0)`,
+			s.id, parent, s.startedAt, s.endedAt, s.id,
+		)
+		require.NoError(t, err)
+	}
+	for _, m := range messages {
+		_, err = db.ExecContext(t.Context(), `
+			INSERT INTO messages (session_id, role, content, timestamp)
+			VALUES (?, ?, ?, ?)`,
+			m.sessionID, m.role, m.content, m.timestamp,
+		)
+		require.NoError(t, err)
+	}
+}
+
+// TestParseHermesArchiveOpenStateSessionEndsAtLatestMessage is proof row 1
+// (reproduction) and row 6b (P6 preservation, continuation stamps). Fixture
+// values come from fixtures/agentsview-1675-reported-output.md: started_at
+// 2026-09-08T14:39:23Z, ended_at NULL, message rows after it. The three
+// "open1" message rows are inserted out of chronological order to prove the
+// newest-is-last guarantee comes from readHermesStateMessages' own
+// ORDER BY timestamp ASC, not from insertion order.
+func TestParseHermesArchiveOpenStateSessionEndsAtLatestMessage(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "sessions"), 0o755))
+	createHermesTestStateDB(t, root,
+		[]hermesTestSessionRow{
+			{id: "open1", startedAt: 1788878363.0},
+			{id: "open1-cont", parentSessionID: "open1", startedAt: 1788878363.0},
+		},
+		[]hermesTestMessageRow{
+			{sessionID: "open1", role: "user", content: "third message, newest", timestamp: 1788886800.0},
+			{sessionID: "open1", role: "user", content: "first message", timestamp: 1788879600.0},
+			{sessionID: "open1", role: "assistant", content: "second message", timestamp: 1788883200.0},
+			{sessionID: "open1-cont", role: "user", content: "continuation message", timestamp: 1788879600.0},
+		},
+	)
+
+	results, err := parseHermesTestArchive(t, root, "", "local")
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+
+	var open, cont *ParseResult
+	for i := range results {
+		switch results[i].Session.ID {
+		case "hermes:open1":
+			open = &results[i]
+		case "hermes:open1-cont":
+			cont = &results[i]
+		}
+	}
+	require.NotNil(t, open)
+	require.NotNil(t, cont)
+
+	startedAt := time.Date(2026, 9, 8, 14, 39, 23, 0, time.UTC)
+	newest := time.Date(2026, 9, 8, 17, 0, 0, 0, time.UTC)
+	assert.Equal(t, startedAt, open.Session.StartedAt)
+	// Base symptom: EndedAt.IsZero() is true, so the archive publishes a NULL
+	// ended_at and every last-activity reader falls back to started_at. Head:
+	// EndedAt equals the newest message time.
+	require.False(t, open.Session.EndedAt.IsZero(),
+		"want EndedAt back-filled from the newest message, got the zero time (base symptom)")
+	assert.Equal(t, newest, open.Session.EndedAt)
+	assert.True(t, open.Session.EndedAt.After(open.Session.StartedAt))
+
+	// Row 6b: a continuation session gets the same back-fill without losing
+	// the lineage stamps applyHermesStateMetadata assigns before the new
+	// branch runs.
+	assert.Equal(t, "hermes:open1", cont.Session.ParentSessionID)
+	assert.Equal(t, RelContinuation, cont.Session.RelationshipType)
+	assert.Equal(t, "hermes-state-db", cont.Session.SourceVersion)
+	assert.False(t, cont.Session.EndedAt.IsZero())
+}
+
+func TestParseHermesArchiveReconcilesTranscriptAndStateEndedAt(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		messageTime float64
+		endedAt     float64
+		wantEndedAt string
+	}{
+		{"open session with newer transcript", 1778749200, 0, "2026-05-14T12:00:00Z"},
+		{"open session with newer state message", 1778763600, 0, "2026-05-14T13:00:00Z"},
+		{"closed session with newer transcript", 1778749200, 1778753400, "2026-05-14T12:00:00Z"},
+		{"closed session with newer state message", 1778763600, 1778760600, "2026-05-14T13:00:00Z"},
+		{"closed session with newer recorded end", 1778763600, 1778767200, "2026-05-14T14:00:00Z"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			sessionsDir := filepath.Join(root, "sessions")
+			require.NoError(t, os.MkdirAll(sessionsDir, 0o755))
+			createHermesTestStateDB(t, root,
+				[]hermesTestSessionRow{{id: "trans1", startedAt: 1778745600.0, endedAt: tt.endedAt}},
+				[]hermesTestMessageRow{
+					{sessionID: "trans1", role: "user", content: "state db message", timestamp: tt.messageTime},
+				},
+			)
+			require.NoError(t, os.WriteFile(
+				filepath.Join(sessionsDir, "session_trans1.json"),
+				[]byte(`{
+			"platform":"discord",
+			"session_start":"2026-05-14T10:00:00Z",
+			"last_updated":"2026-05-14T12:00:00Z",
+			"messages":[
+				{"role":"user","content":"hello from transcript","timestamp":"2026-05-14T10:01:00Z"},
+				{"role":"assistant","content":"reply from transcript, newest","timestamp":"2026-05-14T11:00:00Z"}
+			]
+		}`),
+				0o644,
+			))
+
+			results, err := parseHermesTestArchive(t, root, "", "local")
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+
+			res := results[0]
+			assert.Equal(t, "hermes:trans1", res.Session.ID)
+			assert.Equal(t, "hermes-state-db", res.Session.SourceVersion)
+			require.Len(t, res.Messages, 2)
+			assert.Equal(t, "hello from transcript", res.Messages[0].Content)
+			assert.Equal(t, tt.wantEndedAt, res.Session.EndedAt.Format(time.RFC3339Nano))
+		})
+	}
+}
+
+// TestHermesParseStateMemberMatchesContainerPathForOpenSession is proof row
+// 7 (parity): the member parse path (parseStateMember, used by streaming
+// discovery) must back-fill EndedAt the same way the container path
+// (parseArchive) does for the same open session. The two message rows are
+// inserted newest-first (rowid order would otherwise put "newest" last, the
+// same order as chronological order, and silently pass even without the
+// ORDER BY): readHermesStateMessagesForSession's own
+// ORDER BY timestamp ASC, id ASC (internal/parser/hermes.go:774) is what
+// must put "newest" last, not insertion order, so the member path's
+// last-element read is genuinely gated the same way row 1 gates the
+// container path's readHermesStateMessages ordering.
+func TestHermesParseStateMemberMatchesContainerPathForOpenSession(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "sessions"), 0o755))
+	createHermesTestStateDB(t, root,
+		[]hermesTestSessionRow{{id: "open-member", startedAt: 1788878363.0}},
+		[]hermesTestMessageRow{
+			{sessionID: "open-member", role: "assistant", content: "newest", timestamp: 1788883200.0},
+			{sessionID: "open-member", role: "user", content: "first", timestamp: 1788879600.0},
+		},
+	)
+	stateDB := filepath.Join(root, "state.db")
+
+	containerResults, err := parseHermesTestArchive(t, root, "", "local")
+	require.NoError(t, err)
+	require.Len(t, containerResults, 1)
+	container := containerResults[0]
+	require.False(t, container.Session.EndedAt.IsZero())
+
+	provider := newHermesTestProvider(t, root)
+	outcome, err := provider.parseStateMember(
+		t.Context(),
+		hermesSource{
+			Root:      root,
+			Path:      VirtualSourcePath(stateDB, "open-member"),
+			StateDB:   stateDB,
+			SessionID: "open-member",
+		},
+		"", "local", SourceFingerprint{},
+	)
+	require.NoError(t, err)
+	require.Len(t, outcome.Results, 1)
+	member := outcome.Results[0].Result
+
+	assert.False(t, member.Session.EndedAt.IsZero())
+	assert.True(t, container.Session.EndedAt.Equal(member.Session.EndedAt))
+}
+
+// TestParseHermesArchiveBackfillsEndedAtAcrossManyOpenSessions is proof row
+// 8 (cardinality, P4): 25 open sessions, each with its own distinct newest
+// message time, all parsed in one archive pass. It is the behavioral half
+// of row 8; the supporting signature-fact half (no added conn.Query,
+// QueryRow or Exec) is a git diff read, recorded in the proof report.
+func TestParseHermesArchiveBackfillsEndedAtAcrossManyOpenSessions(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "sessions"), 0o755))
+
+	const n = 25
+	const baseStart = 1788878363.0 // 2026-09-08T14:39:23Z
+	var sessions []hermesTestSessionRow
+	var messages []hermesTestMessageRow
+	wantNewest := make(map[string]time.Time, n)
+	for i := range n {
+		id := fmt.Sprintf("open-%02d", i)
+		sessions = append(sessions, hermesTestSessionRow{id: id, startedAt: baseStart})
+		newestUnix := baseStart + float64(i+1)*3600
+		messages = append(messages,
+			hermesTestMessageRow{sessionID: id, role: "user", content: "first", timestamp: baseStart + 60},
+			hermesTestMessageRow{sessionID: id, role: "assistant", content: "newest", timestamp: newestUnix},
+		)
+		wantNewest[id] = hermesUnixTime(newestUnix)
+	}
+	createHermesTestStateDB(t, root, sessions, messages)
+
+	results, err := parseHermesTestArchive(t, root, "", "local")
+	require.NoError(t, err)
+	require.Len(t, results, n)
+
+	for _, res := range results {
+		rawID := strings.TrimPrefix(res.Session.ID, "hermes:")
+		want, ok := wantNewest[rawID]
+		require.True(t, ok, "unexpected session id %s", res.Session.ID)
+		assert.False(t, res.Session.EndedAt.IsZero())
+		assert.Equal(t, want, res.Session.EndedAt)
+	}
 }
 
 func TestParseHermesArchive_StateDBMetadataUsageAndTranscriptChoice(
@@ -261,7 +572,7 @@ func TestWriteHermesSessionJSONL_UsesMatchingProfileStateDB(t *testing.T) {
 	defaultDB, err := sql.Open("sqlite3", filepath.Join(defaultRoot, "state.db"))
 	require.NoError(t, err)
 	defer func() { _ = defaultDB.Close() }()
-	_, err = defaultDB.Exec(`
+	_, err = defaultDB.ExecContext(t.Context(), `
 		DELETE FROM messages;
 		DELETE FROM sessions;
 		INSERT INTO sessions (
@@ -286,7 +597,7 @@ func TestWriteHermesSessionJSONL_UsesMatchingProfileStateDB(t *testing.T) {
 	profileDB, err := sql.Open("sqlite3", filepath.Join(profileRoot, "state.db"))
 	require.NoError(t, err)
 	defer func() { _ = profileDB.Close() }()
-	_, err = profileDB.Exec(`
+	_, err = profileDB.ExecContext(t.Context(), `
 		INSERT INTO sessions (
 			id, source, model, started_at, ended_at, message_count, title
 		) VALUES (
@@ -302,7 +613,7 @@ func TestWriteHermesSessionJSONL_UsesMatchingProfileStateDB(t *testing.T) {
 	require.NoError(t, err)
 
 	var buf strings.Builder
-	require.NoError(t, WriteHermesSessionJSONL(
+	require.NoError(t, WriteHermesSessionJSONL(t.Context(),
 		&buf,
 		filepath.Join(profileRoot, "state.db"),
 		[]string{defaultSessions, profileSessions},
@@ -317,7 +628,7 @@ func TestWriteHermesSessionJSONL_UsesMatchingProfileStateDB(t *testing.T) {
 	assert.NotContains(t, out, "sibling message")
 
 	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
-		assert.JSONEq(t, line, line)
+		assert.True(t, jsontext.Value(line).IsValid(), "emitted line must be valid JSON")
 	}
 }
 
@@ -337,7 +648,7 @@ func TestWriteHermesSessionJSONL_TranscriptSourceCopiesFile(t *testing.T) {
 	))
 
 	var buf strings.Builder
-	require.NoError(t, WriteHermesSessionJSONL(
+	require.NoError(t, WriteHermesSessionJSONL(t.Context(),
 		&buf, filepath.Join(root, "state.db"), []string{sessionsDir}, "child",
 	))
 	assert.Equal(t, body, buf.String())
@@ -355,7 +666,7 @@ func TestWriteHermesSessionJSONL_FallsBackWhenStoredStateDBMissesSession(t *test
 	createHermesStateDB(t, profileRoot)
 
 	var buf strings.Builder
-	require.NoError(t, WriteHermesSessionJSONL(
+	require.NoError(t, WriteHermesSessionJSONL(t.Context(),
 		&buf,
 		filepath.Join(defaultRoot, "state.db"),
 		[]string{defaultSessions, profileSessions},
@@ -374,7 +685,7 @@ func TestWriteHermesSessionJSONL_FallsBackToStateMemberWhenStoredSourceMissing(
 	createHermesStateDB(t, fallbackRoot)
 
 	var buf strings.Builder
-	require.NoError(t, WriteHermesSessionJSONL(
+	require.NoError(t, WriteHermesSessionJSONL(t.Context(),
 		&buf,
 		VirtualSourcePath(filepath.Join(missingRoot, "state.db"), "child"),
 		[]string{fallbackSessions},
@@ -406,7 +717,7 @@ func TestWriteHermesSessionJSONL_PreservesHashInTranscriptPath(t *testing.T) {
 	))
 
 	var buf strings.Builder
-	require.NoError(t, WriteHermesSessionJSONL(
+	require.NoError(t, WriteHermesSessionJSONL(t.Context(),
 		&buf,
 		VirtualSourcePath(filepath.Join(t.TempDir(), "state.db"), "child"),
 		[]string{sessionsDir},
@@ -425,9 +736,9 @@ func TestWriteHermesSessionJSONL_FallsBackToTranscriptWhenStateDBMissesSessionIn
 	conn, err := sql.Open("sqlite3", dbPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	_, err = conn.Exec(`DELETE FROM messages WHERE session_id = 'child'`)
+	_, err = conn.ExecContext(t.Context(), `DELETE FROM messages WHERE session_id = 'child'`)
 	require.NoError(t, err)
-	_, err = conn.Exec(`DELETE FROM sessions WHERE id = 'child'`)
+	_, err = conn.ExecContext(t.Context(), `DELETE FROM sessions WHERE id = 'child'`)
 	require.NoError(t, err)
 
 	body := strings.Join([]string{
@@ -442,7 +753,7 @@ func TestWriteHermesSessionJSONL_FallsBackToTranscriptWhenStateDBMissesSessionIn
 	))
 
 	var buf strings.Builder
-	require.NoError(t, WriteHermesSessionJSONL(
+	require.NoError(t, WriteHermesSessionJSONL(t.Context(),
 		&buf,
 		dbPath,
 		[]string{sessionsDir},
@@ -472,7 +783,7 @@ func TestWriteHermesSessionJSONL_FallsBackWhenStoredStateDBUnreadable(t *testing
 	))
 
 	var buf strings.Builder
-	require.NoError(t, WriteHermesSessionJSONL(
+	require.NoError(t, WriteHermesSessionJSONL(t.Context(),
 		&buf,
 		filepath.Join(root, "state.db"),
 		[]string{sessionsDir},
@@ -525,7 +836,7 @@ func TestWriteHermesSessionJSONL_PrioritizesAdjacentTranscriptBeforeRoots(t *tes
 			createHermesStateDB(t, otherRoot)
 
 			var buf strings.Builder
-			require.NoError(t, WriteHermesSessionJSONL(
+			require.NoError(t, WriteHermesSessionJSONL(t.Context(),
 				&buf,
 				filepath.Join(storedRoot, "state.db"),
 				[]string{otherSessions, storedSessions},
@@ -554,7 +865,7 @@ func TestWriteHermesSessionJSONL_PrefersTranscriptWhenQualityWins(t *testing.T) 
 	))
 
 	var buf strings.Builder
-	require.NoError(t, WriteHermesSessionJSONL(
+	require.NoError(t, WriteHermesSessionJSONL(t.Context(),
 		&buf,
 		filepath.Join(root, "state.db"),
 		[]string{sessionsDir},
@@ -617,6 +928,47 @@ func TestParseHermesArchiveIncludesTranscriptsMissingFromStateDB(
 	assert.Contains(t, ids, "hermes:extra")
 }
 
+func TestHermesCronTranscriptProjects(t *testing.T) {
+	for _, format := range []string{"json", "jsonl"} {
+		for _, tc := range []struct {
+			id, source, project, group string
+			keepStored                 bool
+		}{
+			{"cron_job-1_20261007_120000", "cron", "hermes-cron", "job-1", false},
+			{"child", "cron", "hermes-cron", "", true},
+			{"cron_job-1_20261007_120000", "cli", "hermes-cli", "", false},
+		} {
+			t.Run(format+"/"+tc.id+"/"+tc.source, func(t *testing.T) {
+				name := "session_" + tc.id + ".json"
+				body := fmt.Sprintf(`{"platform":%q,"messages":[{"role":"user","content":"hello"}]}`, tc.source)
+				if format == "jsonl" {
+					name = tc.id + ".jsonl"
+					body = fmt.Sprintf("{\"role\":\"session_meta\",\"platform\":%q}\n{\"role\":\"user\",\"content\":\"hello\"}\n", tc.source)
+				}
+				path := createTestFile(t, name, body)
+				sess, _, err := parseHermesTestSession(t, path, "", "local")
+				require.NoError(t, err)
+				require.NotNil(t, sess)
+				assert.Equal(t, tc.project, sess.Project)
+				assert.Equal(t, tc.group, sess.GroupKey)
+				assert.Equal(t, tc.keepStored, sess.KeepStoredGroupKey)
+				assert.Empty(t, sess.ParentSessionID)
+			})
+		}
+	}
+}
+
+// TestBuildHermesStateResultKeepsUsageOnlySessions is proof row 3's P2 half:
+// a usage-only session (messages nil, usage events present) has no message
+// rows at all, so there is nothing to back-fill from and EndedAt stays the
+// zero time. It does not exercise P5: ok is true here because the usage
+// event alone satisfies buildHermesStateResult's "has something to publish"
+// check. TestBuildHermesStateResultReturnsFalseWhenNoMessagesAndNoUsage
+// below is proof row 3's P5 half. This test is not P7's proof: stateMessages
+// is nil here, so the new branch's len(stateMessages) > 0 guard never lets
+// it run, and this test cannot tell a passing branch from no branch at all.
+// TestBuildHermesStateResultKeepsUsageEventPinnedToStartedAtWhenEndedAtBackfills
+// below, where the branch genuinely fires, is P7's proof.
 func TestBuildHermesStateResultKeepsUsageOnlySessions(t *testing.T) {
 	res, ok := buildHermesStateResult(
 		hermesStateSession{
@@ -633,6 +985,123 @@ func TestBuildHermesStateResultKeepsUsageOnlySessions(t *testing.T) {
 	assert.Empty(t, res.Messages)
 	require.Len(t, res.UsageEvents, 1)
 	assert.Equal(t, 10, res.UsageEvents[0].InputTokens)
+	assert.True(t, res.Session.EndedAt.IsZero())
+}
+
+// TestBuildHermesStateResultReturnsFalseWhenNoMessagesAndNoUsage is proof
+// row 3's P5 half: internal/parser/hermes.go:946-948 returns ok == false
+// only when there are no converted messages AND no usage events. This
+// session has no model (hermesSummaryUsageEvents' own model == "" guard returns
+// nil) and no state messages, so both halves of the early return's
+// condition are hit at once, unlike the usage-only case above.
+func TestBuildHermesStateResultReturnsFalseWhenNoMessagesAndNoUsage(t *testing.T) {
+	res, ok := buildHermesStateResult(
+		hermesStateSession{
+			id:        "empty",
+			source:    "cli",
+			startedAt: time.Date(2026, 5, 14, 12, 0, 0, 0, time.UTC),
+		},
+		nil, t.TempDir(), "state.db", "", "local",
+	)
+	require.False(t, ok)
+	assert.Equal(t, ParseResult{}, res)
+}
+
+func TestBuildHermesStateResultReconcilesRecordedEndedAt(t *testing.T) {
+	t.Run("ended_at later than every message", func(t *testing.T) {
+		res, ok := buildHermesStateResult(
+			hermesStateSession{
+				id:        "closed-later",
+				startedAt: time.Date(2026, 5, 14, 12, 0, 0, 0, time.UTC),
+				endedAt:   time.Date(2026, 5, 14, 13, 0, 0, 0, time.UTC),
+			},
+			[]hermesStateMessage{
+				{role: "user", content: "hi", timestamp: time.Date(2026, 5, 14, 12, 30, 0, 0, time.UTC)},
+			},
+			t.TempDir(), "state.db", "", "local",
+		)
+		require.True(t, ok)
+		assert.Equal(t, time.Date(2026, 5, 14, 13, 0, 0, 0, time.UTC), res.Session.EndedAt)
+	})
+
+	t.Run("ended_at earlier than the newest message", func(t *testing.T) {
+		res, ok := buildHermesStateResult(
+			hermesStateSession{
+				id:        "closed-earlier",
+				startedAt: time.Date(2026, 5, 14, 12, 0, 0, 0, time.UTC),
+				endedAt:   time.Date(2026, 5, 14, 12, 10, 0, 0, time.UTC),
+			},
+			[]hermesStateMessage{
+				{role: "user", content: "hi", timestamp: time.Date(2026, 5, 14, 12, 30, 0, 0, time.UTC)},
+			},
+			t.TempDir(), "state.db", "", "local",
+		)
+		require.True(t, ok)
+		assert.Equal(t, time.Date(2026, 5, 14, 12, 30, 0, 0, time.UTC), res.Session.EndedAt)
+	})
+}
+
+// TestBuildHermesStateResultKeepsEndedAtZeroWhenMessageTimestampsAreNonPositive
+// is proof row 4 (P2): every message timestamp came from a raw value
+// hermesUnixTime maps to the zero time (0 or negative), so there is no
+// usable timestamp to back-fill from and EndedAt stays zero rather than
+// becoming a spurious 1970-ish date.
+func TestBuildHermesStateResultKeepsEndedAtZeroWhenMessageTimestampsAreNonPositive(t *testing.T) {
+	res, ok := buildHermesStateResult(
+		hermesStateSession{
+			id:        "raw-nonpositive",
+			startedAt: time.Date(2026, 5, 14, 12, 0, 0, 0, time.UTC),
+		},
+		[]hermesStateMessage{
+			{role: "user", content: "a", timestamp: hermesUnixTime(0)},
+			{role: "assistant", content: "b", timestamp: hermesUnixTime(-5)},
+		},
+		t.TempDir(), "state.db", "", "local",
+	)
+	require.True(t, ok)
+	assert.True(t, res.Session.EndedAt.IsZero())
+}
+
+// TestBuildHermesStateResultKeepsEndedAtZeroWhenNewestMessagePrecedesStartedAt
+// is proof row 5 (P2): EndedAt stays zero whenever no message timestamp is
+// strictly after StartedAt, so writing one would sort the session lower
+// than it sits today through cursorActivityExpr. The second subtest is the
+// equality boundary "strictly" actually depends on: a newest message whose
+// timestamp equals StartedAt exactly, where After is false (equal is not
+// after) and EndedAt correctly stays zero, using a whole-second timestamp
+// so the float64 round trip is exact.
+func TestBuildHermesStateResultKeepsEndedAtZeroWhenNewestMessagePrecedesStartedAt(t *testing.T) {
+	t.Run("newest message strictly before started_at", func(t *testing.T) {
+		res, ok := buildHermesStateResult(
+			hermesStateSession{
+				id:        "precedes-start",
+				startedAt: time.Date(2026, 5, 14, 12, 0, 0, 0, time.UTC),
+			},
+			[]hermesStateMessage{
+				{role: "user", content: "a", timestamp: time.Date(2026, 5, 14, 11, 0, 0, 0, time.UTC)},
+				{role: "assistant", content: "b", timestamp: time.Date(2026, 5, 14, 11, 30, 0, 0, time.UTC)},
+			},
+			t.TempDir(), "state.db", "", "local",
+		)
+		require.True(t, ok)
+		assert.True(t, res.Session.EndedAt.IsZero())
+	})
+
+	t.Run("newest message equals started_at exactly", func(t *testing.T) {
+		startedAt := time.Date(2026, 5, 14, 12, 0, 0, 0, time.UTC)
+		res, ok := buildHermesStateResult(
+			hermesStateSession{
+				id:        "equals-start",
+				startedAt: startedAt,
+			},
+			[]hermesStateMessage{
+				{role: "user", content: "a", timestamp: startedAt},
+			},
+			t.TempDir(), "state.db", "", "local",
+		)
+		require.True(t, ok)
+		assert.True(t, res.Session.EndedAt.IsZero())
+	})
 }
 
 func TestBuildHermesStateResultPopulatesSessionAggregateTokens(t *testing.T) {
@@ -657,12 +1126,12 @@ func TestBuildHermesStateResultPopulatesSessionAggregateTokens(t *testing.T) {
 	assert.Equal(t, 320, res.Session.PeakContextTokens)
 }
 
-func TestHermesUsageEvents_UnknownCostStatusLeavesCostUnpriced(t *testing.T) {
+func TestHermesSummaryUsageEvents_UnknownCostStatusLeavesCostUnpriced(t *testing.T) {
 	// estimated_cost_usd is a literal 0 with cost_status "unknown":
 	// Hermes does not actually know the cost, so the event must leave
 	// Cost nil and let agentsview price it from the catalog rather
 	// than asserting a false known $0.
-	events := hermesUsageEvents(hermesStateSession{
+	events := hermesSummaryUsageEvents(hermesStateSession{
 		model:         "gpt-5.5",
 		inputTokens:   100,
 		outputTokens:  50,
@@ -673,11 +1142,11 @@ func TestHermesUsageEvents_UnknownCostStatusLeavesCostUnpriced(t *testing.T) {
 	assert.Nil(t, events[0].Cost)
 }
 
-func TestHermesUsageEvents_IncludedCostStatusIsKnownZero(t *testing.T) {
+func TestHermesSummaryUsageEvents_IncludedCostStatusIsKnownZero(t *testing.T) {
 	// cost_status "included" backed by a real cost_source means the
 	// usage is genuinely covered/free, so a known $0 is correct even
 	// when no estimated cost is recorded.
-	events := hermesUsageEvents(hermesStateSession{
+	events := hermesSummaryUsageEvents(hermesStateSession{
 		model:        "openrouter/owl-alpha",
 		inputTokens:  100,
 		outputTokens: 50,
@@ -689,14 +1158,14 @@ func TestHermesUsageEvents_IncludedCostStatusIsKnownZero(t *testing.T) {
 	assert.Equal(t, money.Money{}, *events[0].Cost)
 }
 
-func TestHermesUsageEvents_IncludedWithoutCostSourceLeavesCostUnpriced(t *testing.T) {
+func TestHermesSummaryUsageEvents_IncludedWithoutCostSourceLeavesCostUnpriced(t *testing.T) {
 	// Hermes marks models it does not price (e.g. gpt-5.5) cost_status
 	// "included" with cost_source "none". That is a default placeholder,
 	// not a confident free-usage signal, so the event must leave Cost
 	// nil and let agentsview price it from the catalog instead of
 	// reporting a false $0.
 	for _, src := range []string{"none", ""} {
-		events := hermesUsageEvents(hermesStateSession{
+		events := hermesSummaryUsageEvents(hermesStateSession{
 			model:         "gpt-5.5",
 			inputTokens:   100,
 			outputTokens:  50,
@@ -710,8 +1179,8 @@ func TestHermesUsageEvents_IncludedWithoutCostSourceLeavesCostUnpriced(t *testin
 	}
 }
 
-func TestHermesUsageEvents_ActualCostTakesPrecedence(t *testing.T) {
-	events := hermesUsageEvents(hermesStateSession{
+func TestHermesSummaryUsageEvents_ActualCostTakesPrecedence(t *testing.T) {
+	events := hermesSummaryUsageEvents(hermesStateSession{
 		model:         "gpt-5.5",
 		inputTokens:   100,
 		actualCost:    sql.NullFloat64{Float64: 1.23, Valid: true},
@@ -723,8 +1192,8 @@ func TestHermesUsageEvents_ActualCostTakesPrecedence(t *testing.T) {
 	assert.Equal(t, money.Money{Microdollars: 1_230_000}, *events[0].Cost)
 }
 
-func TestHermesUsageEvents_InvalidCostPreservesTokenUsage(t *testing.T) {
-	events := hermesUsageEvents(hermesStateSession{
+func TestHermesSummaryUsageEvents_InvalidCostPreservesTokenUsage(t *testing.T) {
+	events := hermesSummaryUsageEvents(hermesStateSession{
 		model:       "gpt-5.5",
 		inputTokens: 123,
 		actualCost:  sql.NullFloat64{Float64: -0.01, Valid: true},
@@ -735,8 +1204,8 @@ func TestHermesUsageEvents_InvalidCostPreservesTokenUsage(t *testing.T) {
 	assert.Nil(t, events[0].Cost)
 }
 
-func TestHermesUsageEvents_PositiveEstimateUsedWhenStatusEmpty(t *testing.T) {
-	events := hermesUsageEvents(hermesStateSession{
+func TestHermesSummaryUsageEvents_PositiveEstimateUsedWhenStatusEmpty(t *testing.T) {
+	events := hermesSummaryUsageEvents(hermesStateSession{
 		model:         "gpt-5.5",
 		inputTokens:   100,
 		estimatedCost: sql.NullFloat64{Float64: 0.5, Valid: true},
@@ -747,27 +1216,51 @@ func TestHermesUsageEvents_PositiveEstimateUsedWhenStatusEmpty(t *testing.T) {
 	assert.Equal(t, money.Money{Microdollars: 500_000}, *events[0].Cost)
 }
 
-func TestBuildHermesStateResultLeavesAggregatesUnsetWhenNoTokens(t *testing.T) {
+// TestBuildHermesStateResultKeepsUsageEventPinnedToStartedAtWhenEndedAtBackfills
+// is proof row 3's P7 half, moved here from the usage-only nil-slice test
+// (TestBuildHermesStateResultKeepsUsageOnlySessions), whose nil stateMessages
+// never satisfy the new branch's len(stateMessages) > 0 guard and so cannot
+// prove anything about it. This session's one message (12:00:01) is after
+// its startedAt (12:00:00), so the branch actually fires: Session.EndedAt is
+// back-filled to the message time. hermesSummaryUsageEvents
+// runs and consumes ss before that branch runs, and the branch only ever
+// writes sess.EndedAt, never ss, so the usage event's own OccurredAt
+// (internal/parser/hermes.go:1121, timeString(ss.endedAt, ss.startedAt))
+// must stay pinned to startedAt rather than follow the back-filled
+// Session.EndedAt. inputTokens is set (the prior version of this test had
+// none) so hermesSummaryUsageEvents actually returns an event to assert on;
+// outputTokens is still 0, so TotalOutputTokens/HasTotalOutputTokens stay
+// unset, and PeakContextTokens now reflects the input tokens.
+func TestBuildHermesStateResultKeepsUsageEventPinnedToStartedAtWhenEndedAtBackfills(t *testing.T) {
+	startedAt := time.Date(2026, 5, 14, 12, 0, 0, 0, time.UTC)
+	newestMessage := time.Date(2026, 5, 14, 12, 0, 1, 0, time.UTC)
 	res, ok := buildHermesStateResult(
 		hermesStateSession{
-			id:        "no-usage",
-			source:    "cli",
-			model:     "gpt-5.5",
-			startedAt: time.Date(2026, 5, 14, 12, 0, 0, 0, time.UTC),
-			// No token counts: a session with messages but no recorded usage.
+			id:          "ended-at-backfill-usage",
+			source:      "cli",
+			model:       "gpt-5.5",
+			startedAt:   startedAt,
+			inputTokens: 100,
 		},
 		[]hermesStateMessage{{
 			role:      "user",
 			content:   "hi",
-			timestamp: time.Date(2026, 5, 14, 12, 0, 1, 0, time.UTC),
+			timestamp: newestMessage,
 		}},
 		t.TempDir(), "state.db", "", "local",
 	)
 	require.True(t, ok)
+	require.False(t, res.Session.EndedAt.IsZero())
+	assert.Equal(t, newestMessage, res.Session.EndedAt)
+
 	assert.False(t, res.Session.HasTotalOutputTokens)
 	assert.Zero(t, res.Session.TotalOutputTokens)
-	assert.False(t, res.Session.HasPeakContextTokens)
-	assert.Zero(t, res.Session.PeakContextTokens)
+	assert.True(t, res.Session.HasPeakContextTokens)
+	assert.Equal(t, 100, res.Session.PeakContextTokens)
+
+	require.Len(t, res.UsageEvents, 1)
+	assert.Equal(t, 100, res.UsageEvents[0].InputTokens)
+	assert.Equal(t, startedAt.Format(time.RFC3339Nano), res.UsageEvents[0].OccurredAt)
 }
 
 func TestCountHermesUsersSkipsToolResultOnlyMessages(t *testing.T) {
@@ -869,8 +1362,7 @@ func TestParseHermesSession_JSONL_ToolCalls(t *testing.T) {
 	assert.Equal(t, RoleUser, msgs[2].Role)
 	require.Len(t, msgs[2].ToolResults, 1)
 	assert.Equal(t, "tc1", msgs[2].ToolResults[0].ToolUseID)
-	assert.Equal(t,
-		"package main\n",
+	assert.Equal(t, "package main\n",
 		DecodeContent(msgs[2].ToolResults[0].ContentRaw),
 	)
 }
@@ -913,7 +1405,7 @@ func TestParseHermesSkillViewSetsSkillName(t *testing.T) {
 
 		db, err := sql.Open("sqlite3", filepath.Join(root, "state.db"))
 		require.NoError(t, err)
-		_, err = db.Exec(`
+		_, err = db.ExecContext(t.Context(), `
 			INSERT INTO messages (
 				session_id, role, content, tool_calls, timestamp
 			) VALUES (
@@ -1098,10 +1590,10 @@ func TestParseHermesSession_JSONL_Timestamps(t *testing.T) {
 	require.NotNil(t, sess)
 
 	wantStart := time.Date(
-		2026, 4, 3, 10, 0, 0, 0, time.Local,
+		2026, 4, 3, 10, 0, 0, 0, time.Local, //nolint:forbidigo // Exercise parsing of source timestamps recorded in local wall-clock time.
 	)
 	wantEnd := time.Date(
-		2026, 4, 3, 10, 5, 0, 0, time.Local,
+		2026, 4, 3, 10, 5, 0, 0, time.Local, //nolint:forbidigo // Exercise parsing of source timestamps recorded in local wall-clock time.
 	)
 	assertTimestamp(t, sess.StartedAt, wantStart)
 	assertTimestamp(t, sess.EndedAt, wantEnd)
@@ -1117,7 +1609,7 @@ func TestParseHermesSession_JSONL_FirstMessageTruncation(t *testing.T) {
 	sess, _ := runHermesJSONLTest(t, "", content)
 	require.NotNil(t, sess)
 	// truncate clips at 300 + 3 ellipsis = 303.
-	assert.Equal(t, 303, len(sess.FirstMessage))
+	assert.Len(t, sess.FirstMessage, 303)
 }
 
 func TestParseHermesSession_JSONL_Errors(t *testing.T) {
@@ -1240,10 +1732,10 @@ func TestParseHermesSession_JSON_MessageTimestampsExtendBounds(
 	require.NotNil(t, sess)
 
 	wantStart := time.Date(
-		2026, 4, 3, 14, 50, 0, 0, time.Local,
+		2026, 4, 3, 14, 50, 0, 0, time.Local, //nolint:forbidigo // Exercise parsing of source timestamps recorded in local wall-clock time.
 	)
 	wantEnd := time.Date(
-		2026, 4, 3, 15, 10, 0, 0, time.Local,
+		2026, 4, 3, 15, 10, 0, 0, time.Local, //nolint:forbidigo // Exercise parsing of source timestamps recorded in local wall-clock time.
 	)
 	assertTimestamp(t, sess.StartedAt, wantStart)
 	assertTimestamp(t, sess.EndedAt, wantEnd)
@@ -1262,7 +1754,7 @@ func TestParseHermesSession_JSON_Errors(t *testing.T) {
 			t, "session_bad.json", `"just a string"`,
 		)
 		_, _, err := parseHermesTestSession(t, path, "", "local")
-		assert.Error(t, err)
+		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid JSON")
 	})
 }
@@ -1317,7 +1809,7 @@ func TestHermesSessionID(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got := HermesSessionID(tt.name)
 			if got != tt.want {
-				t.Errorf(
+				assert.Failf(t, "test failed",
 					"HermesSessionID(%q) = %q, want %q",
 					tt.name, got, tt.want,
 				)
@@ -1339,7 +1831,7 @@ func TestParseHermesTimestamp(t *testing.T) {
 			"2026-04-03T15:27:21.014566",
 			time.Date(
 				2026, 4, 3, 15, 27, 21, 14566000,
-				time.Local,
+				time.Local, //nolint:forbidigo // Exercise parsing of source timestamps recorded in local wall-clock time.
 			),
 		},
 		{
@@ -1347,7 +1839,7 @@ func TestParseHermesTimestamp(t *testing.T) {
 			"2026-04-03T15:27:21",
 			time.Date(
 				2026, 4, 3, 15, 27, 21, 0,
-				time.Local,
+				time.Local, //nolint:forbidigo // Exercise parsing of source timestamps recorded in local wall-clock time.
 			),
 		},
 		{
@@ -1578,7 +2070,7 @@ func TestFindHermesSourceFile(t *testing.T) {
 				want = filepath.Join(dir, tt.wantFile)
 			}
 			if got != want {
-				t.Errorf("got %q, want %q", got, want)
+				assert.Failf(t, "test failed", "got %q, want %q", got, want)
 			}
 		})
 	}
@@ -1591,7 +2083,7 @@ func TestFindHermesSourceFile(t *testing.T) {
 		for _, id := range []string{"", "../etc/passwd", "a/b", "a b"} {
 			got := findHermesTestSourceFile(t, dir, id)
 			if got != "" {
-				t.Errorf(
+				assert.Failf(t, "test failed",
 					"FindHermesSourceFile(%q) = %q, want empty",
 					id, got,
 				)
@@ -1620,6 +2112,9 @@ func TestHermesToolTaxonomy(t *testing.T) {
 		{"delegate_task", "Task"},
 		{"browser_navigate", "Tool"},
 		{"browser_click", "Tool"},
+		// Augure Desktop v3's browser automation tool shares the Hermes
+		// provider's taxonomy; it must bucket as a tool, not a shell.
+		{"browser_exec", "Tool"},
 		{"todo", "Tool"},
 		{"memory", "Tool"},
 		{"skill_view", "Tool"},
@@ -1629,7 +2124,7 @@ func TestHermesToolTaxonomy(t *testing.T) {
 		t.Run(tt.tool, func(t *testing.T) {
 			got := NormalizeToolCategory(tt.tool)
 			if got != tt.category {
-				t.Errorf(
+				assert.Failf(t, "test failed",
 					"NormalizeToolCategory(%q) = %q, want %q",
 					tt.tool, got, tt.category,
 				)
@@ -1639,27 +2134,6 @@ func TestHermesToolTaxonomy(t *testing.T) {
 }
 
 // --- Registry ---
-
-func TestHermesRegistryEntry(t *testing.T) {
-	var found *AgentDef
-	for i := range Registry {
-		if Registry[i].Type == AgentHermes {
-			found = &Registry[i]
-			break
-		}
-	}
-	require.NotNil(t, found, "AgentHermes not in Registry")
-
-	assert.Equal(t, "Hermes Agent", found.DisplayName)
-	assert.Equal(t, "HERMES_SESSIONS_DIR", found.EnvVar)
-	assert.Equal(t, "hermes_sessions_dirs", found.ConfigKey)
-	assert.Equal(t, "hermes:", found.IDPrefix)
-	assert.True(t, found.FileBased)
-	assert.Contains(t, found.DefaultDirs, ".hermes/sessions")
-	// The watch-root resolvers are provider-owned and consumed by watcher setup.
-	assert.NotNil(t, found.WatchRootsFunc)
-	assert.NotNil(t, found.ShallowWatchRootsFunc)
-}
 
 // --- File info ---
 
@@ -1682,4 +2156,567 @@ func TestParseHermesSession_FileInfo(t *testing.T) {
 	assert.Equal(t, path, sess.File.Path)
 	assert.Equal(t, info.Size(), sess.File.Size)
 	assert.Equal(t, info.ModTime().UnixNano(), sess.File.Mtime)
+}
+
+func TestHermesCronRecordedNames(t *testing.T) {
+	for _, tc := range []struct{ title, want string }{
+		{"Daily digest · Oct 07 12:00", "Daily digest"},
+		{"Research · daily · Oct 08 12:00", "Research · daily"},
+		{"Missing separator", ""},
+		{" · Oct 08", ""},
+		{"Daily digest · ", ""},
+		{"job-a · Oct 08", ""},
+		{"cron job-a · Oct 08", ""},
+	} {
+		t.Run(tc.title, func(t *testing.T) { assert.Equal(t, tc.want, HermesCronJobName("job-a", tc.title)) })
+	}
+}
+
+// TestHermesStoredPathIsAggregateArchive pins the distinction between a
+// bare state.db archive path and a "state.db#<id>" virtual member, even
+// when a literal "#" appears elsewhere in the path (e.g. inside a profile
+// directory's name) rather than as the virtual-path separator. A bare
+// ParseVirtualSourcePath split only checks that something exists on both
+// sides of the last "#" in the whole path, so a container like
+// "/archive/profile#one/state.db" -- a real bare archive path that just
+// happens to have "#one" in an ancestor directory's name -- misread as a
+// virtual member and skipped the legacy-aggregate-path protection
+// HermesStoredPathIsAggregateArchive exists to provide.
+func TestHermesStoredPathIsAggregateArchive(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+		want bool
+	}{
+		{
+			name: "bare archive path",
+			path: "/archive/state.db",
+			want: true,
+		},
+		{
+			name: "real virtual member path",
+			path: "/archive/state.db#child",
+			want: false,
+		},
+		{
+			name: "bare archive path with an incidental # in an ancestor directory",
+			path: "/archive/profile#one/state.db",
+			want: true,
+		},
+		{
+			name: "real virtual member path under a directory with an incidental #",
+			path: "/archive/profile#one/state.db#child",
+			want: false,
+		},
+		{
+			name: "non-state.db path",
+			path: "/archive/sessions/child.jsonl",
+			want: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, HermesStoredPathIsAggregateArchive(tc.path))
+		})
+	}
+}
+
+func TestHermesLedgerSummaryRemainder(t *testing.T) {
+	for _, tc := range []struct {
+		name, summary, rows string
+		want                map[string][5]int
+		costs               map[string]int64
+	}{
+		{
+			"reported auxiliary gap", "input_tokens = 100, output_tokens = 30, cache_read_tokens = 10, cache_write_tokens = 2, reasoning_tokens = 2, estimated_cost_usd = 0.123",
+			"('child', 'main', '', 100, 30, 10, 2, 2, 0.04, 0), ('child', 'review', 'background_review', 20, 10, 5, 3, 1, 0.02, 0)",
+			map[string][5]int{"main": {100, 30, 10, 2, 2}, "review": {20, 10, 5, 3, 1}, "gpt-5.4": {}},
+			map[string]int64{"main": 40000, "review": 20000, "gpt-5.4": 83000},
+		},
+		{
+			"gateway summary and auxiliary", "input_tokens = 300, output_tokens = 70, cache_read_tokens = 20, cache_write_tokens = 5, reasoning_tokens = 9, estimated_cost_usd = 0.123",
+			"('child', 'review', 'title_generation', 20, 5, 2, 1, 1, 0.02, 0)",
+			map[string][5]int{"review": {20, 5, 2, 1, 1}, "gpt-5.4": {300, 70, 20, 5, 9}},
+			map[string]int64{"review": 20000, "gpt-5.4": 123000},
+		},
+		// The ledger retains known charges when a gateway overwrites the summary with lower totals.
+		{
+			"clamp covered buckets", "input_tokens = 300, output_tokens = 70, cache_read_tokens = 20, cache_write_tokens = 5, reasoning_tokens = 9, estimated_cost_usd = 0.123",
+			"('child', 'main', '', 400, 80, 30, 6, 10, 0.2, 0)",
+			map[string][5]int{"main": {400, 80, 30, 6, 10}},
+			map[string]int64{"main": 200000},
+		},
+		{
+			"estimates and voice overlap", "input_tokens = 100, estimated_cost_usd = 3",
+			"('child', 'a', '', 60, 0, 0, 0, 0, 1, 9), ('child', 'b', 'voice_chat', 40, 0, 0, 0, 0, 2, 8)",
+			map[string][5]int{"a": {60}, "b": {40}},
+			map[string]int64{"a": 1000000, "b": 2000000},
+		},
+		{
+			"actuals", "input_tokens = 100, actual_cost_usd = 3",
+			"('child', 'a', '', 60, 0, 0, 0, 0, 9, 1), ('child', 'b', '', 40, 0, 0, 0, 0, 8, 2)",
+			map[string][5]int{"a": {60}, "b": {40}},
+			map[string]int64{"a": 1000000, "b": 2000000},
+		},
+		{
+			"gateway remainder", "input_tokens = 100, estimated_cost_usd = 3.5",
+			"('child', 'a', '', 60, 0, 0, 0, 0, 1, 0), ('child', 'b', '', 40, 0, 0, 0, 0, 2, 0)",
+			map[string][5]int{"a": {60}, "b": {40}, "gpt-5.4": {}},
+			map[string]int64{"a": 1000000, "b": 2000000, "gpt-5.4": 500000},
+		},
+		{
+			"gateway estimate cleared", "input_tokens = 100, estimated_cost_usd = 0",
+			"('child', 'a', '', 60, 0, 0, 0, 0, 1, 0), ('child', 'b', '', 40, 0, 0, 0, 0, 2, 0)",
+			map[string][5]int{"a": {60}, "b": {40}},
+			map[string]int64{"a": 1000000, "b": 2000000},
+		},
+		{
+			"unknown row with known summary", "input_tokens = 100, estimated_cost_usd = 3",
+			"('child', 'a', '', 60, 0, 0, 0, 0, 0, 0), ('child', 'b', '', 40, 0, 0, 0, 0, 1, 0)",
+			map[string][5]int{"a": {60}, "b": {40}, "gpt-5.4": {}},
+			map[string]int64{"a": 0, "b": 1000000, "gpt-5.4": 2000000},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			createHermesStateDB(t, root)
+			conn, err := sql.Open("sqlite3", filepath.Join(root, "state.db"))
+			require.NoError(t, err)
+			defer conn.Close()
+			hermesfixture.CreateLedger(t, conn)
+			_, err = conn.ExecContext(t.Context(), `UPDATE sessions SET input_tokens = 0, output_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, reasoning_tokens = 0, estimated_cost_usd = NULL, actual_cost_usd = NULL;
+				UPDATE sessions SET `+tc.summary+`;
+				INSERT INTO session_model_usage (session_id, model, task, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, estimated_cost_usd, actual_cost_usd) VALUES `+tc.rows+`;
+				UPDATE session_model_usage SET billing_provider = 'openrouter', cost_status = 'estimated', cost_source = 'catalog'`)
+			require.NoError(t, err)
+			results, err := parseHermesTestArchive(t, root, "", "test")
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			got := map[string][5]int{}
+			costs := map[string]int64{}
+			for _, event := range results[0].UsageEvents {
+				got[event.Model] = [5]int{event.InputTokens, event.OutputTokens, event.CacheReadInputTokens, event.CacheCreationInputTokens, event.ReasoningTokens}
+				require.NotNil(t, event.Cost)
+				costs[event.Model] = event.Cost.Microdollars
+				if event.Model != "gpt-5.4" {
+					assert.Equal(t, "openrouter", event.ProviderID)
+				}
+			}
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.costs, costs)
+		})
+	}
+}
+
+func TestHermesLedgerMalformedNumberFallsBackPerSession(t *testing.T) {
+	for _, tc := range []struct {
+		name, task, update string
+		readable           bool
+	}{
+		{"main tokens", "", "input_tokens = 'invalid'", false},
+		{"voice cost", "voice_chat", "estimated_cost_usd = 'invalid'", false},
+		{"auxiliary tokens", "background_review", "input_tokens = 'invalid'", false},
+		{"nullable counters", "", "input_tokens = NULL, output_tokens = NULL, cache_read_tokens = NULL, cache_write_tokens = NULL, reasoning_tokens = NULL", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			createHermesStateDB(t, root)
+			conn, err := sql.Open("sqlite3", filepath.Join(root, "state.db"))
+			require.NoError(t, err)
+			defer conn.Close()
+			hermesfixture.CreateLedger(t, conn)
+			_, err = conn.ExecContext(t.Context(), `INSERT INTO sessions (id, source, model, started_at, input_tokens) VALUES ('sibling', 'cli', 'main', 1778767200, 10);
+				INSERT INTO session_model_usage (session_id, model, task, input_tokens) VALUES
+				('child', 'a-main', '', 60), ('child', 'z-valid', 'approval', 2), ('child', 'broken', ?, 3), ('sibling', 'review', 'background_review', 7)`, tc.task)
+			require.NoError(t, err)
+			_, err = conn.ExecContext(t.Context(), "UPDATE session_model_usage SET "+tc.update+" WHERE model = 'broken'")
+			require.NoError(t, err)
+			results, err := parseHermesTestArchive(t, root, "", "test")
+			require.NoError(t, err)
+			require.Len(t, results, 2)
+			for _, result := range results {
+				got := map[string]int{}
+				for _, event := range result.UsageEvents {
+					got[event.Model] = event.InputTokens
+				}
+				if result.Session.ID == "hermes:child" {
+					want := map[string]int{"a-main": 60, "z-valid": 2, "gpt-5.4": 240}
+					if tc.readable {
+						want["broken"] = 0
+					}
+					assert.Equal(t, want, got)
+					require.NotEmpty(t, result.Messages)
+				} else {
+					assert.Equal(t, map[string]int{"review": 7, "main": 10}, got)
+				}
+			}
+		})
+	}
+}
+
+func TestHermesLedgerZeroCostSources(t *testing.T) {
+	root := t.TempDir()
+	createHermesStateDB(t, root)
+	conn, err := sql.Open("sqlite3", filepath.Join(root, "state.db"))
+	require.NoError(t, err)
+	defer conn.Close()
+	hermesfixture.CreateLedger(t, conn)
+	_, err = conn.ExecContext(t.Context(), `UPDATE sessions SET estimated_cost_usd = NULL, actual_cost_usd = NULL;
+		INSERT INTO session_model_usage (session_id, model, task, input_tokens, actual_cost_usd, cost_status, cost_source) VALUES
+		('child', 'default-zero', 'approval', 1, 0, 'unknown', 'none'),
+		('child', 'estimate-zero', 'approval', 1, 0, 'estimated', 'catalog'),
+		('child', 'positive-actual', '', 60, 0.5, 'actual', 'provider')`)
+	require.NoError(t, err)
+	results, err := parseHermesTestArchive(t, root, "", "test")
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	costs := map[string]*money.Money{}
+	for _, event := range results[0].UsageEvents {
+		costs[event.Model] = event.Cost
+	}
+	assert.Equal(t, map[string]*money.Money{"default-zero": nil, "estimate-zero": nil, "positive-actual": {Microdollars: 500000}, "gpt-5.4": nil}, costs)
+}
+
+func TestIsHermesCompactBoundary(t *testing.T) {
+	tests := []struct {
+		name string
+		text string
+		want bool
+	}{
+		{
+			name: "ascii hyphen",
+			text: "[CONTEXT COMPACTION - REFERENCE ONLY]\nsummary",
+			want: true,
+		},
+		{
+			name: "en dash",
+			text: "[CONTEXT COMPACTION \u2013 REFERENCE ONLY]\nsummary",
+			want: true,
+		},
+		{
+			name: "em dash",
+			text: "  [CONTEXT COMPACTION \u2014 REFERENCE ONLY]\nsummary",
+			want: true,
+		},
+		{
+			name: "regular user prompt",
+			text: "please fix the compaction bug",
+			want: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isHermesCompactBoundary(tc.text))
+		})
+	}
+}
+
+func TestHermesCompactedStateDBExcludesArchivedOrdersByDisplayOrderAndFiltersRestatement(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "sessions"), 0o755))
+
+	db, err := sql.Open("sqlite3", filepath.Join(root, "state.db"))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	_, err = db.ExecContext(t.Context(), `
+		CREATE TABLE sessions (
+			id TEXT PRIMARY KEY,
+			source TEXT NOT NULL,
+			user_id TEXT,
+			model TEXT,
+			model_config TEXT,
+			system_prompt TEXT,
+			parent_session_id TEXT,
+			started_at REAL NOT NULL,
+			ended_at REAL,
+			end_reason TEXT,
+			message_count INTEGER DEFAULT 0,
+			tool_call_count INTEGER DEFAULT 0,
+			input_tokens INTEGER DEFAULT 0,
+			output_tokens INTEGER DEFAULT 0,
+			cache_read_tokens INTEGER DEFAULT 0,
+			cache_write_tokens INTEGER DEFAULT 0,
+			reasoning_tokens INTEGER DEFAULT 0,
+			billing_provider TEXT,
+			billing_base_url TEXT,
+			billing_mode TEXT,
+			estimated_cost_usd REAL,
+			actual_cost_usd REAL,
+			cost_status TEXT,
+			cost_source TEXT,
+			pricing_version TEXT,
+			title TEXT,
+			api_call_count INTEGER DEFAULT 0
+		);
+		CREATE TABLE messages (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			session_id TEXT NOT NULL,
+			role TEXT NOT NULL,
+			content TEXT,
+			tool_call_id TEXT,
+			tool_calls TEXT,
+			tool_name TEXT,
+			timestamp REAL NOT NULL,
+			token_count INTEGER,
+			finish_reason TEXT,
+			reasoning TEXT,
+			reasoning_content TEXT,
+			reasoning_details TEXT,
+			codex_reasoning_items TEXT,
+			codex_message_items TEXT,
+			active INTEGER DEFAULT 1,
+			display_order INTEGER,
+			display_metadata TEXT
+		);
+		INSERT INTO sessions (id, source, model, started_at, ended_at)
+		VALUES ('compacted', 'cli', 'gpt-5.4', 1778767200.0, NULL);
+
+		INSERT INTO messages (session_id, role, content, timestamp, active, display_order, display_metadata) VALUES
+			('compacted', 'user', 'archived pre-compaction prompt', 1778767201.0, 0, 1, NULL),
+			('compacted', 'assistant', 'archived pre-compaction reply', 1778767202.0, 0, 2, NULL),
+			('compacted', 'user', '[CONTEXT COMPACTION — REFERENCE ONLY] Summary of prior turns', 1778767205.0, 1, 3, NULL),
+			('compacted', 'user', '[STILL IN PROGRESS — resuming task]', 1778767206.0, 1, 4, '{"compaction_inflight_task_restatement":true}'),
+			('compacted', 'user', '[STILL IN PROGRESS — kind variant]', 1778767207.0, 1, 5, '{"display_kind":"compaction_inflight_task_restatement"}'),
+			('compacted', 'assistant', 'final assistant reply', 1778767210.003, 1, 7, NULL),
+			('compacted', 'user', 'user steer message', 1778767210.005, 1, 6, NULL);
+	`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	verifyResult := func(t *testing.T, sess ParsedSession, msgs []ParsedMessage) {
+		t.Helper()
+		require.Len(t, msgs, 3)
+
+		assert.True(t, msgs[0].IsCompactBoundary)
+		assert.True(t, msgs[0].IsSystem)
+		assert.Equal(t, "compact_boundary", msgs[0].SourceSubtype)
+
+		assert.Equal(t, RoleUser, msgs[1].Role)
+		assert.Equal(t, "user steer message", msgs[1].Content)
+
+		assert.Equal(t, RoleAssistant, msgs[2].Role)
+		assert.Equal(t, "final assistant reply", msgs[2].Content)
+
+		assert.Equal(t, 1, sess.UserMessageCount)
+		assert.Equal(t, "user steer message", sess.FirstMessage)
+		assert.Equal(t, hermesUnixTime(1778767210.003), sess.EndedAt)
+	}
+
+	results, err := parseHermesTestArchive(t, root, "", "local")
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	verifyResult(t, results[0].Session, results[0].Messages)
+
+	provider := newHermesTestProvider(t, root)
+	stateDB := filepath.Join(root, "state.db")
+	outcome, err := provider.parseStateMember(
+		t.Context(),
+		hermesSource{
+			Root:      root,
+			StateDB:   stateDB,
+			SessionID: "compacted",
+			Path:      VirtualSourcePath(stateDB, "compacted"),
+		},
+		"",
+		"local",
+		SourceFingerprint{},
+	)
+	require.NoError(t, err)
+	require.Len(t, outcome.Results, 1)
+	verifyResult(t, outcome.Results[0].Result.Session, outcome.Results[0].Result.Messages)
+}
+
+func TestHermesCompactedStateDBBeatsUnfilteredCompanionTranscript(t *testing.T) {
+	cases := []struct {
+		name           string
+		insertMsgsSQL  string
+		wantResultCnt  int
+		wantMessageCnt int
+		wantContents   []string
+	}{
+		{
+			name: "archived active=0 rows excluded despite fuller jsonl companion",
+			insertMsgsSQL: `
+				('compacted', 'user', 'archived turn', 1778767201.000, 0, NULL, NULL),
+				('compacted', 'assistant', 'archived reply', 1778767202.000, 0, NULL, NULL),
+				('compacted', 'user', 'visible prompt', 1778767203.000, 1, 1, NULL)
+			`,
+			wantResultCnt:  1,
+			wantMessageCnt: 1,
+			wantContents:   []string{"visible prompt"},
+		},
+		{
+			name: "all rows archived does not fall back to companion jsonl",
+			insertMsgsSQL: `
+				('compacted', 'user', 'archived turn', 1778767201.000, 0, NULL, NULL),
+				('compacted', 'assistant', 'archived reply', 1778767202.000, 0, NULL, NULL)
+			`,
+			wantResultCnt:  1,
+			wantMessageCnt: 0,
+		},
+		{
+			name: "hidden restatement excludes state row despite companion json",
+			insertMsgsSQL: `
+				('compacted', 'user', 'visible prompt', 1778767201.000, 1, NULL, NULL),
+				('compacted', 'user', 'hidden restatement', 1778767202.000, 1, NULL, '{"compaction_inflight_task_restatement":true}')
+			`,
+			wantResultCnt:  1,
+			wantMessageCnt: 1,
+			wantContents:   []string{"visible prompt"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			sessionsDir := filepath.Join(root, "sessions")
+			require.NoError(t, os.MkdirAll(sessionsDir, 0o755))
+
+			// Write unfiltered companion files that have higher raw message count
+			// (including extra tool calls) than the compacted active set in state.db.
+			companionJSON := `{"messages":[` +
+				`{"role":"user","content":"archived turn","timestamp":"2026-05-14T10:00:01Z"},` +
+				`{"role":"assistant","content":"archived reply","tool_calls":[{"id":"t1","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}],"timestamp":"2026-05-14T10:00:02Z"},` +
+				`{"role":"user","content":"hidden restatement","timestamp":"2026-05-14T10:00:03Z"},` +
+				`{"role":"assistant","content":"stale reply","timestamp":"2026-05-14T10:00:04Z"}` +
+				`]}`
+			require.NoError(t, os.WriteFile(filepath.Join(sessionsDir, "session_compacted.json"), []byte(companionJSON), 0o644))
+			companionJSONL := strings.Join([]string{
+				`{"role":"session_meta","platform":"cli","timestamp":"2026-05-14T10:00:00Z"}`,
+				`{"role":"user","content":"archived turn","timestamp":"2026-05-14T10:00:01Z"}`,
+				`{"role":"assistant","content":"archived reply","timestamp":"2026-05-14T10:00:02Z"}`,
+				`{"role":"user","content":"hidden restatement","timestamp":"2026-05-14T10:00:03Z"}`,
+			}, "\n")
+			require.NoError(t, os.WriteFile(filepath.Join(sessionsDir, "compacted.jsonl"), []byte(companionJSONL), 0o644))
+
+			stateDB := filepath.Join(root, "state.db")
+			conn, err := sql.Open("sqlite3", stateDB)
+			require.NoError(t, err)
+			_, err = conn.ExecContext(t.Context(), `
+				CREATE TABLE sessions (
+					id TEXT PRIMARY KEY,
+					source TEXT NOT NULL,
+					model TEXT,
+					parent_session_id TEXT,
+					started_at REAL NOT NULL,
+					ended_at REAL,
+					message_count INTEGER DEFAULT 0,
+					input_tokens INTEGER DEFAULT 0,
+					output_tokens INTEGER DEFAULT 0,
+					cache_read_tokens INTEGER DEFAULT 0,
+					cache_write_tokens INTEGER DEFAULT 0,
+					reasoning_tokens INTEGER DEFAULT 0,
+					estimated_cost_usd REAL,
+					actual_cost_usd REAL,
+					cost_status TEXT,
+					cost_source TEXT,
+					title TEXT,
+					api_call_count INTEGER DEFAULT 0
+				);
+				CREATE TABLE messages (
+					id INTEGER PRIMARY KEY AUTOINCREMENT,
+					session_id TEXT NOT NULL,
+					role TEXT NOT NULL,
+					content TEXT,
+					tool_call_id TEXT,
+					tool_calls TEXT,
+					timestamp REAL NOT NULL,
+					finish_reason TEXT,
+					reasoning TEXT,
+					reasoning_content TEXT,
+					reasoning_details TEXT,
+					codex_reasoning_items TEXT,
+					codex_message_items TEXT,
+					active INTEGER DEFAULT 1,
+					display_order INTEGER,
+					display_metadata TEXT
+				);
+				INSERT INTO sessions (id, source, model, started_at, ended_at, message_count)
+				VALUES ('compacted', 'cli', 'gpt-4', 1778767200.0, 1778767205.0, 2);
+				INSERT INTO messages (session_id, role, content, timestamp, active, display_order, display_metadata) VALUES `+tc.insertMsgsSQL)
+			require.NoError(t, err)
+			require.NoError(t, conn.Close())
+
+			results, err := parseHermesTestArchive(t, root, "", "local")
+			require.NoError(t, err)
+			require.Len(t, results, tc.wantResultCnt)
+			if tc.wantResultCnt > 0 {
+				require.Len(t, results[0].Messages, tc.wantMessageCnt)
+				for i, want := range tc.wantContents {
+					assert.Equal(t, want, results[0].Messages[i].Content)
+				}
+			}
+
+			provider := newHermesTestProvider(t, root)
+			outcome, err := provider.parseStateMember(
+				t.Context(),
+				hermesSource{
+					Root:      root,
+					StateDB:   stateDB,
+					SessionID: "compacted",
+					Path:      VirtualSourcePath(stateDB, "compacted"),
+				},
+				"",
+				"local",
+				SourceFingerprint{},
+			)
+			require.NoError(t, err)
+			require.Len(t, outcome.Results, tc.wantResultCnt)
+			if tc.wantResultCnt > 0 {
+				require.Len(t, outcome.Results[0].Result.Messages, tc.wantMessageCnt)
+				for i, want := range tc.wantContents {
+					assert.Equal(t, want, outcome.Results[0].Result.Messages[i].Content)
+				}
+			}
+		})
+	}
+}
+
+func TestHermesDisplayMetadataChangeUpdatesFingerprintAndParse(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "sessions"), 0o755))
+	createHermesStateDB(t, root)
+	stateDB := filepath.Join(root, "state.db")
+
+	conn, err := sql.Open("sqlite3", stateDB)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	_, err = conn.ExecContext(t.Context(), `
+		ALTER TABLE messages ADD COLUMN active INTEGER DEFAULT 1;
+		ALTER TABLE messages ADD COLUMN display_order INTEGER;
+		ALTER TABLE messages ADD COLUMN display_metadata TEXT;
+		INSERT INTO messages (session_id, role, content, timestamp, active, display_order, display_metadata)
+		VALUES ('child', 'user', 'inflight restatement', 1778767220.0, 1, 2, NULL);
+	`)
+	require.NoError(t, err)
+
+	set := newHermesSourceSet(AgentHermes, []string{root})
+	member := set.stateMemberSourceRef(root, stateDB, "child")
+	src := member.Opaque.(hermesSource)
+	src.FingerprintSingleMember = true
+
+	fpBefore, err := hermesStateMemberFingerprint(t.Context(), member, src)
+	require.NoError(t, err)
+
+	provider := newHermesTestProvider(t, root)
+	beforeOut, err := provider.parseStateMember(t.Context(), src, "", "local", fpBefore)
+	require.NoError(t, err)
+	require.Len(t, beforeOut.Results, 1)
+	beforeCount := len(beforeOut.Results[0].Result.Messages)
+
+	_, err = conn.ExecContext(t.Context(), `
+		UPDATE messages
+		SET display_metadata = '{"compaction_inflight_task_restatement":true}'
+		WHERE session_id = 'child' AND timestamp = 1778767220.0
+	`)
+	require.NoError(t, err)
+
+	fpAfter, err := hermesStateMemberFingerprint(t.Context(), member, src)
+	require.NoError(t, err)
+	assert.NotEqual(t, fpBefore.Hash, fpAfter.Hash)
+
+	afterOut, err := provider.parseStateMember(t.Context(), src, "", "local", fpAfter)
+	require.NoError(t, err)
+	require.Len(t, afterOut.Results, 1)
+	assert.Len(t, afterOut.Results[0].Result.Messages, beforeCount-1)
 }

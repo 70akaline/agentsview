@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"maps"
+	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -11,7 +14,7 @@ import (
 
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
-	"go.kenn.io/agentsview/internal/postgres"
+	"go.kenn.io/agentsview/internal/storage"
 	"go.kenn.io/agentsview/internal/vector"
 )
 
@@ -40,7 +43,7 @@ type fakePushUnitSource struct {
 }
 
 func (f fakePushUnitSource) ScanEmbeddableUnits(
-	_ context.Context, _ string, _ bool, fn func(db.EmbeddableUnit) error,
+	_ context.Context, _ string, _ bool, _ []string, _ int, fn func(db.EmbeddableUnit) error,
 ) (string, error) {
 	for _, u := range f.units {
 		if err := fn(u); err != nil {
@@ -81,7 +84,8 @@ func testPushUnitSource() fakePushUnitSource {
 // it so the push source can reopen the file read-only.
 func buildTestVectorsDB(t *testing.T, cfg config.Config) {
 	t.Helper()
-	ctx := context.Background()
+
+	ctx := t.Context()
 	ix, err := vector.Open(
 		ctx, cfg.Vector.ResolvedDBPath(cfg.DataDir), false,
 		cfg.Vector.Embeddings.MaxInputChars,
@@ -100,16 +104,25 @@ func buildTestVectorsDB(t *testing.T, cfg config.Config) {
 // closePushSource registers a cleanup that closes the adapter's vectors.db
 // handle. Required on Windows, where TempDir removal fails while the sqlite
 // file is still open.
-func closePushSource(t *testing.T, src postgres.VectorPushSource) {
+func closePushSource(t *testing.T, src storage.VectorPushSource) {
 	t.Helper()
 	t.Cleanup(func() {
 		require.NoError(t, src.(*vectorPushSource).Close())
 	})
 }
 
-func TestNewVectorPushSourceDisabled(t *testing.T) {
+func TestVectorPushSourceDisabled(t *testing.T) {
 	cfg := config.Config{} // [vector] disabled
 	assert.Nil(t, newVectorPushSource(cfg))
+
+	cfg = enabledVectorConfig(t)
+	buildTestVectorsDB(t, cfg)
+	cfg.Vector.Enabled = false
+	source := &vectorPushSource{cfg: cfg}
+	t.Cleanup(func() { require.NoError(t, source.Close()) })
+	_, ok, err := source.BeginExport(t.Context(), nil)
+	require.NoError(t, err)
+	assert.False(t, ok, "disabled search must skip even an existing index")
 }
 
 func TestVectorPushSourceMissingFile(t *testing.T) {
@@ -118,7 +131,7 @@ func TestVectorPushSourceMissingFile(t *testing.T) {
 	require.NotNil(t, src)
 	closePushSource(t, src)
 
-	_, ok, err := src.BeginExport(context.Background(), nil)
+	_, ok, err := src.BeginExport(t.Context(), nil)
 	require.NoError(t, err)
 	assert.False(t, ok) // no vectors.db yet -> nothing to push, not an error
 }
@@ -128,7 +141,7 @@ func TestVectorPushSourceMissingFile(t *testing.T) {
 // then picks up a generation built at the same path afterward, as a daemon push
 // that starts before embeddings exist must.
 func TestVectorPushSourceMissingFileThenBuilt(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	cfg := enabledVectorConfig(t)
 	src := newVectorPushSource(cfg)
 	require.NotNil(t, src)
@@ -158,7 +171,7 @@ func TestVectorPushSourceMissingFileThenBuilt(t *testing.T) {
 // PG vectors, so Generation must refuse with ErrVectorSourceNotReady until a
 // build completes.
 func TestVectorPushSourceNotReadyDuringRebuild(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	cfg := enabledVectorConfig(t)
 	buildTestVectorsDB(t, cfg)
 
@@ -186,7 +199,7 @@ func TestVectorPushSourceNotReadyDuringRebuild(t *testing.T) {
 
 	_, ok, err := src.BeginExport(ctx, []string{"session-1"})
 	require.Error(t, err)
-	assert.ErrorIs(t, err, postgres.ErrVectorSourceNotReady)
+	require.ErrorIs(t, err, storage.ErrVectorSourceNotReady)
 	assert.False(t, ok)
 }
 
@@ -195,7 +208,7 @@ func TestVectorPushSourceNotReadyDuringRebuild(t *testing.T) {
 // docs outside its candidate sessions, while a generation-wide push against the
 // same active generation still blocks until the pending docs are embedded.
 func TestVectorPushSourceScopedGenerationIgnoresOutOfScopePendingDocs(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	cfg := enabledVectorConfig(t)
 	buildTestVectorsDB(t, cfg)
 
@@ -230,12 +243,12 @@ func TestVectorPushSourceScopedGenerationIgnoresOutOfScopePendingDocs(t *testing
 
 	_, ok, err = src.BeginExport(ctx, nil)
 	require.Error(t, err)
-	assert.ErrorIs(t, err, postgres.ErrVectorSourceNotReady)
+	require.ErrorIs(t, err, storage.ErrVectorSourceNotReady)
 	assert.False(t, ok)
 }
 
 func TestVectorPushSourceRoundTrip(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	cfg := enabledVectorConfig(t)
 	buildTestVectorsDB(t, cfg)
 
@@ -265,13 +278,14 @@ func TestVectorPushSourceRoundTrip(t *testing.T) {
 	)
 	require.NoError(t, err)
 	defer ix.Close()
-	exp, ok, err := ix.ActiveExport(ctx)
+	raw, ok, err := ix.BeginExport(ctx, nil)
 	require.NoError(t, err)
 	require.True(t, ok)
-	want, wantHash, err := ix.ExportSessionDocs(ctx, exp.Ordinal, "session-1")
+	defer raw.Close()
+	want, wantHash, err := raw.SessionDocs(ctx, "session-1")
 	require.NoError(t, err)
 	require.NotEmpty(t, want)
-	assert.Equal(t, hashes["session-1"], wantHash,
+	assert.Equal(t, wantHash, hashes["session-1"],
 		"export hash must match the delta-scan aggregate for an unchanged index")
 
 	docs, gotHash, err := export.SessionDocs(ctx, "session-1")
@@ -309,7 +323,7 @@ func TestCloseVectorPushSource(t *testing.T) {
 	src := newVectorPushSource(cfg)
 	require.NotNil(t, src)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	export, ok, err := src.BeginExport(ctx, nil)
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -326,4 +340,118 @@ func TestCloseVectorPushSource(t *testing.T) {
 	assert.True(t, ok, "a closed adapter reopens lazily")
 	require.NoError(t, export.Close())
 	closePushSource(t, src)
+}
+
+func TestVectorPushExportPublishesMatchingRecipe(t *testing.T) {
+	ctx := t.Context()
+	t.Run("matching generation publishes the configured recipe", func(t *testing.T) {
+		cfg := enabledVectorConfig(t)
+		cfg.Vector.Embeddings.QueryPrefix = "query: "
+		want := vectorGeneration(cfg.Vector.Embeddings)
+		ix, err := vector.Open(ctx, cfg.Vector.ResolvedDBPath(cfg.DataDir), false,
+			cfg.Vector.Embeddings.MaxInputChars)
+		require.NoError(t, err)
+		result, err := ix.Build(ctx, testPushUnitSource(), fakePushEncoder(), want,
+			vector.BuildOptions{})
+		require.NoError(t, err)
+		require.True(t, result.Activated)
+		require.NoError(t, ix.Close())
+
+		src := newVectorPushSource(cfg)
+		closePushSource(t, src)
+		export, ok, err := src.BeginExport(ctx, nil)
+		require.NoError(t, err)
+		require.True(t, ok)
+		defer export.Close()
+		got := export.Generation()
+		assert.Equal(t, want.Fingerprint(), got.Fingerprint)
+		assert.Equal(t, want.Params, got.Params)
+		require.NoError(t, export.Close())
+		src.(*vectorPushSource).adopted = true
+		adoptedExport, ok, err := src.BeginExport(ctx, nil)
+		require.NoError(t, err)
+		require.True(t, ok)
+		defer adoptedExport.Close()
+		assert.Equal(t, want.Fingerprint(), adoptedExport.Generation().Fingerprint)
+		assert.Nil(t, adoptedExport.Generation().Params)
+	})
+
+	t.Run("other generation publishes nothing", func(t *testing.T) {
+		cfg := enabledVectorConfig(t)
+		buildTestVectorsDB(t, cfg)
+		src := newVectorPushSource(cfg)
+		closePushSource(t, src)
+		export, ok, err := src.BeginExport(ctx, nil)
+		require.NoError(t, err)
+		require.True(t, ok)
+		defer export.Close()
+		got := export.Generation()
+		require.NotEqual(t, vectorGeneration(cfg.Vector.Embeddings).Fingerprint(), got.Fingerprint)
+		assert.Nil(t, got.Params)
+	})
+}
+
+func TestVectorPushSourceConcurrentSetupReloadSnapshot(t *testing.T) {
+	cfg := enabledVectorConfig(t)
+	cfg.Vector.Embeddings.QueryPrefix = "old query: "
+	next := cfg
+	next.DataDir = t.TempDir()
+	next.Vector.Embeddings.QueryPrefix = "new query: "
+	recipes := make(map[string]map[string]string)
+	for _, candidate := range []config.Config{cfg, next} {
+		gen := vectorGeneration(candidate.Vector.Embeddings)
+		recipes[gen.Fingerprint()] = gen.Params
+		ix, err := vector.Open(t.Context(), candidate.Vector.ResolvedDBPath(candidate.DataDir), false, candidate.Vector.Embeddings.MaxInputChars)
+		require.NoError(t, err)
+		result, err := ix.Build(t.Context(), testPushUnitSource(), fakePushEncoder(), gen, vector.BuildOptions{})
+		require.NoError(t, err)
+		require.True(t, result.Activated)
+		require.NoError(t, ix.Close())
+	}
+	require.Len(t, recipes, 2, "the reload must change the actual recipe fingerprint")
+	src := &vectorPushSource{cfg: cfg}
+	defer func() { require.NoError(t, src.Close()) }()
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var firstErr error
+	wg.Go(func() {
+		<-start
+		for range 10000 {
+			exp, ok, err := src.BeginExport(t.Context(), nil)
+			if err != nil {
+				firstErr = err
+				return
+			}
+			if !ok {
+				firstErr = errors.New("active index disappeared")
+				return
+			}
+			gen := exp.Generation()
+			want := recipes[gen.Fingerprint]
+			if len(want) == 0 || !maps.Equal(want, gen.Params) {
+				firstErr = errors.New("exported fingerprint " + gen.Fingerprint + " without its matching recipe")
+			}
+			_, err = exp.SessionDocHashes(t.Context(), nil)
+			if err := errors.Join(err, exp.Close()); err != nil {
+				firstErr = err
+			}
+			if firstErr != nil {
+				return
+			}
+		}
+	})
+	wg.Go(func() {
+		<-start
+		for i := range 100000 {
+			if i%2 == 0 {
+				src.reconfigure(next)
+			} else {
+				src.reconfigure(cfg)
+			}
+			runtime.Gosched()
+		}
+	})
+	close(start)
+	wg.Wait()
+	require.NoError(t, firstErr, "each real snapshot must retain the recipe captured with its index")
 }

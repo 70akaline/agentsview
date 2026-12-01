@@ -10,22 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestProviderCapabilitiesWatchRootsDefaultUnsupported(t *testing.T) {
-	assert.Equal(t, CapabilityUnsupported, (SourceCapabilities{}).WatchRoots)
-}
-
-func TestProviderCapabilitiesStreamingDiscoveryDefaultUnsupported(t *testing.T) {
-	assert.Equal(t, CapabilityUnsupported, (SourceCapabilities{}).StreamingDiscovery)
-}
-
-func TestProviderCapabilitiesPersistentArchiveDefaultUnsupported(t *testing.T) {
-	assert.Equal(t, CapabilityUnsupported, (SourceCapabilities{}).PersistentArchive)
-}
-
-func TestProviderCapabilitiesS3DiscoveryDefaultUnsupported(t *testing.T) {
-	assert.Equal(t, CapabilityUnsupported, (SourceCapabilities{}).S3Discovery)
-}
-
 func TestProviderCapabilitiesS3DiscoveryMatchConsumers(t *testing.T) {
 	assert.Equal(t, CapabilityUnsupported, (SourceCapabilities{}).S3Discovery,
 		"new providers must opt in explicitly")
@@ -52,6 +36,15 @@ func TestProviderCapabilitiesS3DiscoveryMatchConsumers(t *testing.T) {
 	}
 }
 
+func TestProviderCapabilitiesAppOwnedStorePaths(t *testing.T) {
+	for _, agent := range []AgentType{AgentHermes, AgentAugureDesktop, AgentPi, AgentClaude, AgentType("unknown")} {
+		for _, path := range []string{"state.db", "state.db#one", "profile#one/state.db#two", "sessions/one.jsonl", "session_one.json", ""} {
+			want := (agent == AgentHermes || agent == AgentAugureDesktop) && (path == "state.db" || path == "state.db#one" || path == "profile#one/state.db#two")
+			assert.Equalf(t, want, OwnsAppStore(agent, path), "%s: %s", agent, path)
+		}
+	}
+}
+
 func TestProviderCapabilitiesActivityHintsMatchConsumers(t *testing.T) {
 	assert.Equal(t, CapabilityUnsupported, (SourceCapabilities{}).ActivityHints,
 		"new providers must opt in explicitly")
@@ -59,9 +52,11 @@ func TestProviderCapabilitiesActivityHintsMatchConsumers(t *testing.T) {
 	for _, factory := range ProviderFactories() {
 		agent := factory.Definition().Type
 		got := factory.Capabilities().Source.ActivityHints
-		// TraeX writes the same history.jsonl at the same position relative
-		// to its sessions root, so it inherits the Codex hint reader.
-		if agent == AgentCodex || agent == AgentTraeX {
+		// Codex forks inherit the Codex hint reader through the shared
+		// provider. A fork that writes no history.jsonl (none has been
+		// observed for Augure) simply yields no hints; the capability claim
+		// itself must stay consistent with the shared factory.
+		if IsCodexFormatAgent(agent) {
 			assert.Equal(t, CapabilitySupported, got)
 			provider := factory.NewProvider(ProviderConfig{
 				Roots: []string{t.TempDir()},
@@ -82,7 +77,11 @@ func TestProviderCapabilitiesChangedPathRelevanceMatchConsumers(t *testing.T) {
 		agent := factory.Definition().Type
 		got := factory.Capabilities().Source.ChangedPathRelevance
 		if agent == AgentOpenCode || agent == AgentKilo ||
-			agent == AgentMiMoCode || agent == AgentIcodemate {
+			agent == AgentMiMoCode || agent == AgentIcodemate || agent == AgentJunie ||
+			agent == AgentCodebuff || agent == AgentVibe ||
+			agent == AgentAntigravityCLI || agent == AgentAntigravity ||
+			agent == AgentGemini || agent == AgentPi ||
+			agent == AgentOMO || agent == AgentStepCode || agent == AgentCodex {
 			assert.Equal(t, CapabilitySupported, got)
 			provider := factory.NewProvider(ProviderConfig{
 				Roots: []string{t.TempDir()},
@@ -92,6 +91,44 @@ func TestProviderCapabilitiesChangedPathRelevanceMatchConsumers(t *testing.T) {
 		}
 		assert.Equalf(t, CapabilityUnsupported, got,
 			"%s must not classify watch path relevance", agent)
+	}
+}
+
+func TestProviderCapabilitiesStoredMemberFreshnessListingMatchConsumers(t *testing.T) {
+	assert.Equal(t, CapabilityUnsupported, (SourceCapabilities{}).StoredMemberFreshnessListing,
+		"new providers must opt in explicitly")
+
+	for _, factory := range ProviderFactories() {
+		agent := factory.Definition().Type
+		got := factory.Capabilities().Source.StoredMemberFreshnessListing
+		root := t.TempDir()
+		provider := factory.NewProvider(ProviderConfig{Roots: []string{root}})
+		// Every SourceSetProvider forwards the resolver method, so the capability is the gate.
+		if agent == AgentCursorIDE {
+			assert.Equal(t, CapabilitySupported, got)
+			dbPath := filepath.Join(root, CursorIDEDBRelPath)
+			container, ok := ResolveStoredMemberFreshnessContainer(provider, dbPath)
+			assert.True(t, ok)
+			assert.Equal(t, dbPath, container)
+			continue
+		}
+		if agent == AgentHermes || agent == AgentAugureDesktop {
+			assert.Equal(t, CapabilitySupported, got)
+			if agent == AgentAugureDesktop {
+				createHermesStateDB(t, root)
+				path := filepath.Join(root, "state.db")
+				container, ok := ResolveStoredMemberFreshnessContainer(provider, path)
+				assert.True(t, ok)
+				assert.Equal(t, path, container)
+			}
+			continue
+		}
+		assert.Equalf(t, CapabilityUnsupported, got,
+			"%s must not declare a stored member freshness listing", agent)
+		_, ok := ResolveStoredMemberFreshnessContainer(
+			provider, filepath.Join(root, "x.db"),
+		)
+		assert.Falsef(t, ok, "%s must not resolve a stored freshness container", agent)
 	}
 }
 
@@ -272,9 +309,9 @@ func TestProviderCapabilitiesRequireWatchRootPlanner(t *testing.T) {
 		plan: WatchPlan{Roots: []WatchRoot{{Path: "/fallback"}}},
 	}
 
-	_, err := ResolveWatchRoots(context.Background(), provider)
+	_, err := ResolveWatchRoots(t.Context(), provider)
 	require.Error(t, err)
-	assert.ErrorIs(t, err, ErrUnsupportedProviderFeature)
+	require.ErrorIs(t, err, ErrUnsupportedProviderFeature)
 	assert.Zero(t, provider.watchPlanCalls,
 		"a false capability advertisement must not silently take the legacy path")
 }
@@ -291,7 +328,7 @@ func TestProviderCapabilitiesFallbackWatchPlanRetainsOnlyRootMetadata(t *testing
 		}}},
 	}
 
-	roots, err := ResolveWatchRoots(context.Background(), provider)
+	roots, err := ResolveWatchRoots(t.Context(), provider)
 	require.NoError(t, err)
 	assert.Equal(t, []WatchRoot{{
 		Path:        "/sessions",
@@ -315,7 +352,7 @@ func TestProviderCapabilitiesSourceSetAdapterImplementsWatchRootPlanner(t *testi
 	assert.Equal(t, CapabilitySupported, provider.Capabilities().Source.WatchRoots)
 	planner, ok := provider.(WatchRootPlanner)
 	require.True(t, ok)
-	roots, err := planner.WatchRoots(context.Background())
+	roots, err := planner.WatchRoots(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, []WatchRoot{{
 		Path:        root,
@@ -337,7 +374,8 @@ type streamingWithoutExactFactory struct{ testProviderFactory }
 
 func (factory streamingWithoutExactFactory) NewProvider(cfg ProviderConfig) Provider {
 	return &streamingWithoutExactProvider{
-		Def: factory.def, Caps: factory.caps, Config: cfg.Clone()}
+		Def: factory.def, Caps: factory.caps, Config: cfg.Clone(),
+	}
 }
 
 type streamingWithoutExactProvider struct{ testProvider }

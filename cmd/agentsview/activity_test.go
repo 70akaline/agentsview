@@ -1,8 +1,6 @@
 package main
 
 import (
-	"bytes"
-	"context"
 	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
@@ -34,24 +32,11 @@ func TestNewActivityCommand_RegistersReport(t *testing.T) {
 	assert.Equal(t, "report", sub.Name())
 }
 
-func TestActivityReportCommand_Flags(t *testing.T) {
-	cmd := newActivityReportCommand()
-	for _, name := range []string{
-		"preset", "date", "from", "to", "timezone",
-		"bucket", "project", "agent", "machine", "json", "no-sync",
-		"offline", "sessions-limit", "sessions-cursor", "sessions-sort",
-		"sessions-direction", "sessions-bucket-start", "sessions-bucket-end",
-		"sessions-report-id",
-	} {
-		assert.NotNilf(t, cmd.Flags().Lookup(name), "flag --%s must exist", name)
-	}
-}
-
 func TestResolveCLIActivitySelection(t *testing.T) {
 	t.Setenv("TZ", "America/New_York")
-	oldLocal := time.Local
-	time.Local = time.FixedZone("Eastern Standard Time", -5*60*60)
-	t.Cleanup(func() { time.Local = oldLocal })
+	oldLocal := time.Local                                         //nolint:forbidigo // Exercise report formatting and date buckets in the local calendar timezone.
+	time.Local = time.FixedZone("Eastern Standard Time", -5*60*60) //nolint:forbidigo // Exercise report formatting and date buckets in the local calendar timezone.
+	t.Cleanup(func() { time.Local = oldLocal })                    //nolint:forbidigo // Exercise report formatting and date buckets in the local calendar timezone.
 	oldNow := activityReportNow
 	activityReportNow = func() time.Time {
 		return time.Date(2026, 3, 9, 2, 30, 0, 0, time.UTC)
@@ -83,13 +68,13 @@ func TestResolveActivityReportPagesSessionsWithDirectCursor(t *testing.T) {
 		To: "2026-07-03T13:00:00Z", Timezone: "UTC", Bucket: "1h",
 		SessionsLimit: 1,
 	}
-	first, err := resolveActivityReport(base, database)
+	first, err := resolveActivityReport(t.Context(), base, database)
 	require.NoError(t, err)
 	require.Len(t, first.BySession, 1)
 	require.NotEmpty(t, first.SessionsNextCursor)
 
 	base.SessionsCursor = first.SessionsNextCursor
-	second, err := resolveActivityReport(base, database)
+	second, err := resolveActivityReport(t.Context(), base, database)
 	require.NoError(t, err)
 	require.Len(t, second.BySession, 1)
 	assert.NotEqual(t, first.BySession[0].SessionID, second.BySession[0].SessionID)
@@ -99,7 +84,7 @@ func TestResolveActivityReportCursorInheritsPagingOptions(t *testing.T) {
 	dataDir := setupExportGoldenDataDir(t)
 	database := dbtest.OpenTestDBAt(t, sessionsDBPath(dataDir))
 	database.SetCursorSecret(goldenCursorSecret)
-	first, err := resolveActivityReport(ActivityReportConfig{
+	first, err := resolveActivityReport(t.Context(), ActivityReportConfig{
 		Preset: "custom", From: "2026-07-03T10:00:00Z",
 		To: "2026-07-03T13:00:00Z", Timezone: "UTC", Bucket: "1d",
 		SessionsLimit: 1, SessionsSort: "project", SessionsDirection: "asc",
@@ -109,7 +94,7 @@ func TestResolveActivityReportCursorInheritsPagingOptions(t *testing.T) {
 	require.Len(t, first.BySession, 1)
 	require.NotEmpty(t, first.SessionsNextCursor)
 
-	second, err := resolveActivityReport(ActivityReportConfig{
+	second, err := resolveActivityReport(t.Context(), ActivityReportConfig{
 		SessionsCursor: first.SessionsNextCursor,
 	}, database)
 	require.NoError(t, err)
@@ -121,7 +106,7 @@ func TestResolveActivityReportCursorRejectsExplicitPagingMismatch(t *testing.T) 
 	dataDir := setupExportGoldenDataDir(t)
 	database := dbtest.OpenTestDBAt(t, sessionsDBPath(dataDir))
 	database.SetCursorSecret(goldenCursorSecret)
-	first, err := resolveActivityReport(ActivityReportConfig{
+	first, err := resolveActivityReport(t.Context(), ActivityReportConfig{
 		Preset: "custom", From: "2026-07-03T10:00:00Z",
 		To: "2026-07-03T13:00:00Z", Timezone: "UTC", Bucket: "1d",
 		SessionsLimit: 1, SessionsSort: "project", SessionsDirection: "asc",
@@ -145,7 +130,7 @@ func TestResolveActivityReportCursorRejectsExplicitPagingMismatch(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := ActivityReportConfig{SessionsCursor: first.SessionsNextCursor}
 			tc.change(&cfg)
-			_, pageErr := resolveActivityReport(cfg, database)
+			_, pageErr := resolveActivityReport(t.Context(), cfg, database)
 			require.EqualError(t, pageErr, "invalid sessions cursor")
 		})
 	}
@@ -165,34 +150,23 @@ func TestResolveActivityReportCursorPreservesPartialGeneration(t *testing.T) {
 		Preset: "day", Date: "2026-07-03", Timezone: "UTC",
 		SessionsLimit: 1,
 	}
-	first, err := resolveActivityReport(base, database)
+	first, err := resolveActivityReport(t.Context(), base, database)
 	require.NoError(t, err)
 	require.True(t, first.Partial)
 	require.NotEmpty(t, first.SessionsNextCursor)
 
 	now = now.Add(15 * time.Minute)
 	base.SessionsCursor = first.SessionsNextCursor
-	second, err := resolveActivityReport(base, database)
+	second, err := resolveActivityReport(t.Context(), base, database)
 	require.NoError(t, err)
 	assert.Equal(t, first.EffectiveEnd, second.EffectiveEnd)
 	assert.Equal(t, first.AsOf, second.AsOf)
 	assert.NotEqual(t, first.BySession[0].SessionID, second.BySession[0].SessionID)
 }
 
-func TestActivityReportCommand_HelpText(t *testing.T) {
-	cmd := newActivityReportCommand()
-	var buf bytes.Buffer
-	cmd.SetOut(&buf)
-	cmd.SetArgs([]string{"--help"})
-	require.NoError(t, cmd.Execute())
-	out := buf.String()
-	assert.Contains(t, out, "--preset")
-	assert.Contains(t, out, "--json")
-}
-
 func TestResolveActivityReport_BadBucket(t *testing.T) {
 	d := newTestDB(t)
-	_, err := resolveActivityReport(ActivityReportConfig{
+	_, err := resolveActivityReport(t.Context(), ActivityReportConfig{
 		Preset: "day", Date: "2026-06-16", Timezone: "UTC", Bucket: "2h",
 	}, d)
 	require.Error(t, err, "off-allow-list bucket is rejected before query")
@@ -200,7 +174,7 @@ func TestResolveActivityReport_BadBucket(t *testing.T) {
 
 func TestResolveActivityReportRejectsSessionRangePastBucketCount(t *testing.T) {
 	d := newTestDB(t)
-	_, err := resolveActivityReport(ActivityReportConfig{
+	_, err := resolveActivityReport(t.Context(), ActivityReportConfig{
 		Preset: "day", Date: "2026-06-16", Timezone: "UTC",
 		SessionsBucketStart: "287", SessionsBucketEnd: "289",
 	}, d)
@@ -209,7 +183,7 @@ func TestResolveActivityReportRejectsSessionRangePastBucketCount(t *testing.T) {
 
 func TestResolveActivityReport_JSONShape(t *testing.T) {
 	d := newTestDB(t)
-	r, err := resolveActivityReport(ActivityReportConfig{
+	r, err := resolveActivityReport(t.Context(), ActivityReportConfig{
 		Preset: "day", Date: "2026-06-16", Timezone: "UTC",
 	}, d)
 	require.NoError(t, err)
@@ -247,7 +221,7 @@ func TestActivityReport_UsesDiscoveredDaemon(t *testing.T) {
 	registerSyncRouteTestRuntime(t, dataDir, ts.URL)
 
 	out := captureStdout(t, func() {
-		runActivityReport(ActivityReportConfig{
+		runActivityReport(t.Context(), ActivityReportConfig{
 			JSON: true, Preset: "day",
 			Date: "2026-06-16", Timezone: "UTC",
 		})
@@ -268,9 +242,11 @@ func TestFetchHTTPActivityReportContinuesRequestedGeneration(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/activity/report", func(w http.ResponseWriter, _ *http.Request) {
 		reportRequests++
-		require.NoError(t, json.MarshalWrite(w, activity.Report{
+		if !assert.NoError(t, json.MarshalWrite(w, activity.Report{
 			ReportID: "fresh-report", Timezone: "UTC",
-		}))
+		})) {
+			return
+		}
 	})
 	mux.HandleFunc(
 		"/api/v1/activity/report/original-report/sessions",
@@ -281,7 +257,7 @@ func TestFetchHTTPActivityReportContinuesRequestedGeneration(t *testing.T) {
 			assert.False(t, r.URL.Query().Has("bucket_start"))
 			assert.False(t, r.URL.Query().Has("bucket_end"))
 			assert.Equal(t, "true", r.URL.Query().Get("include_report"))
-			require.NoError(t, json.MarshalWrite(w, map[string]any{
+			if !assert.NoError(t, json.MarshalWrite(w, map[string]any{
 				"report_id": "original-report",
 				"sessions":  []activity.SessionRow{{SessionID: "continued"}},
 				"total":     2,
@@ -290,14 +266,16 @@ func TestFetchHTTPActivityReportContinuesRequestedGeneration(t *testing.T) {
 					BySession:     []activity.SessionRow{{SessionID: "continued"}},
 					SessionsTotal: 2,
 				},
-			}))
+			})) {
+				return
+			}
 		},
 	)
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
 
 	report, err := fetchHTTPActivityReport(
-		context.Background(), transport{URL: ts.URL}, "", ActivityReportConfig{
+		t.Context(), transport{URL: ts.URL}, "", ActivityReportConfig{
 			Preset: "day", Date: "2026-06-16", Timezone: "UTC",
 			SessionsReportID: "original-report",
 			SessionsCursor:   "original-cursor",
@@ -471,7 +449,7 @@ func TestResolveActivityReport_PricesFreshDBUsage(t *testing.T) {
 	usage, err := json.Marshal(map[string]int{"input_tokens": 100, "output_tokens": 500})
 	require.NoError(t, err)
 	first := "first message"
-	_, err = d.WriteSessionBatchAtomic([]db.SessionBatchWrite{{
+	_, err = d.WriteSessionBatchAtomic(t.Context(), []db.SessionBatchWrite{{
 		Session: db.Session{
 			ID: "cost-1", Project: "alpha", Machine: "local", Agent: "claude",
 			StartedAt: &started, EndedAt: &ended, CreatedAt: started,
@@ -479,11 +457,15 @@ func TestResolveActivityReport_PricesFreshDBUsage(t *testing.T) {
 			RelationshipType: "root", DataVersion: 1,
 		},
 		Messages: []db.Message{
-			{SessionID: "cost-1", Ordinal: 0, Role: "user", Content: "u",
-				Timestamp: started, ContentLength: 1},
-			{SessionID: "cost-1", Ordinal: 1, Role: "assistant", Content: "a",
+			{
+				SessionID: "cost-1", Ordinal: 0, Role: "user", Content: "u",
+				Timestamp: started, ContentLength: 1,
+			},
+			{
+				SessionID: "cost-1", Ordinal: 1, Role: "assistant", Content: "a",
 				Timestamp: ended, ContentLength: 1, Model: model,
-				TokenUsage: usage, OutputTokens: 500, HasOutputTokens: true},
+				TokenUsage: usage, OutputTokens: 500, HasOutputTokens: true,
+			},
 		},
 		DataVersion: 1, ReplaceMessages: true,
 	}})
@@ -491,7 +473,7 @@ func TestResolveActivityReport_PricesFreshDBUsage(t *testing.T) {
 
 	// resolveActivityReportPriced seeds fallback pricing (Offline => no network)
 	// exactly as runActivityReport does, so removing that seeding fails here.
-	r, err := resolveActivityReportPriced(ActivityReportConfig{
+	r, err := resolveActivityReportPriced(t.Context(), ActivityReportConfig{
 		Preset: "day", Date: "2026-06-15", Timezone: "UTC", Offline: true,
 	}, d, nil)
 	require.NoError(t, err)
@@ -509,7 +491,7 @@ func TestActivityReportJSONMatchesHTTPExportMetadata(t *testing.T) {
 	seedUsageDailyExportMetadataFixture(t, database, fallbackModel)
 
 	cliOut := captureStdout(t, func() {
-		runActivityReport(ActivityReportConfig{
+		runActivityReport(t.Context(), ActivityReportConfig{
 			JSON: true, Preset: "day", Date: "2026-06-01",
 			Timezone: "UTC", Offline: true, NoSync: true,
 		})
@@ -521,13 +503,13 @@ func TestActivityReportJSONMatchesHTTPExportMetadata(t *testing.T) {
 	srv := server.New(config.Config{
 		Host: "127.0.0.1", Port: 0, DataDir: dataDir, DBPath: dbPath,
 		WriteTimeout: 30 * time.Second,
-	}, database, sync.NewEngine(database, sync.EngineConfig{
+	}, database, sync.NewEngine(t.Context(), database, sync.EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentClaude: {dataDir},
 		},
 		Machine: "test",
 	}))
-	req := httptest.NewRequest(http.MethodGet,
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
 		"http://127.0.0.1:0/api/v1/activity/report?"+
 			url.Values{
 				"preset":   {"day"},
@@ -562,18 +544,18 @@ func TestActivityReportJSONMatchesHTTPExportMetadata(t *testing.T) {
 	assert.Equal(t, cliReport.Totals.OutputTokens,
 		httpReport.Totals.OutputTokens)
 	assert.NotEmpty(t, cliReport.Buckets)
-	assert.Equal(t, len(cliReport.BySession), len(httpReport.BySession))
+	assert.Len(t, httpReport.BySession, len(cliReport.BySession))
 }
 
 func TestRunActivityReportOfflineUsesReadOnlyDBWhenWriteLockHeld(t *testing.T) {
 	dataDir := setupGoldenStatsDataDir(t)
 
-	lock, err := acquireWriteOwnerLock(context.Background(), dataDir)
+	lock, err := acquireWriteOwnerLock(t.Context(), dataDir)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, lock.Close()) }()
 
 	out := captureStdout(t, func() {
-		runActivityReport(ActivityReportConfig{
+		runActivityReport(t.Context(), ActivityReportConfig{
 			Preset:   "day",
 			Date:     "2026-04-04",
 			Timezone: "UTC",
@@ -609,5 +591,19 @@ func TestActivityReportGolden(t *testing.T) {
 	})
 	require.NoError(t, err, "activity report json golden command")
 
-	assertCatalogGolden(t, "activity_report_v7.json", []byte(stdout))
+	assertCatalogGolden(t, "activity_report_v9.json", []byte(stdout))
+}
+
+func TestActivityPageClearsPreviousContinuationCursor(t *testing.T) {
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResponse(w, `{"report_id":"report-a","sessions":[],"total":0}`)
+	}))
+	defer endpoint.Close()
+
+	report, err := fetchHTTPActivitySessionPage(t.Context(), transport{URL: endpoint.URL}, "",
+		ActivityReportConfig{SessionsLimit: 200},
+		activity.Report{ReportID: "report-a", SessionsNextCursor: "previous-page"})
+
+	require.NoError(t, err)
+	assert.Empty(t, report.SessionsNextCursor)
 }

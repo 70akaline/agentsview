@@ -1,14 +1,17 @@
 package parser
 
-import "strings"
+import (
+	"context"
+	"strings"
+)
 
 // MiMoCode uses OpenCode's storage format, but stores sessions under
 // storage/session_diff and is exposed as a distinct agent with the
 // mimocode: ID prefix. The OpenCode-format provider owns parsing and
 // relabels results through relabelOpenCodeSessionAsMiMoCode.
 
-func ListMiMoCodeSessionMeta(dbPath string) ([]OpenCodeSessionMeta, error) {
-	metas, err := ListOpenCodeSessionMeta(dbPath)
+func ListMiMoCodeSessionMeta(ctx context.Context, dbPath string) ([]OpenCodeSessionMeta, error) {
+	metas, err := ListOpenCodeSessionMeta(ctx, dbPath)
 	if err != nil {
 		return nil, err
 	}
@@ -20,14 +23,14 @@ func ListMiMoCodeSessionMeta(dbPath string) ([]OpenCodeSessionMeta, error) {
 	return metas, nil
 }
 
-func MiMoCodeSourceMtime(sourcePath string) (int64, error) {
+func MiMoCodeSourceMtime(ctx context.Context, sourcePath string) (int64, error) {
 	if sourcePath == "" {
 		return 0, nil
 	}
 	if dbPath, sessionID, ok := parseOpenCodeFormatVirtualPath(
 		mimoFmt.dbName, sourcePath,
 	); ok {
-		return openCodeSQLiteSessionMtime(dbPath, sessionID)
+		return openCodeSQLiteSessionMtime(ctx, dbPath, sessionID)
 	}
 	return openCodeStorageSessionMtime(sourcePath)
 }

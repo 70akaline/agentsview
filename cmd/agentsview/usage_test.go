@@ -2,11 +2,11 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -111,7 +112,7 @@ func TestPrintUsageStatuslineJSON(t *testing.T) {
 				},
 			}
 			out := captureStdout(t, func() {
-				printUsageStatuslineJSON(result, tc.agent, "2026-08-04")
+				require.NoError(t, printUsageStatuslineJSON(result, tc.agent, "2026-08-04"))
 			})
 
 			var got usageStatuslineReport
@@ -132,7 +133,7 @@ func TestPrintUsageStatuslineJSONKeepsExactMicrodollars(t *testing.T) {
 	}
 
 	out := captureStdout(t, func() {
-		printUsageStatuslineJSON(result, "", "2026-08-04")
+		require.NoError(t, printUsageStatuslineJSON(result, "", "2026-08-04"))
 	})
 
 	assert.Contains(t, out, `"microdollars": 25000001`)
@@ -160,6 +161,10 @@ func TestUsageDailyGolden(t *testing.T) {
 	var report db.DailyUsageResult
 	require.NoError(t, json.Unmarshal([]byte(stdout), &report))
 	assert.Equal(t, export.UsageDailySchemaVersion, report.SchemaVersion)
+	var document map[string]jsontext.Value
+	require.NoError(t, json.Unmarshal([]byte(stdout), &document))
+	_, hasMachineLabels := document["machine_labels"]
+	assert.False(t, hasMachineLabels)
 
 	assertCatalogGolden(t, "usage_daily_v6.json", []byte(stdout))
 }
@@ -183,9 +188,10 @@ func TestUsageDailyBreakdownGolden(t *testing.T) {
 		_, err = cmd.ExecuteC()
 	})
 	require.NoError(t, err, "usage daily json breakdown golden command")
-	var report db.DailyUsageResult
+	var report usageDailyDocument
 	require.NoError(t, json.Unmarshal([]byte(stdout), &report))
 	require.NotEmpty(t, report.Daily)
+	assert.Equal(t, "Golden Host", report.MachineLabels["golden-host"])
 	for _, daily := range report.Daily {
 		require.Len(t, daily.MachineBreakdowns, 1)
 		assert.Equal(t, "golden-host", daily.MachineBreakdowns[0].MachineName)
@@ -222,11 +228,15 @@ func writeGoldenCursorSecretConfig(t *testing.T, dataDir string) {
 
 func seedExportGoldenArchive(t *testing.T, database *db.DB) {
 	t.Helper()
-	ctx := context.Background()
+
+	ctx := t.Context()
 	database.SetCursorSecret(goldenCursorSecret)
 	require.NoError(t, database.SetDatabaseIDForTest(ctx, goldenDatabaseID))
 	require.NoError(t, database.SetArchiveIdentityForTest(
 		ctx, goldenArchiveID, goldenArchiveSalt,
+	))
+	require.NoError(t, database.SetSyncState(ctx,
+		db.MachineLabelKeyPrefix+"golden-host", "Golden Host",
 	))
 	require.NoError(t, database.UpsertModelPricing([]db.ModelPricing{
 		{
@@ -285,7 +295,8 @@ func seedExportGoldenArchive(t *testing.T, database *db.DB) {
 
 func seedGoldenProjectIdentities(t *testing.T, database *db.DB) {
 	t.Helper()
-	ctx := context.Background()
+
+	ctx := t.Context()
 	for _, sessionID := range []string{"remote-current", "remote-yesterday"} {
 		require.NoError(t, database.UpsertProjectIdentityObservation(ctx,
 			export.ProjectIdentityObservation{
@@ -343,6 +354,7 @@ func seedGoldenExportSession(
 	t *testing.T, database *db.DB, spec goldenExportSessionSpec,
 ) {
 	t.Helper()
+
 	session := db.Session{
 		ID:               spec.id,
 		Project:          spec.project,
@@ -362,7 +374,7 @@ func seedGoldenExportSession(
 		session.TotalOutputTokens = spec.outputTokens
 		session.HasTotalOutputTokens = true
 	}
-	require.NoError(t, database.UpsertSession(session),
+	require.NoError(t, database.UpsertSession(t.Context(), session),
 		"upsert golden session %s", spec.id)
 
 	msgs := []db.Message{
@@ -392,12 +404,12 @@ func seedGoldenExportSession(
 		msgs[1].OutputTokens = spec.outputTokens
 		msgs[1].HasOutputTokens = true
 	}
-	require.NoError(t, database.InsertMessages(msgs),
+	require.NoError(t, database.InsertMessages(t.Context(), msgs),
 		"insert golden messages %s", spec.id)
 
 	if spec.costUSD != nil {
 		ordinal := 1
-		require.NoError(t, database.ReplaceSessionUsageEvents(
+		require.NoError(t, database.ReplaceSessionUsageEvents(t.Context(),
 			spec.id, []db.UsageEvent{{
 				SessionID:      spec.id,
 				MessageOrdinal: &ordinal,
@@ -420,7 +432,7 @@ func setGoldenExportTimestamps(t *testing.T, dbPath string) {
 	defer func() {
 		require.NoError(t, conn.Close(), "close pricing timestamp db")
 	}()
-	_, err = conn.Exec(`
+	_, err = conn.ExecContext(t.Context(), `
 		UPDATE model_pricing SET updated_at = ?;
 		UPDATE genai_pricing SET updated_at = ?;
 		UPDATE sessions SET local_modified_at = ?`,
@@ -430,6 +442,7 @@ func setGoldenExportTimestamps(t *testing.T, dbPath string) {
 
 func assertGoldenBytes(t *testing.T, name string, got []byte) {
 	t.Helper()
+
 	path := filepath.Join("..", "..", "testdata", "golden", name)
 	if *updateGolden {
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755),
@@ -463,6 +476,7 @@ func assertGoldenBytes(t *testing.T, name string, got []byte) {
 
 func assertCatalogGolden(t *testing.T, name string, got []byte) {
 	t.Helper()
+
 	var metadata struct {
 		Pricing struct {
 			EffectiveRowCount int `json:"effective_row_count"`
@@ -561,7 +575,7 @@ func TestFetchHTTPDailyUsage(t *testing.T) {
 	defer ts.Close()
 
 	got, err := fetchHTTPDailyUsage(
-		context.Background(),
+		t.Context(),
 		transport{Mode: transportHTTP, URL: ts.URL},
 		"secret-token",
 		dailyUsageQuery{
@@ -595,18 +609,10 @@ func TestLocalTimezoneWindowsNameProducesServerAcceptedUsageQuery(t *testing.T) 
 	if runtime.GOOS != "windows" {
 		t.Skip("requires the Windows local timezone resolver")
 	}
-	previousTZ, hadTZ := os.LookupEnv("TZ")
-	require.NoError(t, os.Unsetenv("TZ"))
-	t.Cleanup(func() {
-		if hadTZ {
-			_ = os.Setenv("TZ", previousTZ)
-		} else {
-			_ = os.Unsetenv("TZ")
-		}
-	})
-	oldLocal := time.Local
-	time.Local = time.FixedZone("Eastern Standard Time", -5*60*60)
-	t.Cleanup(func() { time.Local = oldLocal })
+	t.Setenv("TZ", "")
+	oldLocal := time.Local                                         //nolint:forbidigo // Exercise report formatting and date buckets in the local calendar timezone.
+	time.Local = time.FixedZone("Eastern Standard Time", -5*60*60) //nolint:forbidigo // Exercise report formatting and date buckets in the local calendar timezone.
+	t.Cleanup(func() { time.Local = oldLocal })                    //nolint:forbidigo // Exercise report formatting and date buckets in the local calendar timezone.
 	expected, err := tzlocal.LocalTZ()
 	require.NoError(t, err)
 	require.NotEmpty(t, expected)
@@ -631,16 +637,16 @@ func TestLocalTimezoneWindowsNameProducesServerAcceptedUsageQuery(t *testing.T) 
 	}))
 	t.Cleanup(ts.Close)
 
-	base, err := fetchHTTPDailyUsage(context.Background(), transport{URL: ts.URL}, "",
+	base, err := fetchHTTPDailyUsage(t.Context(), transport{URL: ts.URL}, "",
 		dailyUsageQuery{Filter: db.UsageFilter{
 			Timezone: time.Now().Location().String(),
 		}, NoDefaultRange: true})
-	assert.Equal(t, db.DailyUsageResult{}, base)
+	assert.Equal(t, dailyUsageReport{}, base)
 	require.EqualError(t, err,
 		`usage summary: HTTP 400: {"error":"invalid timezone: Eastern Standard Time"}`)
 	t.Logf("base: timezone=%q error=%v", gotTimezones[0], err)
 
-	head, err := fetchHTTPDailyUsage(context.Background(), transport{URL: ts.URL}, "",
+	head, err := fetchHTTPDailyUsage(t.Context(), transport{URL: ts.URL}, "",
 		dailyUsageQuery{Filter: db.UsageFilter{
 			Timezone: localTimezone(),
 		}, NoDefaultRange: true})
@@ -659,28 +665,28 @@ func TestUsageDateForTimezoneFallsBackToUTC(t *testing.T) {
 
 func TestRunUsageDailyDefaultsToMappedLocalTimezone(t *testing.T) {
 	t.Setenv("TZ", "America/New_York")
-	oldLocal := time.Local
-	time.Local = time.FixedZone("Eastern Standard Time", -5*60*60)
-	t.Cleanup(func() { time.Local = oldLocal })
+	oldLocal := time.Local                                         //nolint:forbidigo // Exercise report formatting and date buckets in the local calendar timezone.
+	time.Local = time.FixedZone("Eastern Standard Time", -5*60*60) //nolint:forbidigo // Exercise report formatting and date buckets in the local calendar timezone.
+	t.Cleanup(func() { time.Local = oldLocal })                    //nolint:forbidigo // Exercise report formatting and date buckets in the local calendar timezone.
 	dataDir := newAgentDataDir(t)
 	var gotTimezone string
 	ts := sessionUsageRuntimeServer(t, func(w http.ResponseWriter, r *http.Request) {
 		gotTimezone = r.URL.Query().Get("timezone")
-		writeJSONResponse(w, sampleDailyUsageJSON)
+		writeUsageStreamResponse(t, w, r, sampleDailyUsageJSON)
 	})
 	registerSyncRouteTestRuntime(t, dataDir, ts.URL)
 
 	captureStdout(t, func() {
-		runUsageDaily(UsageDailyConfig{JSON: true, Offline: false})
+		runUsageDaily(t.Context(), UsageDailyConfig{JSON: true, Offline: false})
 	})
 	assert.Equal(t, "America/New_York", gotTimezone)
 }
 
 func TestRunUsageStatuslineDefaultsToMappedLocalTimezone(t *testing.T) {
 	t.Setenv("TZ", "America/New_York")
-	oldLocal := time.Local
-	time.Local = time.FixedZone("Eastern Standard Time", -5*60*60)
-	t.Cleanup(func() { time.Local = oldLocal })
+	oldLocal := time.Local                                         //nolint:forbidigo // Exercise report formatting and date buckets in the local calendar timezone.
+	time.Local = time.FixedZone("Eastern Standard Time", -5*60*60) //nolint:forbidigo // Exercise report formatting and date buckets in the local calendar timezone.
+	t.Cleanup(func() { time.Local = oldLocal })                    //nolint:forbidigo // Exercise report formatting and date buckets in the local calendar timezone.
 	dataDir := newAgentDataDir(t)
 	var gotTimezone string
 	ts := sessionUsageRuntimeServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -690,16 +696,16 @@ func TestRunUsageStatuslineDefaultsToMappedLocalTimezone(t *testing.T) {
 	registerSyncRouteTestRuntime(t, dataDir, ts.URL)
 
 	captureStdout(t, func() {
-		runUsageStatusline(UsageStatuslineConfig{JSON: true})
+		runUsageStatusline(t.Context(), UsageStatuslineConfig{JSON: true})
 	})
 	assert.Equal(t, "America/New_York", gotTimezone)
 }
 
 func TestCursorUsageWindowUsesMappedLocalTimezone(t *testing.T) {
 	t.Setenv("TZ", "America/New_York")
-	oldLocal := time.Local
-	time.Local = time.FixedZone("Eastern Standard Time", -5*60*60)
-	t.Cleanup(func() { time.Local = oldLocal })
+	oldLocal := time.Local                                         //nolint:forbidigo // Exercise report formatting and date buckets in the local calendar timezone.
+	time.Local = time.FixedZone("Eastern Standard Time", -5*60*60) //nolint:forbidigo // Exercise report formatting and date buckets in the local calendar timezone.
+	t.Cleanup(func() { time.Local = oldLocal })                    //nolint:forbidigo // Exercise report formatting and date buckets in the local calendar timezone.
 
 	loc := timeutil.LocalLocation()
 	assert.Equal(t, "America/New_York", loc.String())
@@ -708,8 +714,7 @@ func TestCursorUsageWindowUsesMappedLocalTimezone(t *testing.T) {
 	}, loc)
 	require.NoError(t, err)
 	assert.Equal(t, time.Date(2026, 3, 8, 5, 0, 0, 0, time.UTC), start)
-	assert.Equal(t,
-		time.Date(2026, 3, 9, 3, 59, 59, 999000000, time.UTC), end)
+	assert.Equal(t, time.Date(2026, 3, 9, 3, 59, 59, 999000000, time.UTC), end)
 }
 
 func TestFetchHTTPDailyUsageMissingProjectsDefaultsEmptyMap(t *testing.T) {
@@ -727,7 +732,7 @@ func TestFetchHTTPDailyUsageMissingProjectsDefaultsEmptyMap(t *testing.T) {
 	defer ts.Close()
 
 	got, err := fetchHTTPDailyUsage(
-		context.Background(),
+		t.Context(),
 		transport{Mode: transportHTTP, URL: ts.URL},
 		"",
 		dailyUsageQuery{NoDefaultRange: true},
@@ -749,7 +754,7 @@ func TestFetchHTTPDailyUsagePreservesExcludedSessionFilters(t *testing.T) {
 	defer ts.Close()
 
 	_, err := fetchHTTPDailyUsage(
-		context.Background(),
+		t.Context(),
 		transport{Mode: transportHTTP, URL: ts.URL},
 		"",
 		dailyUsageQuery{
@@ -778,7 +783,7 @@ func TestFetchHTTPDailyUsagePreservesOpenEndedRange(t *testing.T) {
 	defer ts.Close()
 
 	_, err := fetchHTTPDailyUsage(
-		context.Background(),
+		t.Context(),
 		transport{Mode: transportHTTP, URL: ts.URL},
 		"",
 		dailyUsageQuery{
@@ -804,7 +809,7 @@ func TestFetchHTTPDailyUsageAllowsDefaultRangeWhenRangeEmpty(t *testing.T) {
 	defer ts.Close()
 
 	_, err := fetchHTTPDailyUsage(
-		context.Background(),
+		t.Context(),
 		transport{Mode: transportHTTP, URL: ts.URL},
 		"",
 		dailyUsageQuery{
@@ -829,12 +834,12 @@ func TestRunUsageDailyUsesDiscoveredDaemon(t *testing.T) {
 		assert.Equal(t, "true", r.URL.Query().Get("no_default_range"))
 		assert.Equal(t, "false", r.URL.Query().Get("breakdowns"))
 		assert.Equal(t, "true", r.URL.Query().Get("session_counts"))
-		writeJSONResponse(w, sampleDailyUsageJSON)
+		writeUsageStreamResponse(t, w, r, sampleDailyUsageJSON)
 	})
 	registerSyncRouteTestRuntime(t, dataDir, ts.URL)
 
 	out := captureStdout(t, func() {
-		runUsageDaily(UsageDailyConfig{
+		runUsageDaily(t.Context(), UsageDailyConfig{
 			JSON:     true,
 			Since:    "2026-06-01",
 			Until:    "2026-06-02",
@@ -842,7 +847,7 @@ func TestRunUsageDailyUsesDiscoveredDaemon(t *testing.T) {
 		})
 	})
 
-	assert.Equal(t, "/api/v1/usage/summary", gotPath)
+	assert.Equal(t, "/api/v1/usage/summary/stream", gotPath)
 	assert.Contains(t, out, `"microdollars": 420000`)
 	assertNoLocalSessionsDB(t, dataDir)
 }
@@ -857,12 +862,12 @@ func TestRunUsageDailyResolvesDurationSince(t *testing.T) {
 	ts := sessionUsageRuntimeServer(t, func(w http.ResponseWriter, r *http.Request) {
 		gotFrom = r.URL.Query().Get("from")
 		assert.Equal(t, "true", r.URL.Query().Get("no_default_range"))
-		writeJSONResponse(w, sampleDailyUsageJSON)
+		writeUsageStreamResponse(t, w, r, sampleDailyUsageJSON)
 	})
 	registerSyncRouteTestRuntime(t, dataDir, ts.URL)
 
 	_ = captureStdout(t, func() {
-		runUsageDaily(UsageDailyConfig{
+		runUsageDaily(t.Context(), UsageDailyConfig{
 			JSON:     true,
 			Since:    "14d",
 			Timezone: "UTC",
@@ -890,18 +895,28 @@ func TestResolveUsageWindow(t *testing.T) {
 		{name: "empty passes through"},
 		{name: "duration since anchors at now", since: "14d", wantFrom: "2026-04-04"},
 		{name: "Nh duration since", since: "48h", wantFrom: "2026-04-16"},
-		{name: "duration since anchors to explicit until", since: "14d",
-			until: "2026-04-10", wantFrom: "2026-03-27", wantTo: "2026-04-10"},
-		{name: "duration since anchors to duration until", since: "7d",
-			until: "30d", wantFrom: "2026-03-12", wantTo: "2026-03-19"},
-		{name: "dates pass through", since: "2026-04-01", until: "2026-04-10",
-			wantFrom: "2026-04-01", wantTo: "2026-04-10"},
-		{name: "equal bounds are a valid single day", since: "2026-04-10",
-			until: "2026-04-10", wantFrom: "2026-04-10", wantTo: "2026-04-10"},
+		{
+			name: "duration since anchors to explicit until", since: "14d",
+			until: "2026-04-10", wantFrom: "2026-03-27", wantTo: "2026-04-10",
+		},
+		{
+			name: "duration since anchors to duration until", since: "7d",
+			until: "30d", wantFrom: "2026-03-12", wantTo: "2026-03-19",
+		},
+		{
+			name: "dates pass through", since: "2026-04-01", until: "2026-04-10",
+			wantFrom: "2026-04-01", wantTo: "2026-04-10",
+		},
+		{
+			name: "equal bounds are a valid single day", since: "2026-04-10",
+			until: "2026-04-10", wantFrom: "2026-04-10", wantTo: "2026-04-10",
+		},
 		{name: "garbage since", since: "7x", wantErrSubstring: "invalid --since"},
 		{name: "garbage until", until: "nope", wantErrSubstring: "invalid --until"},
-		{name: "inverted explicit window", since: "2026-06-20", until: "2026-06-13",
-			wantErrSubstring: "must not be after"},
+		{
+			name: "inverted explicit window", since: "2026-06-20", until: "2026-06-13",
+			wantErrSubstring: "must not be after",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -964,12 +979,12 @@ func TestRunUsageDailyTableSkipsDaemonSessionCounts(t *testing.T) {
 	var gotSessionCounts string
 	ts := sessionUsageRuntimeServer(t, func(w http.ResponseWriter, r *http.Request) {
 		gotSessionCounts = r.URL.Query().Get("session_counts")
-		writeJSONResponse(w, sampleDailyUsageJSON)
+		writeUsageStreamResponse(t, w, r, sampleDailyUsageJSON)
 	})
 	registerSyncRouteTestRuntime(t, dataDir, ts.URL)
 
 	out := captureStdout(t, func() {
-		runUsageDaily(UsageDailyConfig{Timezone: "UTC"})
+		runUsageDaily(t.Context(), UsageDailyConfig{Timezone: "UTC"})
 	})
 
 	assert.Equal(t, "false", gotSessionCounts)
@@ -983,12 +998,12 @@ func TestRunUsageDailyBreakdownUsesDaemonBreakdowns(t *testing.T) {
 	var gotBreakdowns string
 	ts := sessionUsageRuntimeServer(t, func(w http.ResponseWriter, r *http.Request) {
 		gotBreakdowns = r.URL.Query().Get("breakdowns")
-		writeJSONResponse(w, sampleDailyUsageJSON)
+		writeUsageStreamResponse(t, w, r, sampleDailyUsageJSON)
 	})
 	registerSyncRouteTestRuntime(t, dataDir, ts.URL)
 
 	_ = captureStdout(t, func() {
-		runUsageDaily(UsageDailyConfig{
+		runUsageDaily(t.Context(), UsageDailyConfig{
 			JSON:      true,
 			Breakdown: true,
 			Timezone:  "UTC",
@@ -1005,12 +1020,12 @@ func TestRunUsageDailyDefaultRangeUsesDaemonDefaults(t *testing.T) {
 	var gotQuery url.Values
 	ts := sessionUsageRuntimeServer(t, func(w http.ResponseWriter, r *http.Request) {
 		gotQuery = r.URL.Query()
-		writeJSONResponse(w, sampleDailyUsageJSON)
+		writeUsageStreamResponse(t, w, r, sampleDailyUsageJSON)
 	})
 	registerSyncRouteTestRuntime(t, dataDir, ts.URL)
 
 	out := captureStdout(t, func() {
-		runUsageDaily(UsageDailyConfig{
+		runUsageDaily(t.Context(), UsageDailyConfig{
 			JSON:     true,
 			Timezone: "UTC",
 		})
@@ -1029,12 +1044,12 @@ func TestRunUsageDailyAllPreservesEmptyRangeWithDiscoveredDaemon(t *testing.T) {
 	var gotQuery url.Values
 	ts := sessionUsageRuntimeServer(t, func(w http.ResponseWriter, r *http.Request) {
 		gotQuery = r.URL.Query()
-		writeJSONResponse(w, totalCostOnlyUsageJSON)
+		writeUsageStreamResponse(t, w, r, totalCostOnlyUsageJSON)
 	})
 	registerSyncRouteTestRuntime(t, dataDir, ts.URL)
 
 	out := captureStdout(t, func() {
-		runUsageDaily(UsageDailyConfig{
+		runUsageDaily(t.Context(), UsageDailyConfig{
 			JSON:     true,
 			All:      true,
 			Timezone: "UTC",
@@ -1054,12 +1069,12 @@ func TestRunUsageDailyNoSyncUsesDiscoveredDaemon(t *testing.T) {
 	var gotPath string
 	ts := sessionUsageRuntimeServer(t, func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
-		writeJSONResponse(w, totalCostOnlyUsageJSON)
+		writeUsageStreamResponse(t, w, r, totalCostOnlyUsageJSON)
 	})
 	registerSyncRouteTestRuntime(t, dataDir, ts.URL)
 
 	out := captureStdout(t, func() {
-		runUsageDaily(UsageDailyConfig{
+		runUsageDaily(t.Context(), UsageDailyConfig{
 			JSON:     true,
 			NoSync:   true,
 			Since:    "2026-06-01",
@@ -1068,7 +1083,7 @@ func TestRunUsageDailyNoSyncUsesDiscoveredDaemon(t *testing.T) {
 		})
 	})
 
-	assert.Equal(t, "/api/v1/usage/summary", gotPath)
+	assert.Equal(t, "/api/v1/usage/summary/stream", gotPath)
 	assert.Contains(t, out, `"microdollars": 420000`)
 	assertNoLocalSessionsDB(t, dataDir)
 }
@@ -1077,12 +1092,12 @@ func TestRunUsageDailyOfflineUsesReadOnlyDBWhenWriteLockHeld(t *testing.T) {
 	dataDir := setupGoldenStatsDataDir(t)
 	writeCustomModelPricingConfig(t, dataDir)
 
-	lock, err := acquireWriteOwnerLock(context.Background(), dataDir)
+	lock, err := acquireWriteOwnerLock(t.Context(), dataDir)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, lock.Close()) }()
 
 	out := captureStdout(t, func() {
-		runUsageDaily(UsageDailyConfig{
+		runUsageDaily(t.Context(), UsageDailyConfig{
 			JSON:     true,
 			Offline:  true,
 			Since:    "2026-04-01",
@@ -1103,12 +1118,12 @@ func TestApplyFallbackPricingPreservesReadOnlyLongContextBands(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "sessions.db")
 	writable := dbtest.OpenTestDBAt(t, dbPath)
 	startedAt := "2026-07-03T12:00:00Z"
-	require.NoError(t, writable.UpsertSession(db.Session{
+	require.NoError(t, writable.UpsertSession(t.Context(), db.Session{
 		ID: "long-context", Project: "pricing", Machine: "local", Agent: "codex",
 		StartedAt: &startedAt,
 	}))
 	ordinal := 1
-	require.NoError(t, writable.ReplaceSessionUsageEvents("long-context", []db.UsageEvent{{
+	require.NoError(t, writable.ReplaceSessionUsageEvents(t.Context(), "long-context", []db.UsageEvent{{
 		MessageOrdinal: &ordinal,
 		Source:         "codex",
 		Model:          "gpt-5.5",
@@ -1118,61 +1133,17 @@ func TestApplyFallbackPricingPreservesReadOnlyLongContextBands(t *testing.T) {
 	}}))
 	require.NoError(t, writable.Close())
 
-	readonly, err := db.OpenReadOnly(dbPath)
+	readonly, err := db.OpenReadOnly(t.Context(), dbPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, readonly.Close()) })
 	applyFallbackPricing(readonly, nil)
 
-	got, err := readonly.GetDailyUsage(context.Background(), db.UsageFilter{
+	got, err := readonly.GetDailyUsage(t.Context(), db.UsageFilter{
 		From: "2026-07-03", To: "2026-07-03", Timezone: "UTC",
 	})
 	require.NoError(t, err)
 
 	assert.Equal(t, money.Money{Microdollars: 2_720_010}, got.Totals.TotalCost)
-}
-
-func TestArchiveQueryBackendNoSyncStartsNoSyncDaemonForDailyUsage(t *testing.T) {
-	newAgentDataDir(t)
-	var started bool
-	stubStartBackgroundServeForTransport(t, func(
-		_ context.Context, cfg *config.Config, _ time.Duration,
-	) (*DaemonRuntime, error) {
-		started = true
-		assert.True(t, cfg.NoSync)
-		return &DaemonRuntime{Host: "127.0.0.1", Port: 12345}, nil
-	})
-
-	backend := resolveTestArchiveQueryBackend(t, defaultArchiveQueryPolicy(
-		func(p *archiveQueryPolicy) {
-			p.NoSync = true
-			p.AutoStart = true
-		},
-	))
-	assert.True(t, started)
-	assert.IsType(t, daemonArchiveQueryBackend{}, backend)
-}
-
-func TestArchiveQueryBackendRefusesReadOnlyDaemonForDailyUsage(t *testing.T) {
-	dataDir := newAgentDataDir(t)
-
-	var called bool
-	ts := sessionUsageRuntimeServer(t, func(w http.ResponseWriter, r *http.Request) {
-		called = true
-		w.WriteHeader(http.StatusInternalServerError)
-	})
-	registerTestRuntime(t, dataDir, ts.URL, true)
-
-	_, cleanup, err := resolveArchiveQueryBackend(
-		context.Background(), defaultArchiveQueryPolicy(
-			func(p *archiveQueryPolicy) { p.AutoStart = true },
-		),
-	)
-	if cleanup != nil {
-		t.Cleanup(cleanup)
-	}
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "read-only")
-	assert.False(t, called)
 }
 
 func TestArchiveQueryBackendOfflineSkipsDaemonForDailyUsage(t *testing.T) {
@@ -1210,7 +1181,7 @@ func TestLocalArchiveQueryDailyUsageAppliesDefaultRange(t *testing.T) {
 	upsertSession(t, d, "recent", "codex", recent)
 	upsertSession(t, d, "old", "codex", old)
 	upsertSession(t, d, "future", "codex", future)
-	require.NoError(t, d.InsertMessages([]db.Message{
+	require.NoError(t, d.InsertMessages(t.Context(), []db.Message{
 		{
 			SessionID:  "recent",
 			Ordinal:    0,
@@ -1243,20 +1214,20 @@ func TestLocalArchiveQueryDailyUsageAppliesDefaultRange(t *testing.T) {
 		offline:       true,
 		skipFreshData: true,
 	}
-	defaulted, err := backend.DailyUsage(context.Background(), dailyUsageQuery{
+	defaulted, err := backend.DailyUsage(t.Context(), dailyUsageQuery{
 		Filter: db.UsageFilter{Timezone: "UTC"},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, 10, defaulted.Totals.InputTokens)
 
-	all, err := backend.DailyUsage(context.Background(), dailyUsageQuery{
+	all, err := backend.DailyUsage(t.Context(), dailyUsageQuery{
 		Filter:         db.UsageFilter{Timezone: "UTC"},
 		NoDefaultRange: true,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, 70, all.Totals.InputTokens)
 
-	withBreakdowns, err := backend.DailyUsage(context.Background(), dailyUsageQuery{
+	withBreakdowns, err := backend.DailyUsage(t.Context(), dailyUsageQuery{
 		Filter:         db.UsageFilter{Timezone: "UTC"},
 		NoDefaultRange: true,
 		Breakdowns:     true,
@@ -1276,7 +1247,7 @@ func TestUsageDailyJSONIncludesExportMetadata(t *testing.T) {
 	require.NoError(t, database.Close())
 
 	out := captureStdout(t, func() {
-		runUsageDaily(UsageDailyConfig{
+		runUsageDaily(t.Context(), UsageDailyConfig{
 			JSON: true, Since: "2026-06-01", Until: "2026-06-01",
 			Timezone: "UTC", Offline: true, NoSync: true,
 		})
@@ -1314,21 +1285,63 @@ func TestUsageDailyJSONIncludesExportMetadata(t *testing.T) {
 		got.SessionCounts.ByProject)
 }
 
+func TestUsageDailyJSONPricesCodexAutoReviewAsLuna(t *testing.T) {
+	dataDir := testDataDir(t)
+	database := dbtest.OpenTestDBAt(t, filepath.Join(dataDir, "sessions.db"))
+	require.NoError(t, pricingrefresh.SeedFallback(database))
+	started := "2026-10-01T12:00:00Z"
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
+		ID: "usage-auto-review", Project: "shared-project", Machine: "test",
+		Agent: "codex", StartedAt: &started, EndedAt: &started,
+		CreatedAt: started, MessageCount: 1, RelationshipType: "root",
+		DataVersion: 1,
+	}))
+	require.NoError(t, database.InsertMessages(t.Context(), []db.Message{{
+		SessionID: "usage-auto-review", Ordinal: 0, Role: "assistant",
+		Timestamp: started, Model: "codex-auto-review",
+		TokenUsage: jsontext.Value(`{"cache_read_input_tokens":900000,"input_tokens":100000,"output_tokens":10000}`),
+	}}))
+	require.NoError(t, database.Close())
+
+	out := captureStdout(t, func() {
+		runUsageDaily(t.Context(), UsageDailyConfig{
+			JSON: true, Breakdown: true, Since: "2026-10-01",
+			Until: "2026-10-01", Timezone: "UTC", Offline: true, NoSync: true,
+		})
+	})
+
+	var got db.DailyUsageResult
+	require.NoError(t, json.Unmarshal([]byte(out), &got))
+	require.Len(t, got.Daily, 1)
+	require.Len(t, got.Daily[0].ModelBreakdowns, 1)
+	breakdown := got.Daily[0].ModelBreakdowns[0]
+	assert.Equal(t, "codex-auto-review", breakdown.ModelName)
+	assert.Positive(t, breakdown.Cost.Microdollars)
+	require.NotNil(t, got.Pricing)
+	require.Contains(t, got.Pricing.Models, "codex-auto-review")
+	assert.NotContains(t, got.Pricing.Models, "gpt-5.6-luna")
+	resolutions := got.Pricing.Models["codex-auto-review"].Resolutions
+	require.Len(t, resolutions, 1)
+	assert.Equal(t, "gpt-5.6-luna", resolutions[0].PricedModel)
+	assert.NotNil(t, resolutions[0].MatchedPattern)
+}
+
 func seedUsageDailyExportMetadataFixture(
 	t *testing.T, database *db.DB, fallbackModel string,
 ) {
 	t.Helper()
+
 	started := "2026-06-01T10:00:00Z"
 	ended := "2026-06-01T10:05:00Z"
 	for _, id := range []string{"reported-cost", "fallback-cost"} {
-		require.NoError(t, database.UpsertSession(db.Session{
+		require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 			ID: "usage-meta-" + id, Project: "shared-project",
 			Machine: "test", Agent: "codex", StartedAt: &started,
 			EndedAt: &ended, CreatedAt: started, MessageCount: 2,
 			UserMessageCount: 1, RelationshipType: "root", DataVersion: 1,
 		}))
 	}
-	require.NoError(t, database.InsertMessages([]db.Message{
+	require.NoError(t, database.InsertMessages(t.Context(), []db.Message{
 		{
 			SessionID: "usage-meta-reported-cost", Ordinal: 0,
 			Role: "assistant", Timestamp: started, Model: "gpt-5.1",
@@ -1341,7 +1354,7 @@ func seedUsageDailyExportMetadataFixture(
 	}))
 	cost := money.MustParseDollars("0.25")
 	ordinal := 1
-	require.NoError(t, database.ReplaceSessionUsageEvents(
+	require.NoError(t, database.ReplaceSessionUsageEvents(t.Context(),
 		"usage-meta-reported-cost", []db.UsageEvent{{
 			SessionID: "usage-meta-reported-cost", MessageOrdinal: &ordinal,
 			Source: "session", Model: "gpt-5.1", InputTokens: 100,
@@ -1442,15 +1455,23 @@ func TestNewUsageCursorCommandUsesConfigFallbacksAndSharedPagination(t *testing.
 
 	var requests []map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/teams/filtered-usage-events", r.URL.Path)
-		require.Equal(t, http.MethodPost, r.Method)
+		if !assert.Equal(t, "/teams/filtered-usage-events", r.URL.Path) {
+			return
+		}
+		if !assert.Equal(t, http.MethodPost, r.Method) {
+			return
+		}
 		user, pass, ok := r.BasicAuth()
-		require.True(t, ok, "basic auth")
+		if !assert.True(t, ok, "basic auth") {
+			return
+		}
 		assert.Equal(t, "config-key", user)
 		assert.Empty(t, pass)
 
 		var req map[string]any
-		require.NoError(t, json.UnmarshalRead(r.Body, &req), "decode request")
+		if !assert.NoError(t, json.UnmarshalRead(r.Body, &req), "decode request") {
+			return
+		}
 		requests = append(requests, req)
 
 		page, _ := req["page"].(float64)
@@ -1496,14 +1517,18 @@ func TestNewUsageCursorCommandUsesConfigFallbacksAndSharedPagination(t *testing.
 				}]
 			}`))
 		default:
-			t.Fatalf("unexpected page request: %#v", req)
+			// A 400 is not retried, so an unexpected request fails the
+			// test at once instead of after the client's retry backoff.
+			http.Error(w, fmt.Sprintf("unexpected page request: %#v", req), http.StatusBadRequest)
 		}
 	}))
 	t.Cleanup(server.Close)
 
 	origNewCursorUsageClient := newCursorUsageClient
 	newCursorUsageClient = func(apiKey string) *cursorusage.Client {
-		return cursorusage.NewClientWithBaseURL(server.URL, apiKey)
+		client := cursorusage.NewClientWithBaseURL(server.URL, apiKey)
+		client.RequestInterval = 0
+		return client
 	}
 	t.Cleanup(func() {
 		newCursorUsageClient = origNewCursorUsageClient
@@ -1523,23 +1548,23 @@ func TestNewUsageCursorCommandUsesConfigFallbacksAndSharedPagination(t *testing.
 	require.Len(t, requests, 2, "request count")
 	for _, req := range requests {
 		assert.Equal(t, "config@example.com", req["email"])
-		assert.Equal(t, float64(152683922), req["userId"])
-		assert.Equal(t, float64(1), req["pageSize"])
+		assert.InDelta(t, float64(152683922), req["userId"], 0)
+		assert.InDelta(t, float64(1), req["pageSize"], 0)
 		assert.IsType(t, float64(0), req["startDate"])
 		assert.IsType(t, float64(0), req["endDate"])
 	}
-	assert.Equal(t, float64(1), requests[0]["page"])
-	assert.Equal(t, float64(2), requests[1]["page"])
+	assert.InDelta(t, float64(1), requests[0]["page"], 0)
+	assert.InDelta(t, float64(2), requests[1]["page"], 0)
 
 	database := dbtest.OpenTestDBAt(t, filepath.Join(dataDir, "sessions.db"))
 
 	var count int
-	require.NoError(t, database.Reader().QueryRow(
+	require.NoError(t, database.Reader().QueryRow(cmd.Context(),
 		"SELECT count(*) FROM cursor_usage_events",
 	).Scan(&count))
 	assert.Equal(t, 2, count)
 
-	rows, err := database.Reader().Query(
+	rows, err := database.Reader().Query(cmd.Context(),
 		`SELECT occurred_at, model, input_tokens, output_tokens,
 			cache_write_tokens, cache_read_tokens, user_email, is_headless
 		FROM cursor_usage_events
@@ -1589,6 +1614,185 @@ func TestNewUsageCursorCommandUsesConfigFallbacksAndSharedPagination(t *testing.
 	assert.Equal(t, 3, got[1].cacheWriteTokens)
 	assert.Equal(t, 4, got[1].cacheReadTokens)
 	assert.Equal(t, 1, got[1].isHeadless)
+}
+
+func cursorUsageTestDataDir(t *testing.T) string {
+	t.Helper()
+	dataDir := testDataDir(t)
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "config.toml"), []byte("cursor_admin_api_key = 'key'\n"), 0o600))
+	return dataDir
+}
+
+func syncCursorUsage(t *testing.T, baseURL string, args ...string) error {
+	t.Helper()
+	original := newCursorUsageClient
+	newCursorUsageClient = func(key string) *cursorusage.Client {
+		c := cursorusage.NewClientWithBaseURL(baseURL, key)
+		c.RequestInterval = 0
+		c.DailyRequestInterval = 0
+		return c
+	}
+	t.Cleanup(func() { newCursorUsageClient = original })
+	cmd := newUsageCursorCommand()
+	cmd.SetArgs(args)
+	return cmd.Execute()
+}
+
+func TestCursorSyncImportsBillingWhileRebuildPending(t *testing.T) {
+	t.Setenv("TZ", "UTC")
+	path := filepath.Join(cursorUsageTestDataDir(t), "sessions.db")
+	database := dbtest.OpenTestDBAt(t, path)
+	require.NoError(t, database.Close())
+	raw, err := sql.Open("sqlite3", path)
+	require.NoError(t, err)
+	defer raw.Close()
+	_, err = raw.ExecContext(t.Context(), "PRAGMA user_version = 1048760") // Archive-only version 184.
+	require.NoError(t, err)
+	var rosterCalls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/teams/daily-usage-data" {
+			rosterCalls++
+			_, _ = w.Write([]byte(`{"data":[{"userId":12}],"pagination":{"hasNextPage":false}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"totalUsageEventsCount":1,"usageEvents":[{"timestamp":"2026-07-28T10:03:00Z","model":"model-a","tokenUsage":{"outputTokens":7}}]}`))
+	}))
+	defer server.Close()
+	require.NoError(t, syncCursorUsage(t, server.URL, "--since", "2026-07-28", "--until", "2026-07-28"))
+	assert.Zero(t, rosterCalls)
+	var account, stamp string
+	var tokens int
+	require.NoError(t, raw.QueryRowContext(t.Context(), "SELECT output_tokens, account_user_id, account_polled_at FROM cursor_usage_events WHERE model='model-a'").Scan(&tokens, &account, &stamp))
+	assert.Equal(t, 7, tokens)
+	assert.Empty(t, account)
+	assert.Empty(t, stamp)
+}
+
+func TestCursorSyncMatchesMembers(t *testing.T) {
+	t.Setenv("TZ", "UTC")
+	for _, tc := range []struct {
+		name          string
+		priorModel    string
+		priorAccount  string
+		wantAccount   string
+		secondEmpty   bool
+		secondFails   bool
+		rosterFails   bool
+		priorRetained bool
+	}{
+		{name: "single", priorModel: "other-team", priorAccount: "99", wantAccount: "12", secondEmpty: true, priorRetained: true},
+		{name: "ambiguous", priorModel: "model-a", priorAccount: "12"},
+		{name: "failed member", priorModel: "model-a", priorAccount: "99", wantAccount: "99", secondFails: true},
+		{name: "failed roster", priorModel: "other-team", priorAccount: "99", rosterFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := cursorUsageTestDataDir(t)
+			database := dbtest.OpenTestDBAt(t, filepath.Join(dataDir, "sessions.db"))
+			prior := db.CursorUsageEvent{OccurredAt: "2026-07-28T10:03:00Z", Model: tc.priorModel, OutputTokens: 7}
+			require.NoError(t, database.InsertCursorUsageEvents(t.Context(), []db.CursorUsageEvent{prior}))
+			priorTime := time.Date(2026, 7, 29, 1, 0, 0, 0, time.UTC)
+			require.NoError(t, database.RecordCursorAccountPoll(t.Context(), map[string][]string{tc.priorAccount: {db.CursorUsageEventDedupKey(prior)}}, priorTime, []db.CursorAccountHour{{UserID: tc.priorAccount, Start: time.Date(2026, 7, 28, 10, 0, 0, 0, time.UTC)}}))
+			require.NoError(t, database.Close())
+			var requests []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				if !assert.NoError(t, json.UnmarshalRead(r.Body, &body)) {
+					return
+				}
+				if r.URL.Path == "/teams/daily-usage-data" {
+					if tc.rosterFails {
+						http.Error(w, "forbidden", http.StatusForbidden)
+						return
+					}
+					_, _ = w.Write([]byte(`{"data":[{"userId":12,"isActive":false},{"userId":34}],"pagination":{"hasNextPage":false}}`))
+					return
+				}
+				assert.Equal(t, "/teams/filtered-usage-events", r.URL.Path)
+				id, _ := body["userId"].(float64)
+				requests = append(requests, fmt.Sprint(id))
+				if id == 34 && tc.secondFails {
+					http.Error(w, "failed", http.StatusBadRequest)
+					return
+				}
+				if id == 34 && tc.secondEmpty {
+					_, _ = w.Write([]byte(`{"totalUsageEventsCount":0,"usageEvents":[]}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"totalUsageEventsCount":1,"usageEvents":[{"timestamp":"2026-07-28T10:03:00Z","model":"model-a","tokenUsage":{"outputTokens":7}}]}`))
+			}))
+			defer server.Close()
+			stderr := captureStderr(t, func() {
+				require.NoError(t, syncCursorUsage(t, server.URL, "--since", "2026-07-28", "--until", "2026-07-28"))
+			})
+			if tc.secondFails || tc.rosterFails {
+				assert.Contains(t, stderr, "Cursor account reporting could not be refreshed")
+			}
+			if tc.rosterFails {
+				assert.Equal(t, []string{"0"}, requests)
+			} else {
+				assert.Equal(t, []string{"0", "12", "34"}, requests)
+			}
+			database = dbtest.OpenTestDBAt(t, filepath.Join(dataDir, "sessions.db"))
+			var account, stamp string
+			require.NoError(t, database.Reader().QueryRow(t.Context(), `SELECT account_user_id, account_polled_at FROM cursor_usage_events WHERE model='model-a'`).Scan(&account, &stamp))
+			assert.Equal(t, tc.wantAccount, account)
+			if tc.secondFails {
+				assert.Equal(t, "2026-07-29T01:00:00.000000Z", stamp)
+			}
+			if tc.rosterFails {
+				var tokens int
+				require.NoError(t, database.Reader().QueryRow(t.Context(), `SELECT output_tokens FROM cursor_usage_events WHERE model='model-a'`).Scan(&tokens))
+				assert.Equal(t, 7, tokens)
+			}
+			if tc.priorRetained {
+				require.NoError(t, database.Reader().QueryRow(t.Context(), `SELECT account_user_id, account_polled_at FROM cursor_usage_events WHERE model='other-team'`).Scan(&account, &stamp))
+				assert.Equal(t, "99", account)
+				assert.Equal(t, "2026-07-29T01:00:00.000000Z", stamp)
+			}
+		})
+	}
+}
+
+func TestCursorSyncDoesNotCoverIncompleteHours(t *testing.T) {
+	for _, tc := range []struct {
+		name, tz, since, until, events string
+		want                           map[string]string
+	}{
+		{"partial boundaries", "Asia/Kathmandu", "2026-07-28", "2026-07-28", `[{"timestamp":"2026-07-27T18:20:00Z","model":"first-partial"},{"timestamp":"2026-07-27T19:00:00Z","model":"first-full"},{"timestamp":"2026-07-28T17:59:00Z","model":"last-full"},{"timestamp":"2026-07-28T18:05:00Z","model":"last-partial"}]`, map[string]string{"first-partial": "", "first-full": "12", "last-full": "12", "last-partial": ""}},
+		{"open hour", "UTC", "", "", "", map[string]string{"closed": "12", "open": ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := cursorUsageTestDataDir(t)
+			t.Setenv("TZ", tc.tz)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/teams/daily-usage-data" {
+					_, _ = w.Write([]byte(`{"data":[{"userId":12}],"pagination":{"hasNextPage":false}}`))
+					return
+				}
+				if tc.name == "open hour" && tc.events == "" {
+					// The sync captures its closed-hour boundary before this request.
+					now := time.Now().UTC()
+					tc.events = fmt.Sprintf(`[{"timestamp":%q,"model":"closed"},{"timestamp":%q,"model":"open"}]`, now.Add(-24*time.Hour).Truncate(time.Hour).Format(time.RFC3339), now.Format(time.RFC3339))
+				}
+				_, _ = fmt.Fprintf(w, `{"totalUsageEventsCount":%d,"usageEvents":%s}`, len(tc.want), tc.events)
+			}))
+			defer server.Close()
+			if tc.name == "open hour" {
+				now := time.Now().UTC()
+				current := now.Truncate(time.Hour)
+				tc.since = current.Add(-48 * time.Hour).Format("2006-01-02")
+				tc.until = current.Add(48 * time.Hour).Format("2006-01-02")
+			}
+			require.NoError(t, syncCursorUsage(t, server.URL, "--since", tc.since, "--until", tc.until))
+			database := dbtest.OpenTestDBAt(t, filepath.Join(dataDir, "sessions.db"))
+			for model, want := range tc.want {
+				var account, stamp string
+				require.NoError(t, database.Reader().QueryRow(t.Context(), `SELECT account_user_id, account_polled_at FROM cursor_usage_events WHERE model=?`, model).Scan(&account, &stamp))
+				assert.Equal(t, want, account, model)
+				assert.Equal(t, want != "", stamp != "", model)
+			}
+		})
+	}
 }
 
 func TestResolveCursorUsageWindowUntilOnlyUsesDefaultLookback(t *testing.T) {
@@ -1659,8 +1863,10 @@ func TestNewUsageCursorCommandExplicitMemberFilterDoesNotReuseConfigSibling(t *t
 
 			var request map[string]any
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				require.NoError(t, json.UnmarshalRead(r.Body, &request),
-					"decode request")
+				if !assert.NoError(t, json.UnmarshalRead(r.Body, &request),
+					"decode request") {
+					return
+				}
 				_, _ = w.Write([]byte(`{
 					"totalUsageEventsCount": 0,
 					"usageEvents": []
@@ -1670,7 +1876,9 @@ func TestNewUsageCursorCommandExplicitMemberFilterDoesNotReuseConfigSibling(t *t
 
 			origNewCursorUsageClient := newCursorUsageClient
 			newCursorUsageClient = func(apiKey string) *cursorusage.Client {
-				return cursorusage.NewClientWithBaseURL(server.URL, apiKey)
+				client := cursorusage.NewClientWithBaseURL(server.URL, apiKey)
+				client.RequestInterval = 0
+				return client
 			}
 			t.Cleanup(func() {
 				newCursorUsageClient = origNewCursorUsageClient
@@ -1791,12 +1999,12 @@ const zeroTotalsCopilotUsageJSON = `{
 func TestRunUsageDailyHintsNoTokenDataForCopilot(t *testing.T) {
 	dataDir := newAgentDataDir(t)
 	ts := sessionUsageRuntimeServer(t, func(w http.ResponseWriter, r *http.Request) {
-		writeJSONResponse(w, zeroTotalsCopilotUsageJSON)
+		writeUsageStreamResponse(t, w, r, zeroTotalsCopilotUsageJSON)
 	})
 	registerSyncRouteTestRuntime(t, dataDir, ts.URL)
 
 	stderr := captureStderr(t, func() {
-		runUsageDaily(UsageDailyConfig{Agent: "copilot", Timezone: "UTC"})
+		runUsageDaily(t.Context(), UsageDailyConfig{Agent: "copilot", Timezone: "UTC"})
 	})
 
 	assert.Contains(t, stderr, "Copilot")
@@ -1806,12 +2014,12 @@ func TestRunUsageDailyHintsNoTokenDataForCopilot(t *testing.T) {
 func TestRunUsageDailyNoHintWithoutAgentFilter(t *testing.T) {
 	dataDir := newAgentDataDir(t)
 	ts := sessionUsageRuntimeServer(t, func(w http.ResponseWriter, r *http.Request) {
-		writeJSONResponse(w, zeroTotalsCopilotUsageJSON)
+		writeUsageStreamResponse(t, w, r, zeroTotalsCopilotUsageJSON)
 	})
 	registerSyncRouteTestRuntime(t, dataDir, ts.URL)
 
 	stderr := captureStderr(t, func() {
-		runUsageDaily(UsageDailyConfig{Timezone: "UTC"})
+		runUsageDaily(t.Context(), UsageDailyConfig{Timezone: "UTC"})
 	})
 
 	assert.NotContains(t, stderr, "token")
@@ -1820,12 +2028,12 @@ func TestRunUsageDailyNoHintWithoutAgentFilter(t *testing.T) {
 func TestRunUsageDailyNoHintWhenDataPresent(t *testing.T) {
 	dataDir := newAgentDataDir(t)
 	ts := sessionUsageRuntimeServer(t, func(w http.ResponseWriter, r *http.Request) {
-		writeJSONResponse(w, sampleDailyUsageJSON)
+		writeUsageStreamResponse(t, w, r, sampleDailyUsageJSON)
 	})
 	registerSyncRouteTestRuntime(t, dataDir, ts.URL)
 
 	stderr := captureStderr(t, func() {
-		runUsageDaily(UsageDailyConfig{Agent: "codex", Timezone: "UTC"})
+		runUsageDaily(t.Context(), UsageDailyConfig{Agent: "codex", Timezone: "UTC"})
 	})
 
 	assert.NotContains(t, stderr, "token-usage")
@@ -1877,4 +2085,156 @@ func TestNoTokenDataNote(t *testing.T) {
 				noTokenDataNote(tc.agent, tc.totals))
 		})
 	}
+}
+
+func TestCursorSyncAllSkipsEmptyRosterWindows(t *testing.T) {
+	type rosterRange struct {
+		Start int64 `json:"startDate"`
+		End   int64 `json:"endDate"`
+	}
+	for _, tc := range []struct {
+		name   string
+		events string
+		total  int
+		want   []rosterRange
+	}{
+		{name: "empty", events: `[]`},
+		{name: "sparse", total: 2, events: `[{"timestamp":"2000-01-02T10:00:00Z","model":"a"},{"timestamp":"2020-01-02T10:00:00Z","model":"b"}]`, want: []rosterRange{
+			{Start: 946080000000, End: 948672000000},
+			{Start: 1575936000000, End: 1578528000000},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cursorUsageTestDataDir(t)
+			var rosterCalls []rosterRange
+			var memberCalls []rosterRange
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/teams/daily-usage-data" {
+					var window rosterRange
+					if !assert.NoError(t, json.UnmarshalRead(r.Body, &window)) {
+						return
+					}
+					rosterCalls = append(rosterCalls, window)
+					_, _ = w.Write([]byte(`{"data":[{"userId":12}],"pagination":{"hasNextPage":false}}`))
+					return
+				}
+				var body struct {
+					Start  int64 `json:"startDate"`
+					End    int64 `json:"endDate"`
+					UserID int64 `json:"userId"`
+				}
+				if !assert.NoError(t, json.UnmarshalRead(r.Body, &body)) {
+					return
+				}
+				if body.UserID != 0 {
+					memberCalls = append(memberCalls, rosterRange{Start: body.Start, End: body.End + 1})
+					_, _ = w.Write([]byte(`{"totalUsageEventsCount":0,"usageEvents":[]}`))
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"totalUsageEventsCount":%d,"usageEvents":%s}`, tc.total, tc.events)
+			}))
+			defer server.Close()
+			require.NoError(t, syncCursorUsage(t, server.URL, "--all"))
+			assert.Equal(t, tc.want, rosterCalls)
+			assert.Equal(t, tc.want, memberCalls)
+		})
+	}
+}
+
+func TestCursorSyncRefreshesPriorAccountHours(t *testing.T) {
+	t.Setenv("TZ", "UTC")
+	dataDir := cursorUsageTestDataDir(t)
+	syncNumber := 0
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if !assert.NoError(t, json.UnmarshalRead(r.Body, &body)) {
+			return
+		}
+		if r.URL.Path == "/teams/daily-usage-data" {
+			_, _ = w.Write([]byte(`{"data":[{"userId":12}],"pagination":{"hasNextPage":false}}`))
+			return
+		}
+		if _, filtered := body["userId"]; !filtered {
+			syncNumber++
+		}
+		_, filtered := body["userId"]
+		if syncNumber == 1 || filtered {
+			_, _ = w.Write([]byte(`{"totalUsageEventsCount":1,"usageEvents":[{"timestamp":"2026-07-28T00:00:00.123Z","model":"a","tokenUsage":{"outputTokens":7}}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"totalUsageEventsCount":0,"usageEvents":[]}`))
+	})
+	// Use distinct virtual poll times so the refresh check does not depend on clock precision.
+	for _, second := range []int{0, 1} {
+		synctest.Test(t, func(t *testing.T) {
+			time.Sleep(time.Until(time.Date(2026, 8, 1, 0, 0, second, 0, time.UTC)))
+			server := httptest.NewServer(handler)
+			defer server.Close()
+			require.NoError(t, syncCursorUsage(t, server.URL, "--since", "2026-07-28", "--until", "2026-07-28"))
+		})
+	}
+	database := dbtest.OpenTestDBAt(t, filepath.Join(dataDir, "sessions.db"))
+	var account, stamp, pollStamp string
+	require.NoError(t, database.Reader().QueryRow(t.Context(), `SELECT account_user_id, account_polled_at FROM cursor_usage_events WHERE model='a'`).Scan(&account, &stamp))
+	assert.Equal(t, "12", account)
+	require.NoError(t, database.Reader().QueryRow(t.Context(), `SELECT polled_at FROM cursor_account_polls WHERE account_user_id='12' AND hour_start=1785196800`).Scan(&pollStamp))
+	assert.Greater(t, pollStamp, stamp)
+}
+
+func TestCursorSyncDefersMemberEventsUntilTeamPoll(t *testing.T) {
+	t.Setenv("TZ", "UTC")
+	synctest.Test(t, func(t *testing.T) {
+		// Move the virtual clock past the usage fixtures, then keep both polls in one tick.
+		time.Sleep(time.Until(time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)))
+		dataDir := cursorUsageTestDataDir(t)
+		const first = `{"timestamp":"2026-07-28T10:03:00Z","model":"a","tokenUsage":{"outputTokens":7}}`
+		const late = `{"timestamp":"2026-07-28T10:04:00Z","model":"b","tokenUsage":{"outputTokens":5}}`
+		database := dbtest.OpenTestDBAt(t, filepath.Join(dataDir, "sessions.db"))
+		require.NoError(t, database.InsertCursorUsageEvents(t.Context(), []db.CursorUsageEvent{{OccurredAt: "2026-07-28T10:04:00Z", Model: "b", OutputTokens: 5}}))
+		require.NoError(t, database.Close())
+		var rosterAt time.Time
+		syncNumber := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			if !assert.NoError(t, json.UnmarshalRead(r.Body, &body)) {
+				return
+			}
+			if r.URL.Path == "/teams/daily-usage-data" {
+				if syncNumber == 1 {
+					rosterAt = time.Now().UTC()
+				}
+				_, _ = w.Write([]byte(`{"data":[{"userId":12}],"pagination":{"hasNextPage":false}}`))
+				return
+			}
+			if _, filtered := body["userId"]; !filtered {
+				syncNumber++
+				if syncNumber == 1 {
+					_, _ = fmt.Fprintf(w, `{"totalUsageEventsCount":1,"usageEvents":[%s]}`, first)
+					return
+				}
+			}
+			_, _ = fmt.Fprintf(w, `{"totalUsageEventsCount":2,"usageEvents":[%s,%s]}`, first, late)
+		}))
+		defer server.Close()
+		require.NoError(t, syncCursorUsage(t, server.URL, "--since", "2026-07-28", "--until", "2026-07-28"))
+		database = dbtest.OpenTestDBAt(t, filepath.Join(dataDir, "sessions.db"))
+		var count int
+		var account, stamp string
+		require.NoError(t, database.Reader().QueryRow(t.Context(), `SELECT count(*) FROM cursor_usage_events`).Scan(&count))
+		assert.Equal(t, 2, count)
+		require.NoError(t, database.Reader().QueryRow(t.Context(), `SELECT account_user_id, account_polled_at FROM cursor_usage_events WHERE model='a'`).Scan(&account, &stamp))
+		assert.Equal(t, "12", account)
+		polledAt, err := time.Parse(time.RFC3339Nano, stamp)
+		require.NoError(t, err)
+		// Ordered calls can share a timestamp on clocks with coarse resolution.
+		assert.False(t, polledAt.After(rosterAt))
+		require.NoError(t, database.Reader().QueryRow(t.Context(), `SELECT account_user_id, account_polled_at FROM cursor_usage_events WHERE model='b'`).Scan(&account, &stamp))
+		assert.Empty(t, account)
+		assert.Empty(t, stamp)
+		require.NoError(t, database.Close())
+		require.NoError(t, syncCursorUsage(t, server.URL, "--since", "2026-07-28", "--until", "2026-07-28"))
+		database = dbtest.OpenTestDBAt(t, filepath.Join(dataDir, "sessions.db"))
+		require.NoError(t, database.Reader().QueryRow(t.Context(), `SELECT account_user_id FROM cursor_usage_events WHERE model='b'`).Scan(&account))
+		assert.Equal(t, "12", account)
+	})
 }

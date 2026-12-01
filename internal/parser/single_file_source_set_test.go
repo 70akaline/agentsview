@@ -29,19 +29,19 @@ func newShapeOnlyTestSingleFileSourceSet(root, livePath string) singleFileSource
 				return singleFileMatch{Path: path}, true
 			},
 		),
-		WithFileLookup(func(_, rawID string) (singleFileMatch, bool) {
+		WithFileLookup(func(_ context.Context, _, rawID string) (singleFileMatch, bool) {
 			if rawID != "" && IsRegularFile(livePath) {
 				return singleFileMatch{Path: livePath}, true
 			}
 			return singleFileMatch{}, false
 		}),
 		WithFileFingerprint(
-			func(singleFileSource) (SourceFingerprint, error) {
+			func(context.Context, singleFileSource) (SourceFingerprint, error) {
 				return SourceFingerprint{}, nil
 			},
 		),
 		WithFileParse(
-			func(singleFileSource, ParseRequest) ([]ParseResult, []string, error) {
+			func(context.Context, singleFileSource, ParseRequest) ([]ParseResult, []string, error) {
 				return nil, nil, nil
 			},
 		),
@@ -62,7 +62,7 @@ func TestSingleFileFindSourceRejectsStaleStoredPath(t *testing.T) {
 
 	s := newShapeOnlyTestSingleFileSourceSet(root, livePath)
 
-	src, ok, err := s.FindSource(context.Background(), FindSourceRequest{
+	src, ok, err := s.FindSource(t.Context(), FindSourceRequest{
 		StoredFilePath:     stalePath,
 		FingerprintKey:     stalePath,
 		RawSessionID:       "sess",
@@ -73,7 +73,7 @@ func TestSingleFileFindSourceRejectsStaleStoredPath(t *testing.T) {
 	assert.Equal(t, livePath, src.DisplayPath,
 		"a stale stored path must re-resolve to the live file under RequireFreshSource")
 
-	src2, ok2, err := s.FindSource(context.Background(), FindSourceRequest{
+	src2, ok2, err := s.FindSource(t.Context(), FindSourceRequest{
 		StoredFilePath: stalePath,
 		FingerprintKey: stalePath,
 		RawSessionID:   "sess",
@@ -106,22 +106,22 @@ func TestSingleFileWatchRootsDropsParserOnlyGlobs(t *testing.T) {
 				return singleFileMatch{}, false
 			},
 		),
-		WithFileLookup(func(string, string) (singleFileMatch, bool) {
+		WithFileLookup(func(context.Context, string, string) (singleFileMatch, bool) {
 			return singleFileMatch{}, false
 		}),
-		WithFileFingerprint(func(singleFileSource) (SourceFingerprint, error) {
+		WithFileFingerprint(func(context.Context, singleFileSource) (SourceFingerprint, error) {
 			return SourceFingerprint{}, nil
 		}),
-		WithFileParse(func(singleFileSource, ParseRequest) ([]ParseResult, []string, error) {
+		WithFileParse(func(context.Context, singleFileSource, ParseRequest) ([]ParseResult, []string, error) {
 			return nil, nil, nil
 		}),
 	)
 
-	roots, err := set.WatchRoots(context.Background())
+	roots, err := set.WatchRoots(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, []WatchRoot{want}, roots)
 
-	plan, err := set.WatchPlan(context.Background())
+	plan, err := set.WatchPlan(t.Context())
 	require.NoError(t, err)
 	require.Len(t, plan.Roots, 1)
 	assert.Equal(t, []string{"*.jsonl", "*.meta"}, plan.Roots[0].IncludeGlobs,

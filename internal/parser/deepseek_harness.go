@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -42,6 +43,7 @@ type deepSeekHarnessResponse struct {
 	HasChunk       bool
 	Blocks         map[int64]*deepSeekHarnessBlockState
 	FinalSeen      bool
+	FinalSeq       int64
 	FinalUsage     *deepSeekHarnessUsage
 	ChunkUsage     *deepSeekHarnessUsage
 	UsageTime      int64
@@ -66,6 +68,11 @@ type deepSeekHarnessLifecycle struct {
 	HasOpenTurn  bool
 	HasOpenStep  bool
 	PendingCalls map[string]struct{}
+
+	// CanRestartOpenTurn records a non-empty next-turn inbox splice immediately
+	// before the next turn/start. Released v3 logs use that legacy restart
+	// shape instead of emitting an explicit turn/end for the interrupted turn.
+	CanRestartOpenTurn bool
 }
 
 type deepSeekHarnessCandidate struct {
@@ -92,6 +99,8 @@ func parseDeepSeekHarnessSession(
 	latestAgentPreset := ""
 	latestOwnedTime := int64(0)
 	headerSeen := false
+	hasInheritedCut := false
+	inheritedCutSeq := int64(0)
 	lastTurnEndKind := ""
 	lifecycle := deepSeekHarnessLifecycle{
 		NextTurn: 1, NextStep: 1, PendingCalls: make(map[string]struct{}),
@@ -160,11 +169,20 @@ func parseDeepSeekHarnessSession(
 			}
 			return nil
 		}
+		trackingInheritedCut := header.Version >= 2 && header.IsSeeded
 		defer func() {
-			if consumeErr == nil && event.Time > latestOwnedTime {
+			if consumeErr == nil && event.Time > latestOwnedTime &&
+				(!trackingInheritedCut || hasInheritedCut) {
 				latestOwnedTime = event.Time
 			}
 		}()
+		if trackingInheritedCut && event.Type == "session/end-seed" &&
+			deepSeekHarnessInheritedSeed(event.Data) {
+			hasInheritedCut = true
+			inheritedCutSeq = event.Seq
+			lastTurnEndKind = ""
+			currentStep = nil
+		}
 		switch event.Type {
 		case "turn/start":
 			if _, err := deepSeekHarnessEventTurn(event.Data); err != nil {
@@ -203,6 +221,18 @@ func parseDeepSeekHarnessSession(
 				return nil
 			}
 			appendCandidate(event.Seq, message)
+		case "system/message", "developer/message":
+			message, err := deepSeekHarnessSystemMessage(event)
+			if err != nil {
+				return eventError(event, err)
+			}
+			if !deepSeekHarnessSurfaceAppend(event.SurfaceOp) {
+				return nil
+			}
+			if !deepSeekHarnessMessageVisible(message) {
+				return nil
+			}
+			appendCandidate(event.Seq, message)
 		case "assistant/chunk":
 			key, chunk, err := deepSeekHarnessChunkData(event.Data)
 			if err != nil {
@@ -225,6 +255,13 @@ func parseDeepSeekHarnessSession(
 			if err != nil {
 				return eventError(event, err)
 			}
+			streamUsage, stopReason, err := deepSeekHarnessEmbeddedAssistantStream(event.Data)
+			if err != nil {
+				return eventError(event, err)
+			}
+			if usage == nil {
+				usage = streamUsage
+			}
 			message, model, err := deepSeekHarnessAssistantMessage(rawMessage, event.Time)
 			if err != nil {
 				return eventError(event, err)
@@ -237,6 +274,10 @@ func parseDeepSeekHarnessSession(
 				response.RequestModel = latestRequestModel
 			}
 			response.FinalSeen = true
+			response.FinalSeq = event.Seq
+			if stopReason != "" {
+				response.StopReason = stopReason
+			}
 			if usage != nil {
 				response.FinalUsage = usage
 				response.UsageTime = event.Time
@@ -285,6 +326,20 @@ func parseDeepSeekHarnessSession(
 			"DeepSeek Harness seedLength %d exceeds decoded event count %d",
 			scan.Header.SeedLength, scan.EventCount,
 		)
+	}
+	if hasInheritedCut {
+		candidates = slices.DeleteFunc(candidates, func(candidate deepSeekHarnessCandidate) bool {
+			return candidate.Seq < inheritedCutSeq
+		})
+		compactionUsage = slices.DeleteFunc(compactionUsage, func(record deepSeekHarnessUsageRecord) bool {
+			return record.Seq < inheritedCutSeq
+		})
+		for key, response := range responses {
+			if response.FinalSeq < inheritedCutSeq &&
+				response.FirstChunkSeq < inheritedCutSeq {
+				delete(responses, key)
+			}
+		}
 	}
 
 	for _, response := range responses {
@@ -382,8 +437,11 @@ func parseDeepSeekHarnessSession(
 		return usageEvents[i].DedupKey < usageEvents[j].DedupKey
 	})
 
-	firstMessage, userCount := firstMessageAndUserCount(messages)
-	project := ExtractProjectFromCwd(scan.Header.Cwd)
+	firstMessage, userCount, err := firstMessageAndUserCountContext(ctx, messages)
+	if err != nil {
+		return ParseResult{}, err
+	}
+	project := ExtractProjectFromCwdWithBranchContext(ctx, scan.Header.Cwd, "")
 	if project == "" {
 		project = "deepseek_harness"
 	}
@@ -396,7 +454,7 @@ func parseDeepSeekHarnessSession(
 		AgentLabel:          latestAgentPreset,
 		Cwd:                 scan.Header.Cwd,
 		SourceSessionID:     scan.Header.ID,
-		SourceVersion:       "0",
+		SourceVersion:       strconv.FormatInt(scan.Header.Version, 10),
 		MalformedLines:      scan.MalformedLines,
 		IsTruncated:         scan.Truncated,
 		FirstMessage:        firstMessage,
@@ -464,6 +522,9 @@ func validateDeepSeekHarnessSemanticEvent(event deepSeekHarnessEvent) error {
 	case "user/message":
 		_, err := deepSeekHarnessUserMessage(event)
 		return err
+	case "system/message", "developer/message":
+		_, err := deepSeekHarnessSystemMessage(event)
+		return err
 	case "assistant/chunk":
 		_, chunk, err := deepSeekHarnessChunkData(event.Data)
 		if err != nil {
@@ -508,6 +569,13 @@ func (state *deepSeekHarnessLifecycle) validate(event deepSeekHarnessEvent) erro
 		return nil
 	}
 
+	restartAfterInbox := state.CanRestartOpenTurn
+	state.CanRestartOpenTurn = false
+	if event.Type == "agent/inbox/spliced" {
+		state.CanRestartOpenTurn = deepSeekHarnessNextTurnSpliceRestart(event.Data)
+		return nil
+	}
+
 	switch event.Type {
 	case "turn/start":
 		turn, err := deepSeekHarnessEventTurn(event.Data)
@@ -515,7 +583,17 @@ func (state *deepSeekHarnessLifecycle) validate(event deepSeekHarnessEvent) erro
 			return err
 		}
 		if state.HasOpenTurn {
-			return fmt.Errorf("turn/start %d while turn %d is still open", turn, state.OpenTurn)
+			switch {
+			case restartAfterInbox && !state.HasOpenStep && turn == state.OpenTurn+1:
+				state.HasOpenTurn = false
+				state.OpenTurn = 0
+				state.NextTurn = turn
+				clear(state.PendingCalls)
+			default:
+				return fmt.Errorf(
+					"turn/start %d while turn %d is still open", turn, state.OpenTurn,
+				)
+			}
 		}
 		if turn != state.NextTurn {
 			return fmt.Errorf("turn/start expected turn %d, got %d", state.NextTurn, turn)
@@ -579,7 +657,7 @@ func (state *deepSeekHarnessLifecycle) validate(event deepSeekHarnessEvent) erro
 		clear(state.PendingCalls)
 		state.HasOpenStep = false
 		state.NextStep++
-	case "assistant/chunk", "assistant/message":
+	case "assistant/chunk", "assistant/message", "developer/message":
 		key, err := deepSeekHarnessEventTurnStep(event.Data)
 		if err != nil {
 			return err
@@ -622,11 +700,43 @@ func (state *deepSeekHarnessLifecycle) validate(event deepSeekHarnessEvent) erro
 	return nil
 }
 
+func deepSeekHarnessInheritedSeed(raw jsontext.Value) bool {
+	fields, err := decodeDeepSeekHarnessObject(raw)
+	if err != nil {
+		return false
+	}
+	rawInherited, ok := fields["inherited"]
+	if !ok {
+		return false
+	}
+	var inherited bool
+	if err := json.Unmarshal(rawInherited, &inherited); err != nil {
+		return false
+	}
+	return inherited
+}
+
+func deepSeekHarnessNextTurnSpliceRestart(raw jsontext.Value) bool {
+	fields, err := decodeDeepSeekHarnessObject(raw)
+	if err != nil {
+		return false
+	}
+	target, err := deepSeekHarnessRequiredString(fields, "target")
+	if err != nil || target != "next-turn" {
+		return false
+	}
+	var inserted []jsontext.Value
+	if err := json.Unmarshal(fields["inserted"], &inserted); err != nil {
+		return false
+	}
+	return len(inserted) > 0
+}
+
 func deepSeekHarnessOpenNumber(value int64, present bool) string {
 	if !present {
 		return "none"
 	}
-	return fmt.Sprintf("%d", value)
+	return strconv.FormatInt(value, 10)
 }
 
 func eventError(event deepSeekHarnessEvent, err error) error {
@@ -794,81 +904,191 @@ func deepSeekHarnessAssistantData(raw jsontext.Value) (
 	return key, message, usage, nil
 }
 
+// deepSeekHarnessEmbeddedAssistantStream reads the generation-2+ assistant
+// message stream envelope for settlement facts Agentsview renders: the usage
+// fallback when the outer data omits it, and the terminal finish reason.
+func deepSeekHarnessEmbeddedAssistantStream(raw jsontext.Value) (
+	*deepSeekHarnessUsage, string, error,
+) {
+	fields, err := decodeDeepSeekHarnessObject(raw)
+	if err != nil {
+		return nil, "", errors.New("assistant data is not an object")
+	}
+	rawStream, ok := fields["stream"]
+	if !ok {
+		return nil, "", nil
+	}
+	var stream []jsontext.Value
+	if err := json.Unmarshal(rawStream, &stream); err != nil {
+		return nil, "", errors.New("assistant stream is not an array")
+	}
+	var usage *deepSeekHarnessUsage
+	stopReason := ""
+	for _, rawItem := range stream {
+		item, err := decodeDeepSeekHarnessObject(rawItem)
+		if err != nil {
+			return nil, "", errors.New("assistant stream item is not an object")
+		}
+		rawChunk, ok := item["chunk"]
+		if !ok {
+			continue
+		}
+		chunk, err := decodeDeepSeekHarnessObject(rawChunk)
+		if err != nil {
+			return nil, "", errors.New("assistant stream chunk is not an object")
+		}
+		chunkType, err := deepSeekHarnessRequiredString(chunk, "type")
+		if err != nil {
+			return nil, "", err
+		}
+		switch chunkType {
+		case "usage":
+			rawUsage, ok := chunk["usage"]
+			if !ok {
+				return nil, "", errors.New("assistant stream usage has no usage")
+			}
+			parsed, err := parseDeepSeekHarnessUsage(rawUsage)
+			if err != nil {
+				return nil, "", err
+			}
+			usage = &parsed
+		case "finish":
+			rawReason, ok := chunk["reason"]
+			if !ok {
+				return nil, "", errors.New("assistant stream finish has no reason")
+			}
+			reason, err := decodeDeepSeekHarnessObject(rawReason)
+			if err != nil {
+				return nil, "", errors.New("assistant stream finish reason is not an object")
+			}
+			kind, err := deepSeekHarnessRequiredString(reason, "kind")
+			if err != nil || kind == "" {
+				return nil, "", errors.New("assistant stream finish reason has no kind")
+			}
+			stopReason = kind
+		}
+	}
+	return usage, stopReason, nil
+}
+
 func deepSeekHarnessUserMessage(event deepSeekHarnessEvent) (ParsedMessage, error) {
-	message, source, _, err := deepSeekHarnessMessageEnvelope(event.Data, "user")
+	envelope, err := deepSeekHarnessMessageEnvelope(event.Data, "user")
 	if err != nil {
 		return ParsedMessage{}, err
 	}
-	parsed, err := parseDeepSeekHarnessContent(message, event.Time)
+	parsed, err := parseDeepSeekHarnessContent(envelope.Content, event.Time, false)
 	if err != nil {
 		return ParsedMessage{}, err
 	}
 	parsed.Role = RoleUser
-	parsed.IsSystem = source != "user"
-	parsed.SourceType = source
+	parsed.IsSystem = envelope.SourceKind != "user"
+	parsed.SourceType = envelope.SourceKind
+	parsed.SourceUUID = envelope.ID
+	return parsed, nil
+}
+
+func deepSeekHarnessSystemMessage(event deepSeekHarnessEvent) (ParsedMessage, error) {
+	fields, err := decodeDeepSeekHarnessObject(event.Data)
+	if err != nil {
+		return ParsedMessage{}, errors.New("system message data is not an object")
+	}
+	rawMessage, ok := fields["message"]
+	if !ok {
+		return ParsedMessage{}, errors.New("system message data has no message")
+	}
+	role := "system"
+	if event.Type == "developer/message" {
+		role = "developer"
+	}
+	envelope, err := deepSeekHarnessMessageEnvelope(rawMessage, role)
+	if err != nil {
+		return ParsedMessage{}, err
+	}
+	parsed, err := parseDeepSeekHarnessContent(envelope.Content, event.Time, role == "developer")
+	if err != nil {
+		return ParsedMessage{}, err
+	}
+	parsed.Role = RoleSystem
+	parsed.IsSystem = true
+	parsed.SourceType = envelope.SourceKind
+	parsed.SourceUUID = envelope.ID
 	return parsed, nil
 }
 
 func deepSeekHarnessAssistantMessage(
 	raw jsontext.Value, eventTime int64,
 ) (ParsedMessage, string, error) {
-	message, source, model, err := deepSeekHarnessMessageEnvelope(raw, "assistant")
+	envelope, err := deepSeekHarnessMessageEnvelope(raw, "assistant")
 	if err != nil {
 		return ParsedMessage{}, "", err
 	}
-	if source != "model" {
+	if envelope.SourceKind != "model" {
 		return ParsedMessage{}, "", errors.New("assistant source is not model")
 	}
-	parsed, err := parseDeepSeekHarnessContent(message, eventTime)
+	parsed, err := parseDeepSeekHarnessContent(envelope.Content, eventTime, false)
 	if err != nil {
 		return ParsedMessage{}, "", err
 	}
 	parsed.Role = RoleAssistant
-	parsed.Model = model
-	return parsed, model, nil
+	parsed.Model = envelope.Model
+	parsed.SourceUUID = envelope.ID
+	return parsed, envelope.Model, nil
+}
+
+// deepSeekHarnessEnvelope is a validated Harness message envelope. ID is the
+// native message identity, which Harness keeps across every representation
+// of the message, including generation migrations.
+type deepSeekHarnessEnvelope struct {
+	ID         string
+	Content    jsontext.Value
+	SourceKind string
+	Model      string
 }
 
 func deepSeekHarnessMessageEnvelope(
 	raw jsontext.Value, wantRole string,
-) (content jsontext.Value, sourceKind, model string, err error) {
+) (deepSeekHarnessEnvelope, error) {
 	fields, err := decodeDeepSeekHarnessObject(raw)
 	if err != nil {
-		return nil, "", "", errors.New("message is not an object")
+		return deepSeekHarnessEnvelope{}, errors.New("message is not an object")
 	}
 	id, err := deepSeekHarnessRequiredString(fields, "id")
 	if err != nil || id == "" {
-		return nil, "", "", errors.New("message has invalid id")
+		return deepSeekHarnessEnvelope{}, errors.New("message has invalid id")
 	}
 	role, err := deepSeekHarnessRequiredString(fields, "role")
 	if err != nil || role != wantRole {
-		return nil, "", "", fmt.Errorf("message role is not %q", wantRole)
+		return deepSeekHarnessEnvelope{}, fmt.Errorf("message role is not %q", wantRole)
 	}
 	content, ok := fields["content"]
 	if !ok {
-		return nil, "", "", errors.New("message has no content")
+		return deepSeekHarnessEnvelope{}, errors.New("message has no content")
 	}
 	source, err := decodeDeepSeekHarnessObject(fields["source"])
 	if err != nil {
-		return nil, "", "", errors.New("message source is not an object")
+		return deepSeekHarnessEnvelope{}, errors.New("message source is not an object")
 	}
-	sourceKind, err = deepSeekHarnessRequiredString(source, "kind")
+	sourceKind, err := deepSeekHarnessRequiredString(source, "kind")
 	if err != nil || sourceKind == "" {
-		return nil, "", "", errors.New("message source has invalid kind")
+		return deepSeekHarnessEnvelope{}, errors.New("message source has invalid kind")
 	}
+	model := ""
 	if sourceKind == "model" {
 		model, err = deepSeekHarnessRequiredString(source, "model")
 		if err != nil || model == "" {
-			return nil, "", "", errors.New("model message source has invalid model")
+			return deepSeekHarnessEnvelope{}, errors.New("model message source has invalid model")
 		}
 		if provider, err := deepSeekHarnessRequiredString(source, "provider"); err != nil || provider == "" {
-			return nil, "", "", errors.New("model message source has invalid provider")
+			return deepSeekHarnessEnvelope{}, errors.New("model message source has invalid provider")
 		}
 	}
-	return content, sourceKind, model, nil
+	return deepSeekHarnessEnvelope{
+		ID: id, Content: content, SourceKind: sourceKind, Model: model,
+	}, nil
 }
 
 func parseDeepSeekHarnessContent(
-	raw jsontext.Value, eventTime int64,
+	raw jsontext.Value, eventTime int64, allowToolChanges bool,
 ) (ParsedMessage, error) {
 	var blocks []jsontext.Value
 	if err := json.Unmarshal(raw, &blocks); err != nil {
@@ -893,17 +1113,32 @@ func parseDeepSeekHarnessContent(
 				return ParsedMessage{}, err
 			}
 			visible = append(visible, text)
+		case "tool-addition", "tool-removal":
+			if !allowToolChanges {
+				return ParsedMessage{}, deepSeekHarnessUnsupportedError{message: fmt.Sprintf(
+					"unsupported content block type %q", blockType,
+				)}
+			}
+			name, err := deepSeekHarnessRequiredString(fields, "toolName")
+			if err != nil || name == "" {
+				return ParsedMessage{}, errors.New("developer tool change has invalid toolName")
+			}
+			text := "Tool added: " + name
+			if blockType == "tool-removal" {
+				text = "Tool removed: " + name
+			}
+			visible = append(visible, text)
 		case "reasoning":
 			text, err := deepSeekHarnessRequiredString(fields, "text")
 			if err != nil {
 				return ParsedMessage{}, err
 			}
 			thinking = append(thinking, text)
-		case "image":
+		case "image", "file":
 			if _, ok := fields["attachment"]; !ok {
-				return ParsedMessage{}, errors.New("image block has no attachment")
+				return ParsedMessage{}, fmt.Errorf("%s block has no attachment", blockType)
 			}
-			visible = append(visible, "[image]")
+			visible = append(visible, "["+blockType+"]")
 		case "tool-call":
 			id, idErr := deepSeekHarnessRequiredString(fields, "id")
 			name, nameErr := deepSeekHarnessRequiredString(fields, "name")
@@ -950,7 +1185,7 @@ func parseDeepSeekHarnessContent(
 }
 
 func deepSeekHarnessContentText(raw jsontext.Value) (string, error) {
-	parsed, err := parseDeepSeekHarnessContent(raw, 0)
+	parsed, err := parseDeepSeekHarnessContent(raw, 0, false)
 	if err != nil {
 		return "", err
 	}
@@ -976,12 +1211,12 @@ func normalizeDeepSeekHarnessContentImages(
 			return nil, err
 		}
 		switch blockType {
-		case "image":
+		case "image", "file":
 			if _, ok := fields["attachment"]; !ok {
-				return nil, errors.New("image block has no attachment")
+				return nil, fmt.Errorf("%s block has no attachment", blockType)
 			}
 			block, _ = json.Marshal(map[string]any{
-				"type": "text", "text": "[image]",
+				"type": "text", "text": "[" + blockType + "]",
 			}, json.Deterministic(true))
 		case "tool-result":
 			content, ok := fields["content"]
@@ -1022,15 +1257,27 @@ func deepSeekHarnessToolResultData(
 		return deepSeekHarnessTurnStep{}, ParsedMessage{}, false, "",
 			errors.New("tool result data has no message")
 	}
-	content, source, _, err := deepSeekHarnessMessageEnvelope(rawMessage, "user")
+	messageFields, err := decodeDeepSeekHarnessObject(rawMessage)
 	if err != nil {
 		return deepSeekHarnessTurnStep{}, ParsedMessage{}, false, "", err
 	}
-	if source != "tool" {
+	role := "user"
+	messageRole, err := deepSeekHarnessRequiredString(messageFields, "role")
+	if err != nil {
+		return deepSeekHarnessTurnStep{}, ParsedMessage{}, false, "", err
+	}
+	if messageRole == "tool" {
+		role = "tool"
+	}
+	envelope, err := deepSeekHarnessMessageEnvelope(rawMessage, role)
+	if err != nil {
+		return deepSeekHarnessTurnStep{}, ParsedMessage{}, false, "", err
+	}
+	content := envelope.Content
+	if envelope.SourceKind != "tool" {
 		return deepSeekHarnessTurnStep{}, ParsedMessage{}, false, "",
 			errors.New("tool result message source is not tool")
 	}
-	messageFields, _ := decodeDeepSeekHarnessObject(rawMessage)
 	sourceFields, err := decodeDeepSeekHarnessObject(messageFields["source"])
 	if err != nil {
 		return deepSeekHarnessTurnStep{}, ParsedMessage{}, false, "",
@@ -1040,6 +1287,13 @@ func deepSeekHarnessToolResultData(
 	if err != nil || sourceCallID == "" {
 		return deepSeekHarnessTurnStep{}, ParsedMessage{}, false, "",
 			errors.New("tool result source has invalid callId")
+	}
+	if role == "tool" {
+		block := map[string]any{"type": "tool-result", "toolCallId": messageFields["toolCallId"], "content": content}
+		if rawIsError, ok := messageFields["isError"]; ok {
+			block["isError"] = rawIsError
+		}
+		content, _ = json.Marshal([]any{block})
 	}
 	var rawBlocks []jsontext.Value
 	if err := json.Unmarshal(content, &rawBlocks); err != nil || len(rawBlocks) != 1 {
@@ -1053,7 +1307,7 @@ func deepSeekHarnessToolResultData(
 	}
 	isError := false
 	if rawIsError, ok := blockFields["isError"]; ok {
-		if err := json.Unmarshal(rawIsError, &isError); err != nil {
+		if err := json.Unmarshal(rawIsError, &isError); err != nil || (role == "tool" && string(rawIsError) == "null") {
 			return deepSeekHarnessTurnStep{}, ParsedMessage{}, false, "",
 				errors.New("tool result isError is not a boolean")
 		}
@@ -1073,7 +1327,7 @@ func deepSeekHarnessToolResultData(
 		}
 		errorCode = code
 	}
-	parsed, err := parseDeepSeekHarnessContent(content, event.Time)
+	parsed, err := parseDeepSeekHarnessContent(content, event.Time, false)
 	if err != nil {
 		return deepSeekHarnessTurnStep{}, ParsedMessage{}, false, "", err
 	}
@@ -1086,6 +1340,7 @@ func deepSeekHarnessToolResultData(
 	parsed.Content = ""
 	parsed.ContentLength = 0
 	parsed.SourceType = "tool"
+	parsed.SourceUUID = envelope.ID
 	return key, parsed, isError, errorCode, nil
 }
 
@@ -1152,7 +1407,7 @@ func deepSeekHarnessCompactionUsage(
 	}
 	if summary, ok := fields["summary"]; !ok {
 		return "", nil, errors.New("compaction summary has no summary content")
-	} else if _, err := parseDeepSeekHarnessContent(summary, 0); err != nil {
+	} else if _, err := parseDeepSeekHarnessContent(summary, 0, false); err != nil {
 		return "", nil, fmt.Errorf("compaction summary content: %w", err)
 	}
 	rangeFields, err := decodeDeepSeekHarnessObject(fields["shadowedRange"])
@@ -1177,7 +1432,7 @@ func deepSeekHarnessCompactionUsage(
 	}
 	rawOutput, hasRawOutput := fields["rawOutput"]
 	if hasRawOutput {
-		if _, err := parseDeepSeekHarnessContent(rawOutput, 0); err != nil {
+		if _, err := parseDeepSeekHarnessContent(rawOutput, 0, false); err != nil {
 			return "", nil, fmt.Errorf("compaction summary raw output: %w", err)
 		}
 	}
@@ -1303,7 +1558,7 @@ func applyDeepSeekHarnessChunk(
 		if !ok {
 			return errors.New("block-end has no block")
 		}
-		if _, err := parseDeepSeekHarnessContent(jsontext.Value("["+string(completed)+"]"), eventTime); err != nil {
+		if _, err := parseDeepSeekHarnessContent(jsontext.Value("["+string(completed)+"]"), eventTime, false); err != nil {
 			return err
 		}
 		blockFor(index).CompletedBlock = append(jsontext.Value(nil), completed...)
@@ -1378,7 +1633,7 @@ func buildDeepSeekHarnessPartialMessage(
 		blocks = append(blocks, encoded)
 	}
 	encoded, _ := json.Marshal(blocks)
-	message, err := parseDeepSeekHarnessContent(encoded, response.FirstChunkTime)
+	message, err := parseDeepSeekHarnessContent(encoded, response.FirstChunkTime, false)
 	if err != nil {
 		return ParsedMessage{}, err
 	}

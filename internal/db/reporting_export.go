@@ -4,9 +4,12 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"go.kenn.io/agentsview/internal/activity"
@@ -17,13 +20,39 @@ import (
 // ReportingExportOptions selects one UTC calendar date and fixes the current
 // time used to decide which hours have closed.
 type ReportingExportOptions struct {
+	ByMachine     bool
 	Date          time.Time
 	Now           time.Time
 	SchemaVersion int
+	ProjectKeys   []string
+	Bucket        string
 
 	// afterSnapshot is a deterministic test seam for proving that every source
 	// read uses the transaction established before this callback.
-	afterSnapshot func()
+	afterSnapshot   func()
+	afterSourceLoad func(reportingSourceLoadStats)
+}
+
+// ReportingDigestExportOptions selects an inclusive UTC date range and fixes
+// the current time used to decide which hours have closed.
+type ReportingDigestExportOptions struct {
+	ByMachine     bool
+	From          time.Time
+	To            time.Time
+	Now           time.Time
+	SchemaVersion int
+	ProjectKeys   []string
+	Bucket        string
+
+	afterSnapshot   func()
+	afterSourceLoad func(reportingSourceLoadStats)
+}
+
+type resolvedReportingDate struct {
+	date      time.Time
+	end       time.Time
+	hourCount int
+	complete  bool
 }
 
 // ExportReportingDay builds an hourly reporting document from one read
@@ -40,6 +69,16 @@ func (db *DB) ExportReportingDay(
 			"unsupported reporting schema version %d", schemaVersion,
 		)
 	}
+	if export.IsAccountReportingSchema(schemaVersion) && !opts.ByMachine {
+		return export.ReportingDay{}, fmt.Errorf("reporting schema %d requires --by-machine", schemaVersion)
+	}
+	if err := export.ValidateReportingProjectScope(schemaVersion, opts.ProjectKeys); err != nil {
+		return export.ReportingDay{}, err
+	}
+	bucket, err := export.ParseReportingBucket(schemaVersion, opts.Bucket)
+	if err != nil {
+		return export.ReportingDay{}, err
+	}
 	date, _, hourCount, complete, err := resolveReportingExportRange(opts)
 	if err != nil {
 		return export.ReportingDay{}, err
@@ -53,8 +92,6 @@ func (db *DB) ExportReportingDay(
 		_ = tx.Rollback()
 	}()
 
-	// Establish the snapshot before constructing the in-memory document. The
-	// following implementation stages load all source rows through this tx.
 	var snapshotMarker int
 	if err := tx.QueryRowContext(
 		ctx, "SELECT COUNT(*) FROM archive_metadata",
@@ -65,135 +102,485 @@ func (db *DB) ExportReportingDay(
 		opts.afterSnapshot()
 	}
 
-	hours, err := db.reportingHoursFromSnapshot(
-		ctx, tx, date, hourCount, schemaVersion,
+	source, err := db.loadReportingExportSource(
+		ctx, tx, date, date.Add(time.Duration(hourCount)*time.Hour), schemaVersion, opts.ProjectKeys,
 	)
 	if err != nil {
 		return export.ReportingDay{}, err
 	}
-	day, _, err := export.FinalizeReportingDay(export.ReportingDay{
-		SchemaVersion: schemaVersion,
-		Date:          date.Format("2006-01-02"),
-		Complete:      complete,
-		Hours:         hours,
-	})
-	if err != nil {
-		return export.ReportingDay{}, fmt.Errorf("finalize reporting date: %w", err)
+	if schemaVersion == export.ReportingAccountSchemaVersion {
+		if err := db.loadReportingAccountUsage(ctx, tx, date, date.Add(time.Duration(hourCount)*time.Hour), &source); err != nil {
+			return export.ReportingDay{}, err
+		}
+	}
+	if opts.afterSourceLoad != nil {
+		opts.afterSourceLoad(source.observerStats())
+	}
+	if opts.ByMachine {
+		if err := loadReportingMachineIdentity(ctx, tx, schemaVersion, db.reportingMachine, &source); err != nil {
+			return export.ReportingDay{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return export.ReportingDay{}, fmt.Errorf("commit reporting snapshot: %w", err)
 	}
+
+	hours, err := reportingHoursFromSource(
+		ctx, source.forDate(date, date.Add(time.Duration(hourCount)*time.Hour)),
+		date, hourCount, schemaVersion, opts.ProjectKeys, bucket,
+	)
+	if err != nil {
+		return export.ReportingDay{}, err
+	}
+	day := export.ReportingDay{
+		SchemaVersion: schemaVersion,
+		Date:          date.Format("2006-01-02"),
+		Complete:      complete,
+		Hours:         hours,
+	}
+	if export.IsJointReportingSchema(schemaVersion) {
+		day.BucketSeconds = int(bucket / time.Second)
+	}
+	day, _, err = export.FinalizeReportingDay(day)
+	if err != nil {
+		return export.ReportingDay{}, fmt.Errorf("finalize reporting date: %w", err)
+	}
 	return day, nil
 }
 
-func (db *DB) reportingHoursFromSnapshot(
-	ctx context.Context, tx *sql.Tx, date time.Time, hourCount, schemaVersion int,
+// ExportReportingDigest builds compact day projections from one read
+// transaction. Daily usage survivor selection and allocation still run once
+// for each date after its source rows are narrowed in memory.
+func (db *DB) ExportReportingDigest(
+	ctx context.Context, opts ReportingDigestExportOptions,
+) ([]export.ReportingDigestDay, error) {
+	schemaVersion := opts.SchemaVersion
+	if schemaVersion == 0 {
+		schemaVersion = export.ReportingSchemaVersion
+	}
+	if !export.IsSupportedReportingSchemaVersion(schemaVersion) {
+		return nil, fmt.Errorf(
+			"unsupported reporting schema version %d", schemaVersion,
+		)
+	}
+	if export.IsAccountReportingSchema(schemaVersion) && !opts.ByMachine {
+		return nil, fmt.Errorf("reporting schema %d requires --by-machine", schemaVersion)
+	}
+	if err := export.ValidateReportingProjectScope(schemaVersion, opts.ProjectKeys); err != nil {
+		return nil, err
+	}
+	bucket, err := export.ParseReportingBucket(schemaVersion, opts.Bucket)
+	if err != nil {
+		return nil, err
+	}
+	from, err := normalizeReportingDate(opts.From)
+	if err != nil {
+		return nil, err
+	}
+	to, err := normalizeReportingDate(opts.To)
+	if err != nil {
+		return nil, err
+	}
+	if from.After(to) {
+		return nil, errors.New("reporting date range must not be reversed")
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	now = now.UTC()
+
+	dates := make([]resolvedReportingDate, 0, int(to.Sub(from)/(24*time.Hour))+1)
+	unionEnd := from
+	for date := from; !date.After(to); date = date.Add(24 * time.Hour) {
+		resolvedDate, _, hourCount, complete, resolveErr := resolveReportingExportRange(ReportingExportOptions{
+			Date: date,
+			Now:  now,
+		})
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		end := resolvedDate.Add(time.Duration(hourCount) * time.Hour)
+		dates = append(dates, resolvedReportingDate{
+			date: resolvedDate, end: end,
+			hourCount: hourCount, complete: complete,
+		})
+		if end.After(unionEnd) {
+			unionEnd = end
+		}
+	}
+
+	tx, err := db.getReader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("begin reporting snapshot: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+	var snapshotMarker int
+	if err := tx.QueryRowContext(
+		ctx, "SELECT COUNT(*) FROM archive_metadata",
+	).Scan(&snapshotMarker); err != nil {
+		return nil, fmt.Errorf("establish reporting snapshot: %w", err)
+	}
+	if opts.afterSnapshot != nil {
+		opts.afterSnapshot()
+	}
+	source, err := db.loadReportingExportSource(
+		ctx, tx, from, unionEnd, schemaVersion, opts.ProjectKeys,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if schemaVersion == export.ReportingAccountSchemaVersion {
+		if err := db.loadReportingAccountUsage(ctx, tx, from, unionEnd, &source); err != nil {
+			return nil, err
+		}
+	}
+	if opts.afterSourceLoad != nil {
+		opts.afterSourceLoad(source.observerStats())
+	}
+	if opts.ByMachine {
+		if err := loadReportingMachineIdentity(ctx, tx, schemaVersion, db.reportingMachine, &source); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit reporting snapshot: %w", err)
+	}
+
+	days := make([]export.ReportingDigestDay, 0, len(dates))
+	for _, resolved := range dates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		hours, renderErr := reportingHoursFromSource(
+			ctx,
+			source.forDate(resolved.date, resolved.end),
+			resolved.date,
+			resolved.hourCount,
+			schemaVersion,
+			opts.ProjectKeys,
+			bucket,
+		)
+		if renderErr != nil {
+			return nil, renderErr
+		}
+		day := export.ReportingDay{
+			SchemaVersion: schemaVersion,
+			Date:          resolved.date.Format("2006-01-02"),
+			Complete:      resolved.complete,
+			Hours:         hours,
+		}
+		if export.IsJointReportingSchema(schemaVersion) {
+			day.BucketSeconds = int(bucket / time.Second)
+		}
+		day, _, err = export.FinalizeReportingDay(day)
+		if err != nil {
+			return nil, fmt.Errorf("finalize reporting date: %w", err)
+		}
+		days = append(days, reportingDigestDayFromDay(day))
+	}
+	return days, nil
+}
+
+func normalizeReportingDate(date time.Time) (time.Time, error) {
+	_, offset := date.Zone()
+	if offset != 0 || date.Hour() != 0 || date.Minute() != 0 ||
+		date.Second() != 0 || date.Nanosecond() != 0 {
+		return time.Time{}, errors.New("reporting date must be UTC midnight")
+	}
+	return date.UTC(), nil
+}
+
+func reportingDigestDayFromDay(day export.ReportingDay) export.ReportingDigestDay {
+	hourDigests := make([]string, len(day.Hours))
+	for i := range day.Hours {
+		hourDigests[i] = day.Hours[i].Digest
+	}
+	return export.ReportingDigestDay{
+		Date:        day.Date,
+		Complete:    day.Complete,
+		HasData:     day.HasData,
+		DayDigest:   day.Digest,
+		HourDigests: hourDigests,
+	}
+}
+
+func reportingHoursFromSource(
+	ctx context.Context,
+	source reportingDaySource,
+	date time.Time,
+	hourCount, schemaVersion int,
+	projectKeys []string,
+	bucket time.Duration,
 ) ([]export.ReportingHour, error) {
+	hours, err := reportingHoursFromMachineSource(ctx, source, date, hourCount, schemaVersion, projectKeys, bucket, "")
+	if err != nil || source.localMachineID == "" {
+		return hours, err
+	}
+	localMachineID := source.machineID("local", schemaVersion)
+	if source.reportingMachineID != "" {
+		localMachineID = source.reportingMachineID
+	}
+	machines := map[string]bool{localMachineID: true}
+	for _, session := range mergeReportingSessions(source.activitySessions, source.usageSessions) {
+		for _, origin := range []string{source.sessionOrigin(session, schemaVersion), source.usageOrigin(session, schemaVersion)} {
+			if origin != "" {
+				machines[origin] = true
+			}
+		}
+	}
+	if len(source.standaloneUsage) > 0 {
+		machines[source.machineID("", schemaVersion)] = true
+	}
+	for i := range hours {
+		hours[i].LocalMachineID = localMachineID
+		hours[i].Machines = make(map[string]export.ReportingHour, len(machines))
+	}
+	for machine := range machines {
+		parts, err := reportingHoursFromMachineSource(ctx, source, date, hourCount, schemaVersion, projectKeys, bucket, machine)
+		if err != nil {
+			return nil, err
+		}
+		for i, part := range parts {
+			part, _, err = export.FinalizeReportingHour(part)
+			if err != nil {
+				return nil, err
+			}
+			hours[i].Machines[machine] = part
+		}
+	}
+	if len(projectKeys) == 0 {
+		type accountHour struct {
+			account string
+			index   int
+		}
+		groups := map[accountHour][]activity.UsageRow{}
+		polled := map[accountHour]string{}
+		for _, row := range source.accountUsage {
+			index, ok := reportingHourIndex(date, date.Add(time.Duration(hourCount)*time.Hour), row.at)
+			if !ok {
+				continue
+			}
+			key := accountHour{row.account, index}
+			if !row.empty {
+				groups[key] = append(groups[key], row.usage)
+			} else if _, ok := groups[key]; !ok {
+				groups[key] = nil
+			}
+			polled[key] = row.polledAt
+		}
+		for key, rows := range groups {
+			start := date.Add(time.Duration(key.index) * time.Hour)
+			part := quietReportingHour(start, schemaVersion, bucket)
+			part.BucketSeconds = int(bucket / time.Second)
+			part.Joint, err = jointReportingHour(start, bucket, nil, nil, rows, nil, nil, nil, nil)
+			if err != nil {
+				return nil, err
+			}
+			part.PolledAt = polled[key]
+			part.Usage, part.HasData, err = reportingUsageForHour(start, start.Add(time.Hour), rows, nil, nil)
+			if err != nil {
+				return nil, err
+			}
+			part, _, err = export.FinalizeReportingHour(part)
+			if err != nil {
+				return nil, err
+			}
+			hours[key.index].Machines[key.account] = part
+		}
+	}
+	if export.IsCursorReportingSchema(schemaVersion) && len(projectKeys) == 0 {
+		for _, row := range source.cursorEvents {
+			if index, ok := reportingHourIndex(date, date.Add(time.Duration(hourCount)*time.Hour), row.at); ok {
+				hours[index].CursorEvents = append(hours[index].CursorEvents, row.event)
+			}
+		}
+		for _, row := range source.cursorPolls {
+			if index, ok := reportingHourIndex(date, date.Add(time.Duration(hourCount)*time.Hour), row.at); ok {
+				hours[index].CursorPolls = append(hours[index].CursorPolls, row.poll)
+			}
+		}
+	}
+	for i := range hours {
+		hours[i], _, err = export.FinalizeReportingHour(hours[i])
+		if err != nil {
+			return nil, err
+		}
+	}
+	return hours, nil
+}
+
+func reportingHoursFromMachineSource(
+	ctx context.Context, source reportingDaySource, date time.Time,
+	hourCount, schemaVersion int, projectKeys []string, bucket time.Duration, machine string,
+) ([]export.ReportingHour, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	hours := make([]export.ReportingHour, hourCount)
 	if hourCount == 0 {
 		return hours, nil
 	}
 	end := date.Add(time.Duration(hourCount) * time.Hour)
 	query, err := activity.ResolveQuery(activity.QueryInput{
-		Preset:         "custom",
-		From:           date.Format(time.RFC3339),
-		To:             end.Format(time.RFC3339),
-		Timezone:       "UTC",
-		BucketOverride: "5m",
+		Preset:   "custom",
+		From:     date.Format(time.RFC3339),
+		To:       end.Format(time.RFC3339),
+		Timezone: "UTC",
 	}, end)
 	if err != nil {
 		return nil, fmt.Errorf("resolve reporting snapshot range: %w", err)
 	}
-	filter := AnalyticsFilter{
-		Timezone:         "UTC",
-		IncludeSubagents: true,
-		IncludeForks:     true,
-	}
-	rangeStartUTC, rangeEndUTC := activityReportRangeBoundsUTC(query)
-	sessions, ids, err := db.activityReportSessionsFrom(
-		ctx, tx, filter, rangeStartUTC, rangeEndUTC,
+	// Preserve the shared range and inactivity-gap policy. Export bucket sizes
+	// have their own validated complete-hour contract, separate from UI presets.
+	query.Bucket = activity.BucketSpec{Unit: activity.BucketMinute, NominalSeconds: int(bucket / time.Second)}
+	resolver := export.NewPricingResolver(source.pricing)
+	sessionUsageCandidates := source.usageCandidates
+	sessionUsage, _, err := materializeActivityReportUsageCandidates(
+		sessionUsageCandidates, nil, nil, nil, resolver,
 	)
 	if err != nil {
 		return nil, err
 	}
-	events, err := db.activityReportActivityFrom(ctx, tx, ids)
-	if err != nil {
-		return nil, err
-	}
-	lowerBound := paddedUTCBound(date.Format(time.RFC3339), -14)
-	upperBound := paddedUTCBound(end.Format(time.RFC3339), 14)
-	usageSessions, usageIDs, err := db.reportingUsageSessionsFrom(
-		ctx, tx, lowerBound, upperBound,
-	)
-	if err != nil {
-		return nil, err
-	}
-	sessionUsage, _, err := db.activityReportUsageCandidatesFrom(
-		ctx,
-		tx,
-		usageIDs,
-		lowerBound,
-		upperBound,
-		schemaVersion >= export.ReportingSchemaVersion,
-	)
-	if err != nil {
-		return nil, err
-	}
-	standaloneUsage, err := db.reportingStandaloneUsageCandidatesFrom(
-		ctx, tx, query,
-	)
-	if err != nil {
-		return nil, err
+	standaloneUsage := source.standaloneUsage
+	if machine == "" {
+		standaloneUsage = slices.Clone(standaloneUsage)
+		for _, row := range source.accountUsage {
+			standaloneUsage = append(standaloneUsage, row.usage)
+		}
+	} else if export.IsCursorReportingSchema(schemaVersion) {
+		standaloneUsage = slices.DeleteFunc(slices.Clone(standaloneUsage), func(row activity.UsageRow) bool { return row.Agent == "cursor" })
 	}
 	usage := append(
 		append([]activity.UsageRow(nil), sessionUsage...),
 		standaloneUsage...,
 	)
+	sessions := source.activitySessions
+	ids := source.activityIDs
+	events := source.activityEvents
+	usageSessions := source.usageSessions
 	allSessions := mergeReportingSessions(sessions, usageSessions)
 	sessionByID := make(map[string]activity.SessionMeta, len(allSessions))
 	for _, session := range allSessions {
 		sessionByID[session.SessionID] = session
 	}
-	usage, err = finalizeReportingUsageForSchema(
-		schemaVersion, query, usage, sessionByID,
+	usage, err = finalizeReportingUsage(
+		query, usage, sessionByID,
 	)
 	if err != nil {
 		return nil, err
 	}
+	projects := source.projects
+	if machine != "" {
+		sessions = slices.DeleteFunc(slices.Clone(sessions), func(s activity.SessionMeta) bool { return source.sessionOrigin(s, schemaVersion) != machine })
+		ids = make([]string, 0, len(sessions))
+		for _, session := range sessions {
+			ids = append(ids, session.SessionID)
+		}
+		events = slices.DeleteFunc(slices.Clone(events), func(e activity.ActivityEvent) bool {
+			return source.sessionOrigin(sessionByID[e.SessionID], schemaVersion) != machine
+		})
+		usage = slices.DeleteFunc(source.codexCloudUsage(slices.Clone(usage), sessionByID), func(u activity.UsageRow) bool {
+			return source.usageOrigin(sessionByID[u.SessionID], schemaVersion) != machine
+		})
+	}
+	var references map[string]export.ProjectReference
+	var groupLabels map[string]string
+	var replies reportingReplies
+	if export.IsJointReportingSchema(schemaVersion) {
+		if schemaVersion == export.ReportingTouchSchemaVersion {
+			projects, references, groupLabels, replies = partitionTouchReportingProjects(sessionByID, projects, source.references, source.replies, source.archiveScope, source.localProjectKeys)
+		} else {
+			projects, references, groupLabels = partitionReportingProjects(sessionByID, projects, source.references)
+		}
+		sessions = slices.Clone(sessions)
+		for i := range sessions {
+			sessions[i] = sessionByID[sessions[i].SessionID]
+		}
+		if schemaVersion != export.ReportingTouchSchemaVersion {
+			sessions, ids, events, usage = scopeJointReporting(sessions, events, usage, sessionByID, projects, projectKeys)
+		}
+		for i := range sessions {
+			sessions[i].ProjectKey = export.ProjectKeyForEntry(projects[sessions[i].Project])
+		}
+	}
 	activityIDs := reportingSessionIDSet(ids)
 	activityUsage := reportingActivityUsage(usage, activityIDs)
-
-	projectLabels := activityReportProjectLabels(allSessions)
-	projects, err := db.reportingProjectIdentityMapFrom(ctx, tx, projectLabels)
-	if err != nil {
-		return nil, err
-	}
-	createdAt, err := reportingSessionCreatedAtFrom(ctx, tx, ids)
-	if err != nil {
-		return nil, err
-	}
+	createdAt := source.createdAt
+	gapCap, touchHours := reportingCatalogInputs(query.GapCapSeconds, date, replies)
 	firstSeen := buildReportingFirstSeen(
 		date,
 		end,
-		time.Duration(query.GapCapSeconds)*time.Second,
+		gapCap,
 		sessions,
 		createdAt,
 		events,
 		activityUsage,
+		groupLabels,
 	)
+	// Pair once for the whole range. Prior-model inheritance does not depend on
+	// the pruning window, and each hour's window [hourStart-gapCap, hourEnd)
+	// lies inside the daily one, so the start-ordered subslice for an hour
+	// equals pairing that hour on its own.
+	dayCandidates := activity.PairActivityEvents(events, date, end, gapCap)
+	selectedProjects := make(map[string]bool, len(projectKeys))
+	for _, key := range projectKeys {
+		selectedProjects[key] = true
+	}
+	if schemaVersion == export.ReportingTouchSchemaVersion && len(projectKeys) > 0 {
+		_, scopedCandidates, scopedUsage, virtual := virtualReportingContributions(query, sessionByID, dayCandidates, activityUsage, replies, selectedProjects)
+		firstSeen = scopedReplyFirstSeen(date, end, sessionByID, virtual, scopedCandidates, scopedUsage, groupLabels)
+	}
+	candidateStartsAt := func(c activity.IntervalCandidate, at time.Time) int {
+		return c.Start.Compare(at)
+	}
 	for i := range hours {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		hourStart := date.Add(time.Duration(i) * time.Hour)
 		hourEnd := hourStart.Add(time.Hour)
-		gapCap := time.Duration(query.GapCapSeconds) * time.Second
-		candidates := activity.PairActivityEvents(events, hourStart, hourEnd, gapCap)
-		report, aggregateErr := activity.AggregateCandidates(ctx, activity.Params{
+		var candidates []activity.IntervalCandidate
+		if len(dayCandidates) > 0 {
+			first, _ := slices.BinarySearchFunc(dayCandidates, hourStart.Add(-gapCap), candidateStartsAt)
+			last, _ := slices.BinarySearchFunc(dayCandidates, hourEnd, candidateStartsAt)
+			candidates = dayCandidates[first:last:last]
+		}
+		hourSessions, hourCandidates, hourUsage, hourActivityUsage := sessions, candidates, usage, activityUsage
+		hourByID, hourReferences := sessionByID, references
+		if schemaVersion == export.ReportingTouchSchemaVersion {
+			// One attributed pass: each reply's contributions run under a
+			// virtual session per charged project.
+			hourQuery := query
+			hourQuery.RangeStart, hourQuery.RangeEnd, hourQuery.EffectiveEnd = hourStart, hourEnd, hourEnd
+			var virtualSessions []activity.SessionMeta
+			virtualSessions, hourCandidates, hourUsage, hourByID = virtualReportingContributions(hourQuery, sessionByID, candidates, usage, replies, selectedProjects)
+			active := make(map[string]struct{})
+			hourSessions = slices.DeleteFunc(virtualSessions, func(session activity.SessionMeta) bool {
+				original, _, _ := strings.Cut(session.SessionID, "\x00")
+				_, ok := activityIDs[original]
+				if ok {
+					active[session.SessionID] = struct{}{}
+				}
+				return !ok
+			})
+			hourActivityUsage = reportingActivityUsage(hourUsage, active)
+			hourReferences = reportingContributionReferences(hourByID, hourUsage, sessionByID, references, replies)
+		}
+		aggregate := activity.AggregateCandidates
+		if export.IsJointReportingSchema(schemaVersion) {
+			aggregate = activity.AggregateCandidatesWithJointActivity
+		}
+		report, aggregateErr := aggregate(ctx, activity.Params{
 			RangeStart:    hourStart,
 			RangeEnd:      hourEnd,
 			Loc:           time.UTC,
 			EffectiveEnd:  hourEnd,
 			GapCapSeconds: query.GapCapSeconds,
-			Bucket:        activity.BucketSpec{Unit: activity.BucketMinute, NominalSeconds: 300},
-		}, append([]activity.SessionMeta(nil), sessions...), candidates, activityUsage)
+			Bucket:        query.Bucket,
+		}, append([]activity.SessionMeta(nil), hourSessions...), hourCandidates, hourActivityUsage)
 		if aggregateErr != nil {
 			return nil, fmt.Errorf(
 				"aggregate reporting hour %s: %w",
@@ -213,7 +600,7 @@ func (db *DB) reportingHoursFromSnapshot(
 			)
 		}
 		reportingUsage, hourHasUsage, usageErr := reportingUsageForHour(
-			hourStart, hourEnd, usage, sessionByID, projects,
+			hourStart, hourEnd, hourUsage, hourByID, projects,
 		)
 		if usageErr != nil {
 			return nil, usageErr
@@ -225,7 +612,18 @@ func (db *DB) reportingHoursFromSnapshot(
 			hour.Activity.Totals.ActiveMinutes > 0 ||
 			firstSeen[i].hasAny()
 		if !hour.HasData {
-			hour = quietReportingHour(hourStart, schemaVersion)
+			hour = quietReportingHour(hourStart, schemaVersion, bucket)
+		}
+		if export.IsJointReportingSchema(schemaVersion) {
+			hour.BucketSeconds = int(bucket / time.Second)
+			hour.Joint, err = jointReportingHour(hourStart, bucket, report.JointActivity, report.BySession, hourUsage, hourByID, projects, hourReferences, projectKeys)
+			if err != nil {
+				return nil, err
+			}
+			if schemaVersion == export.ReportingTouchSchemaVersion {
+				addReportingTouchCatalog(&hour, hourStart, hourEnd, gapCap, replies, sessionByID, projects, selectedProjects, candidates, usage, source, machine, touchHours[i])
+			}
+			restoreReportingProjectLabels(&hour, projects, groupLabels)
 		}
 		hours[i] = hour
 	}
@@ -237,18 +635,55 @@ func (db *DB) reportingUsageSessionsFrom(
 	tx *sql.Tx,
 	lowerBound, upperBound string,
 ) ([]activity.SessionMeta, []string, error) {
-	usageRows := dailyUsageRowsSQLWithWhere(
-		usageMessageEligibility,
-		usageEventEligibility,
-	)
+	// A usage row is in range when its own timestamp is, or, when it has
+	// none, its session's start is. One branch per case lets the timestamp
+	// indexes seek the range instead of reading every usage row.
+	lowerTime, lowerErr := time.Parse(time.RFC3339Nano, lowerBound)
+	upperTime, upperErr := time.Parse(time.RFC3339Nano, upperBound)
+	if err := errors.Join(lowerErr, upperErr); err != nil {
+		return nil, nil, fmt.Errorf("parsing reporting usage bounds: %w", err)
+	}
 	rows, err := tx.QueryContext(ctx, `
-		WITH usage_candidates AS (`+usageRows+`),
-		usage_session_ids AS (
-			SELECT DISTINCT session_id
-			FROM usage_candidates
-			WHERE session_id != ''
-				AND ts >= ?
-				AND ts <= ?
+		WITH usage_session_ids AS (
+			SELECT m.session_id
+			FROM messages m INDEXED BY idx_messages_usage_timestamp
+			JOIN sessions s ON s.id = m.session_id
+			WHERE`+usageMessageEligibility+`
+				AND m.timestamp >= ?1 AND m.timestamp <= ?2
+			UNION
+			SELECT m.session_id
+			FROM messages m INDEXED BY idx_messages_usage_timestamp
+			JOIN sessions s ON s.id = m.session_id
+			WHERE`+usageMessageEligibility+`
+				AND m.timestamp IS NULL
+				AND s.started_at >= ?1 AND s.started_at <= ?2
+			UNION
+			SELECT m.session_id
+			FROM messages m INDEXED BY idx_messages_usage_timestamp
+			JOIN sessions s ON s.id = m.session_id
+			WHERE`+usageMessageEligibility+`
+				AND m.timestamp = ''
+				AND s.started_at >= ?1 AND s.started_at <= ?2
+			UNION
+			SELECT ue.session_id
+			FROM usage_events ue INDEXED BY idx_usage_events_occurred_us
+			JOIN sessions s ON s.id = ue.session_id
+			WHERE`+usageEventEligibility+`
+				AND ue.occurred_at_us >= ?3 AND ue.occurred_at_us <= ?4
+			UNION
+			SELECT ue.session_id
+			FROM usage_events ue INDEXED BY idx_usage_events_occurred_unparsed
+			JOIN sessions s ON s.id = ue.session_id
+			WHERE`+usageEventEligibility+`
+				AND ue.occurred_at_us IS NULL
+				AND ue.occurred_at >= ?1 AND ue.occurred_at <= ?2
+			UNION
+			SELECT ue.session_id
+			FROM usage_events ue
+			JOIN sessions s ON s.id = ue.session_id
+			WHERE`+usageEventEligibility+`
+				AND ue.occurred_at IS NULL
+				AND s.started_at >= ?1 AND s.started_at <= ?2
 		)
 		SELECT
 			s.id,
@@ -259,11 +694,13 @@ func (db *DB) reportingUsageSessionsFrom(
 			s.machine,
 			COALESCE(s.started_at, ''),
 			COALESCE(s.ended_at, ''),
-			COALESCE(s.is_automated, 0)
+			s.is_automated,
+			s.relationship_type = 'subagent'
 		FROM sessions s
-		JOIN usage_session_ids u ON u.session_id = s.id
+		WHERE s.id != '' AND s.id IN usage_session_ids
 		ORDER BY s.id`,
 		lowerBound, upperBound,
+		lowerTime.UTC().UnixMicro(), upperTime.UTC().UnixMicro(),
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf(
@@ -285,6 +722,7 @@ func (db *DB) reportingUsageSessionsFrom(
 			&session.StartedAt,
 			&session.EndedAt,
 			&session.IsAutomated,
+			&session.IsSubagent,
 		); err != nil {
 			return nil, nil, fmt.Errorf(
 				"scanning reporting usage session: %w", err,
@@ -305,10 +743,70 @@ func (db *DB) reportingUsageSessionsFrom(
 	return sessions, ids, nil
 }
 
+type reportingAccountRow struct {
+	usage             activity.UsageRow
+	account, polledAt string
+	at                time.Time
+	empty             bool
+}
+
+const reportingCursorHour = `(agentsview_timestamp_unix_micro(occurred_at) / 3600000000 - (agentsview_timestamp_unix_micro(occurred_at) < 0 AND agentsview_timestamp_unix_micro(occurred_at) % 3600000000 != 0)) * 3600`
+
+const reportingCursorPollWindow = `PARTITION BY agent, account_user_id, ` + reportingCursorHour
+
+const reportingEmptyCursorPollsQuery = `SELECT account_user_id, hour_start, polled_at FROM cursor_account_polls AS poll
+		WHERE hour_start >= ? AND hour_start < ? AND NOT EXISTS (
+			SELECT 1 FROM cursor_usage_events WHERE agent='cursor' AND account_user_id = poll.account_user_id AND occurred_at >= strftime('%Y-%m-%dT%H:%M:%SZ', poll.hour_start - 1, 'unixepoch') AND occurred_at < strftime('%Y-%m-%dT%H:%M:%SZ', poll.hour_start + 3601, 'unixepoch') AND ` + reportingCursorHour + ` = poll.hour_start AND account_polled_at >= poll.polled_at)`
+
+func (db *DB) loadReportingAccountUsage(ctx context.Context, tx *sql.Tx, start, end time.Time, source *reportingExportSource) error {
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cursor_usage_events')`).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists || !start.Before(end) {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT occurred_at, agentsview_timestamp_unix_micro(occurred_at), COALESCE(NULLIF(model, ''), '<unknown>'), input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, charged_microdollars, dedup_key, account_user_id, account_polled_at FROM (
+		SELECT *, max(account_polled_at) OVER (`+reportingCursorPollWindow+`) AS latest_poll FROM cursor_usage_events
+		WHERE agent = 'cursor' AND account_user_id != '' AND account_polled_at != '' AND occurred_at >= ? AND occurred_at < ? AND agentsview_timestamp_unix_micro(occurred_at) >= ? AND agentsview_timestamp_unix_micro(occurred_at) < ?)
+		AS event WHERE account_polled_at = latest_poll AND account_polled_at >= COALESCE((SELECT polled_at FROM cursor_account_polls WHERE account_user_id = event.account_user_id AND hour_start = `+reportingCursorHour+`),'')`,
+		start.Add(-time.Second).UTC().Format(time.RFC3339Nano), end.Add(time.Second).UTC().Format(time.RFC3339Nano), start.UnixMicro(), end.UnixMicro())
+	if err != nil {
+		return fmt.Errorf("querying Cursor account usage: %w", err)
+	}
+	defer rows.Close()
+	var result []reportingAccountRow
+	for rows.Next() {
+		var r reportingAccountRow
+		var input, output, write, read int
+		var occurredMicros int64
+		if err := rows.Scan(&r.usage.Timestamp, &occurredMicros, &r.usage.Model, &input, &output, &write, &read, &r.usage.Cost, &r.usage.UsageDedupKey, &r.account, &r.polledAt); err != nil {
+			return err
+		}
+		r.account = cursorAccountPrefix + r.account
+		r.at = time.UnixMicro(occurredMicros).UTC()
+		r.usage.Agent = "cursor"
+		setStandaloneUsageFields(&r.usage, input, output, write, read)
+		result = append(result, r)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	polls, err := loadReportingCursorPolls(ctx, tx, start, end)
+	if err != nil {
+		return err
+	}
+	for _, poll := range polls {
+		result = append(result, reportingAccountRow{account: cursorAccountPrefix + poll.poll.Account, polledAt: poll.poll.PolledAt, at: poll.at, empty: true})
+	}
+	source.accountUsage = result
+	return nil
+}
+
 func (db *DB) reportingStandaloneUsageCandidatesFrom(
 	ctx context.Context,
 	tx *sql.Tx,
-	query activity.Query,
+	query activity.Query, schemaVersion int, ledger *reportingExportSource,
 ) ([]activity.UsageRow, error) {
 	var tableExists int
 	err := tx.QueryRowContext(
@@ -316,7 +814,7 @@ func (db *DB) reportingStandaloneUsageCandidatesFrom(
 		`SELECT 1 FROM sqlite_master
 		 WHERE type = 'table' AND name = 'cursor_usage_events'`,
 	).Scan(&tableExists)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return []activity.UsageRow{}, nil
 	}
 	if err != nil {
@@ -325,21 +823,35 @@ func (db *DB) reportingStandaloneUsageCandidatesFrom(
 		)
 	}
 
-	lowerBound := paddedUTCBound(
+	if export.IsCursorReportingSchema(schemaVersion) {
+		ledger.cursorPolls, err = loadReportingCursorPolls(ctx, tx, query.RangeStart, query.RangeEnd)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	lowerBound := PaddedUTCBound(
 		query.RangeStart.UTC().Format(time.RFC3339), -14,
 	)
-	upperBound := paddedUTCBound(
+	upperBound := PaddedUTCBound(
 		query.RangeEnd.UTC().Format(time.RFC3339), 14,
 	)
+	source := `SELECT * FROM cursor_usage_events WHERE occurred_at >= ? AND occurred_at <= ?`
+	accountFilter := ""
+	if schemaVersion == export.ReportingAccountSchemaVersion {
+		source = `SELECT *, max(account_polled_at) OVER (` + reportingCursorPollWindow + `) AS latest_poll FROM cursor_usage_events WHERE occurred_at >= ? AND occurred_at <= ?`
+		accountFilter = " WHERE NOT (agent = 'cursor' AND account_user_id != '' AND account_polled_at != '' AND account_polled_at = latest_poll AND account_polled_at >= COALESCE((SELECT polled_at FROM cursor_account_polls WHERE account_user_id = event.account_user_id AND hour_start = " + reportingCursorHour + "),''))"
+	}
+	ledgerColumns := ""
+	if export.IsCursorReportingSchema(schemaVersion) {
+		ledgerColumns = ", account_user_id, account_polled_at, conversation_id, agentsview_timestamp_unix_micro(occurred_at)"
+	}
 	rows, err := tx.QueryContext(ctx, `
-		SELECT occurred_at, model,
+		SELECT agent, occurred_at, COALESCE(NULLIF(model, ''), '<unknown>'),
 			input_tokens, output_tokens,
 			cache_write_tokens, cache_read_tokens,
-			charged_microdollars, dedup_key
-		FROM cursor_usage_events
-		WHERE model != ''
-			AND occurred_at >= ?
-			AND occurred_at <= ?`,
+			charged_microdollars, dedup_key`+ledgerColumns+`
+		FROM (`+source+`) AS event`+accountFilter,
 		lowerBound, upperBound,
 	)
 	if err != nil {
@@ -352,36 +864,27 @@ func (db *DB) reportingStandaloneUsageCandidatesFrom(
 		var row activity.UsageRow
 		var inputTokens, outputTokens int
 		var cacheCreationTokens, cacheReadTokens int
-		if err := rows.Scan(
-			&row.Timestamp,
-			&row.Model,
-			&inputTokens,
-			&outputTokens,
-			&cacheCreationTokens,
-			&cacheReadTokens,
-			&row.Cost,
-			&row.UsageDedupKey,
-		); err != nil {
-			return nil, fmt.Errorf(
-				"scanning standalone reporting usage: %w", err,
-			)
+		fields := []any{&row.Agent, &row.Timestamp, &row.Model, &inputTokens, &outputTokens, &cacheCreationTokens, &cacheReadTokens, &row.Cost, &row.UsageDedupKey}
+		var account, polledAt, conversationID string
+		var micros sql.NullInt64
+		if export.IsCursorReportingSchema(schemaVersion) {
+			fields = append(fields, &account, &polledAt, &conversationID, &micros)
 		}
-		row.InputTokens,
-			row.OutputTokens,
-			row.CacheCreationTokens,
-			row.CacheReadTokens = usageEventRowTokens(
-			"cursor",
-			inputTokens,
-			outputTokens,
-			cacheCreationTokens,
-			cacheReadTokens,
-		)
-		row.Agent = "cursor"
-		row.MessageOrdinal = -1
-		row.UsageSource = "cursor"
-		row.CostSource = export.CostSourceReported
-		row.Priced = true
-		row.Contributes = true
+		if err := rows.Scan(fields...); err != nil {
+			return nil, fmt.Errorf("scanning standalone reporting usage: %w", err)
+		}
+		setStandaloneUsageFields(&row, inputTokens, outputTokens, cacheCreationTokens, cacheReadTokens)
+		if export.IsCursorReportingSchema(schemaVersion) && row.Agent == "cursor" {
+			if micros.Valid && micros.Int64 >= query.RangeStart.UnixMicro() && micros.Int64 < query.RangeEnd.UnixMicro() {
+				at := time.UnixMicro(micros.Int64).UTC()
+				ledger.cursorEvents = append(ledger.cursorEvents, reportingCursorEventRow{at: at, event: export.ReportingCursorEvent{
+					At: at.Format(time.RFC3339Nano), Key: row.UsageDedupKey, Model: row.Model,
+					InputTokens: int64(row.InputTokens), OutputTokens: int64(row.OutputTokens),
+					CacheWriteTokens: int64(row.CacheCreationTokens), CacheReadTokens: int64(row.CacheReadTokens),
+					Cost: row.Cost, Account: account, PolledAt: polledAt, ConversationID: conversationID,
+				}})
+			}
+		}
 		loaded = append(loaded, row)
 	}
 	if err := rows.Err(); err != nil {
@@ -390,6 +893,13 @@ func (db *DB) reportingStandaloneUsageCandidatesFrom(
 		)
 	}
 	return loaded, nil
+}
+
+func setStandaloneUsageFields(row *activity.UsageRow, input, output, write, read int) {
+	row.InputTokens, row.OutputTokens = max(input, 0), max(output, 0)
+	row.CacheCreationTokens, row.CacheReadTokens = max(write, 0), max(read, 0)
+	row.MessageOrdinal, row.UsageSource = -1, row.Agent
+	row.CostSource, row.Priced, row.Contributes = export.CostSourceReported, true, true
 }
 
 func sortReportingUsage(rows []activity.UsageRow) {
@@ -440,30 +950,7 @@ func finalizeReportingUsage(
 	rows []activity.UsageRow,
 	sessionByID map[string]activity.SessionMeta,
 ) ([]activity.UsageRow, error) {
-	return finalizeReportingUsageForSchema(
-		export.ReportingSchemaVersion, query, rows, sessionByID,
-	)
-}
-
-func finalizeReportingUsageForSchema(
-	schemaVersion int,
-	query activity.Query,
-	rows []activity.UsageRow,
-	sessionByID map[string]activity.SessionMeta,
-) ([]activity.UsageRow, error) {
 	sortReportingUsage(rows)
-	if schemaVersion == export.ReportingLegacySchemaVersion {
-		mask := activity.LegacyUsageSurvivorMask(
-			query.RangeStart, query.RangeEnd, query.EffectiveEnd, rows,
-		)
-		survivors := make([]activity.UsageRow, 0, len(rows))
-		for i, keep := range mask {
-			if keep {
-				survivors = append(survivors, rows[i])
-			}
-		}
-		return allocateReportingUsageCosts(survivors)
-	}
 	mask, attribution, webSearchRequests := activity.UsageSurvivorSelection(
 		query.RangeStart, query.RangeEnd, query.EffectiveEnd, rows,
 	)
@@ -593,7 +1080,7 @@ func allocateReportingUsageCosts(
 			continue
 		}
 		key := usageCostAllocationKey{
-			date:       localDate(row.Timestamp, time.UTC),
+			date:       LocalDate(row.Timestamp, time.UTC),
 			project:    row.Project,
 			agent:      row.Agent,
 			machine:    row.Machine,
@@ -635,6 +1122,7 @@ func allocateReportingUsageCosts(
 			for i, index := range indices {
 				out[index].Cost = costs[i]
 				out[index].CostSource = export.CostSourceReported
+				out[index].CostAllocated = true
 				out[index].Priced = true
 				out[index].Contributes = true
 			}
@@ -646,83 +1134,10 @@ func allocateReportingUsageCosts(
 	return out, nil
 }
 
-func (db *DB) reportingProjectIdentityMapFrom(
-	ctx context.Context,
-	tx *sql.Tx,
-	labels []string,
-) (map[string]export.ProjectMapEntry, error) {
-	if len(labels) == 0 {
-		return map[string]export.ProjectMapEntry{}, nil
-	}
-	observations, err := db.listProjectIdentityObservationsFrom(ctx, tx, labels)
-	if err != nil {
-		return nil, err
-	}
-	archiveID, err := sessionExportMetadataValue(
-		ctx,
-		tx,
-		archiveMetadataArchiveIDKey,
-		ErrArchiveIDMissing,
-		"archive id",
-	)
-	if err != nil {
-		return nil, err
-	}
-	archiveSalt, err := sessionExportMetadataValue(
-		ctx,
-		tx,
-		archiveMetadataArchiveSaltKey,
-		ErrArchiveSaltMissing,
-		"archive salt",
-	)
-	if err != nil {
-		return nil, err
-	}
-	return export.BuildProjectsMapWithScope(
-		labels,
-		observations,
-		export.IdentityScope{ArchiveID: archiveID, ArchiveSalt: archiveSalt},
-	), nil
-}
-
-func reportingSessionCreatedAtFrom(
-	ctx context.Context, tx *sql.Tx, ids []string,
-) (map[string]time.Time, error) {
-	out := make(map[string]time.Time, len(ids))
-	if len(ids) == 0 {
-		return out, nil
-	}
-	err := queryChunked(ids, func(chunk []string) error {
-		placeholders, args := inPlaceholders(chunk)
-		rows, err := tx.QueryContext(
-			ctx,
-			`SELECT id, created_at FROM sessions WHERE id IN `+placeholders,
-			args...,
-		)
-		if err != nil {
-			return fmt.Errorf("querying reporting session creation times: %w", err)
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var id, raw string
-			if err := rows.Scan(&id, &raw); err != nil {
-				return fmt.Errorf("scanning reporting session creation time: %w", err)
-			}
-			if created, err := parseTimestamp(raw); err == nil {
-				out[id] = created.UTC()
-			}
-		}
-		if err := rows.Err(); err != nil {
-			return fmt.Errorf("iterating reporting session creation times: %w", err)
-		}
-		return nil
-	})
-	return out, err
-}
-
 type reportingFirstSeenCounts struct {
 	sessions            int
 	automatedSessions   int
+	subagentSessions    int
 	interactiveSessions int
 	untimedSessions     int
 	projects            int
@@ -740,6 +1155,7 @@ func buildReportingFirstSeen(
 	createdAt map[string]time.Time,
 	events []activity.ActivityEvent,
 	usage []activity.UsageRow,
+	groupLabels map[string]string,
 ) map[int]reportingFirstSeenCounts {
 	sessionFirst := make(map[string]time.Time, len(sessions))
 	timed := make(map[string]bool, len(sessions))
@@ -815,8 +1231,13 @@ func buildReportingFirstSeen(
 	sessionByID := make(map[string]activity.SessionMeta, len(sessions))
 	for _, session := range sessions {
 		sessionByID[session.SessionID] = session
-		if at, ok := sessionFirst[session.SessionID]; ok && session.Project != "" {
-			setEarlierReportingTime(projectFirst, session.Project, at)
+		// Identity groups split a project; count the project, not each group.
+		project := session.Project
+		if label, grouped := groupLabels[project]; grouped {
+			project = label
+		}
+		if at, ok := sessionFirst[session.SessionID]; ok && project != "" {
+			setEarlierReportingTime(projectFirst, project, at)
 		}
 	}
 	for _, event := range events {
@@ -846,7 +1267,9 @@ func buildReportingFirstSeen(
 		}
 		count := counts[index]
 		count.sessions++
-		if sessionByID[sessionID].IsAutomated {
+		if sessionByID[sessionID].IsSubagent {
+			count.subagentSessions++
+		} else if sessionByID[sessionID].IsAutomated {
 			count.automatedSessions++
 		} else {
 			count.interactiveSessions++
@@ -891,6 +1314,7 @@ func applyReportingFirstSeen(
 ) {
 	totals.NewSessions = counts.sessions
 	totals.NewAutomatedSessions = counts.automatedSessions
+	totals.NewSubagentSessions = counts.subagentSessions
 	totals.NewInteractiveSessions = counts.interactiveSessions
 	totals.NewUntimedSessions = counts.untimedSessions
 	totals.NewProjects = counts.projects
@@ -905,6 +1329,7 @@ func reportingHourFromActivity(
 		report.Totals.AgentMinutes,
 		report.Totals.AutomatedAgentMinutes,
 		report.Totals.InteractiveAgentMinutes,
+		report.Totals.SubagentAgentMinutes,
 	)
 	if err != nil {
 		return export.ReportingHour{}, err
@@ -924,13 +1349,17 @@ func reportingHourFromActivity(
 	buckets := make([]export.ReportingActivityBucket, len(report.Buckets))
 	for i, bucket := range report.Buckets {
 		buckets[i] = export.ReportingActivityBucket{
-			Start:             bucket.Start,
-			AgentMinutes:      bucket.AgentMinutes,
-			MaxAgents:         bucket.MaxAgents,
-			OutputTokens:      int64(bucket.OutputTokens),
-			Cost:              bucket.Cost,
-			AutomatedAtPeak:   bucket.AutomatedAtPeak,
-			InteractiveAtPeak: bucket.InteractiveAtPeak,
+			Start:                bucket.Start,
+			AgentMinutes:         bucket.AgentMinutes,
+			MaxAgents:            bucket.MaxAgents,
+			MaxInteractiveAgents: bucket.MaxInteractiveAgents,
+			MaxSubagentAgents:    bucket.MaxSubagentAgents,
+			MaxAutomatedAgents:   bucket.MaxAutomatedAgents,
+			OutputTokens:         int64(bucket.OutputTokens),
+			Cost:                 bucket.Cost,
+			AutomatedAtPeak:      bucket.AutomatedAtPeak,
+			SubagentAtPeak:       bucket.SubagentAtPeak,
+			InteractiveAtPeak:    bucket.InteractiveAtPeak,
 		}
 	}
 	return export.ReportingHour{
@@ -942,20 +1371,22 @@ func reportingHourFromActivity(
 				IdleMinutes:             report.Totals.IdleMinutes,
 				AgentMinutes:            totalAgentMinutes,
 				AutomatedAgentMinutes:   report.Totals.AutomatedAgentMinutes,
+				SubagentAgentMinutes:    report.Totals.SubagentAgentMinutes,
 				InteractiveAgentMinutes: report.Totals.InteractiveAgentMinutes,
 				OutputTokens:            int64(report.Totals.OutputTokens),
 				Cost:                    report.Totals.Cost,
 				AutomatedCost:           report.Totals.AutomatedCost,
+				SubagentCost:            report.Totals.SubagentCost,
 				InteractiveCost:         report.Totals.InteractiveCost,
 			},
-			Peak: export.ReportingActivityPeak{
-				Agents: report.Peak.Agents,
-				At:     report.Peak.At,
-			},
-			Buckets:   buckets,
-			ByModel:   byModel,
-			ByAgent:   byAgent,
-			ByProject: byProject,
+			Peak:            export.ReportingActivityPeak(report.Peak),
+			InteractivePeak: export.ReportingActivityPeak(report.InteractivePeak),
+			SubagentPeak:    export.ReportingActivityPeak(report.SubagentPeak),
+			AutomatedPeak:   export.ReportingActivityPeak(report.AutomatedPeak),
+			Buckets:         buckets,
+			ByModel:         byModel,
+			ByAgent:         byAgent,
+			ByProject:       byProject,
 		},
 	}, nil
 }
@@ -964,7 +1395,7 @@ const reportingMinuteToleranceFactor = 1e-9
 
 func reportingDerivedAgentMinutes(
 	field string,
-	original, automated, interactive float64,
+	original, automated, interactive, subagent float64,
 ) (float64, error) {
 	if math.IsNaN(original) || math.IsInf(original, 0) || original < 0 {
 		return 0, fmt.Errorf("%s agent minutes total is invalid", field)
@@ -980,7 +1411,10 @@ func reportingDerivedAgentMinutes(
 			"%s interactive agent minutes is invalid", field,
 		)
 	}
-	derived := automated + interactive
+	if math.IsNaN(subagent) || math.IsInf(subagent, 0) || subagent < 0 {
+		return 0, fmt.Errorf("%s subagent agent minutes is invalid", field)
+	}
+	derived := automated + interactive + subagent
 	if math.IsNaN(derived) || math.IsInf(derived, 0) {
 		return 0, fmt.Errorf("%s derived agent minutes is invalid", field)
 	}
@@ -1005,6 +1439,7 @@ func reportingActivityBreakdowns(
 			row.AgentMinutes,
 			row.AutomatedAgentMinutes,
 			row.InteractiveAgentMinutes,
+			row.SubagentAgentMinutes,
 		)
 		if err != nil {
 			return nil, err
@@ -1013,9 +1448,11 @@ func reportingActivityBreakdowns(
 			Key:                     row.Key,
 			AgentMinutes:            agentMinutes,
 			AutomatedAgentMinutes:   row.AutomatedAgentMinutes,
+			SubagentAgentMinutes:    row.SubagentAgentMinutes,
 			InteractiveAgentMinutes: row.InteractiveAgentMinutes,
 			Cost:                    row.Cost,
 			AutomatedCost:           row.AutomatedCost,
+			SubagentCost:            row.SubagentCost,
 			InteractiveCost:         row.InteractiveCost,
 		})
 	}
@@ -1032,6 +1469,7 @@ func reportingActivityProjectBreakdowns(
 			row.AgentMinutes,
 			row.AutomatedAgentMinutes,
 			row.InteractiveAgentMinutes,
+			row.SubagentAgentMinutes,
 		)
 		if err != nil {
 			return nil, err
@@ -1041,9 +1479,11 @@ func reportingActivityProjectBreakdowns(
 			ProjectKey:              row.ProjectKey,
 			AgentMinutes:            agentMinutes,
 			AutomatedAgentMinutes:   row.AutomatedAgentMinutes,
+			SubagentAgentMinutes:    row.SubagentAgentMinutes,
 			InteractiveAgentMinutes: row.InteractiveAgentMinutes,
 			Cost:                    row.Cost,
 			AutomatedCost:           row.AutomatedCost,
+			SubagentCost:            row.SubagentCost,
 			InteractiveCost:         row.InteractiveCost,
 		})
 	}
@@ -1148,7 +1588,7 @@ func addReportingUsageBreakdown(
 func reportingUsageBreakdowns(
 	values map[string]*reportingUsageAccum,
 ) []export.ReportingUsageBreakdown {
-	keys := reportingSortedKeys(values)
+	keys := SortedKeys(values)
 	out := make([]export.ReportingUsageBreakdown, 0, len(keys))
 	for _, key := range keys {
 		value := values[key]
@@ -1171,7 +1611,7 @@ func reportingUsageProjectBreakdowns(
 	values map[string]*reportingUsageAccum,
 	projects map[string]export.ProjectMapEntry,
 ) []export.ReportingUsageProjectBreakdown {
-	keys := reportingSortedKeys(values)
+	keys := SortedKeys(values)
 	out := make([]export.ReportingUsageProjectBreakdown, 0, len(keys))
 	for _, project := range keys {
 		value := values[project]
@@ -1197,7 +1637,9 @@ func reportingUsageProjectBreakdowns(
 	return out
 }
 
-func reportingSortedKeys[T any](values map[string]T) []string {
+// SortedKeys returns the map keys sorted; never nil so JSON renders "[]"
+// rather than "null".
+func SortedKeys[T any](values map[string]T) []string {
 	keys := make([]string, 0, len(values))
 	for key := range values {
 		keys = append(keys, key)
@@ -1216,7 +1658,7 @@ func resolveReportingExportRange(
 		date.Minute() != 0 ||
 		date.Second() != 0 ||
 		date.Nanosecond() != 0 {
-		err = fmt.Errorf("reporting date must be UTC midnight")
+		err = errors.New("reporting date must be UTC midnight")
 		return
 	}
 	date = date.UTC()
@@ -1228,7 +1670,7 @@ func resolveReportingExportRange(
 	now = now.UTC()
 	closedThrough := now.Truncate(time.Hour)
 	if date.After(closedThrough) {
-		err = fmt.Errorf("reporting date is in the future")
+		err = errors.New("reporting date is in the future")
 		return
 	}
 
@@ -1238,15 +1680,15 @@ func resolveReportingExportRange(
 	}
 	hourCount = int(closedThrough.Sub(date) / time.Hour)
 	if hourCount < 0 {
-		err = fmt.Errorf("reporting date is in the future")
+		err = errors.New("reporting date is in the future")
 	}
 	return
 }
 
-func quietReportingHour(start time.Time, schemaVersion int) export.ReportingHour {
-	buckets := make([]export.ReportingActivityBucket, 12)
+func quietReportingHour(start time.Time, schemaVersion int, duration time.Duration) export.ReportingHour {
+	buckets := make([]export.ReportingActivityBucket, int(time.Hour/duration))
 	for i := range buckets {
-		buckets[i].Start = start.Add(time.Duration(i) * 5 * time.Minute).
+		buckets[i].Start = start.Add(time.Duration(i) * duration).
 			Format(time.RFC3339)
 	}
 	return export.ReportingHour{

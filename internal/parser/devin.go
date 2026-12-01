@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3"
 	"github.com/tidwall/gjson"
 )
 
@@ -53,9 +53,9 @@ func devinDBPath(root string) string {
 
 // ListDevinSessionMeta returns lightweight metadata for all non-hidden Devin
 // sessions without parsing transcripts.
-func ListDevinSessionMeta(dbPath string) ([]DevinSessionMeta, error) {
+func ListDevinSessionMeta(ctx context.Context, dbPath string) ([]DevinSessionMeta, error) {
 	var metas []DevinSessionMeta
-	err := ForEachDevinSessionMeta(context.Background(), dbPath, func(meta DevinSessionMeta) error {
+	err := ForEachDevinSessionMeta(ctx, dbPath, func(meta DevinSessionMeta) error {
 		metas = append(metas, meta)
 		return nil
 	})
@@ -127,15 +127,14 @@ func ForEachDevinSessionMeta(
 }
 
 func openDevinDB(dbPath string) (*sql.DB, error) {
-	dsn := "file:" + sqliteURIPath(dbPath) + "?mode=ro&_busy_timeout=3000"
-	db, err := sql.Open("sqlite3", dsn)
+	db, err := openSQLiteReadOnly(dbPath, sqliteReadOptions{busyTimeoutMS: 3000})
 	if err != nil {
 		return nil, fmt.Errorf("opening devin db %s: %w", dbPath, err)
 	}
 	return db, nil
 }
 
-func getDevinSessionMeta(
+func getDevinSessionMeta(ctx context.Context,
 	dbPath, rawSessionID string,
 ) (*DevinSessionMeta, error) {
 	db, err := openDevinDB(dbPath)
@@ -167,7 +166,7 @@ func getDevinSessionMeta(
 		legacyQuery  = queryPrefix + "NULL" + querySuffix
 	)
 	query := func(statement string) error {
-		return db.QueryRow(statement, rawSessionID).Scan(
+		return db.QueryRowContext(ctx, statement, rawSessionID).Scan(
 			&meta.RawSessionID,
 			&meta.Title,
 			&meta.CWD,
@@ -179,13 +178,13 @@ func getDevinSessionMeta(
 		)
 	}
 	err = query(currentQuery)
-	if err != nil && err != sql.ErrNoRows &&
-		devinSessionsTablePredatesMainChainID(db) {
+	if err != nil && !errors.Is(err, sql.ErrNoRows) &&
+		devinSessionsTablePredatesMainChainID(ctx, db) {
 		meta.MainChainID = sql.NullInt64{}
 		err = query(legacyQuery)
 	}
 	if err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("loading devin session meta: %w", err)
@@ -205,9 +204,9 @@ func getDevinSessionMeta(
 // from other query failures without relying on SQLite's error text. It runs
 // only after the current metadata query fails, so current databases keep the
 // single-query read path.
-func devinSessionsTablePredatesMainChainID(db *sql.DB) bool {
+func devinSessionsTablePredatesMainChainID(ctx context.Context, db *sql.DB) bool {
 	var tableExists, columnExists int
-	err := db.QueryRow(`
+	err := db.QueryRowContext(ctx, `
 		SELECT EXISTS (
 		           SELECT 1
 		             FROM sqlite_schema
@@ -306,8 +305,8 @@ func devinRedactedSessionID() string {
 	return "<redacted-session-id>"
 }
 
-func parseDevinSession(dbPath, rawSessionID, machine string) (*ParsedSession, []ParsedMessage, error) {
-	meta, err := getDevinSessionMeta(dbPath, rawSessionID)
+func parseDevinSession(ctx context.Context, dbPath, rawSessionID, machine string) (*ParsedSession, []ParsedMessage, error) {
+	meta, err := getDevinSessionMeta(ctx, dbPath, rawSessionID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -321,15 +320,7 @@ func parseDevinSession(dbPath, rawSessionID, machine string) (*ParsedSession, []
 		if !os.IsNotExist(err) {
 			return nil, nil, newDevinTranscriptError("stat", err)
 		}
-		fallbackErr := newDevinTranscriptError("missing", nil)
-		sess, msgs, ok, err := parseDevinSessionFromMessageNodes(dbPath, rawSessionID, machine, meta)
-		if err == nil && ok {
-			return sess, msgs, nil
-		}
-		if err != nil {
-			return nil, nil, fallbackErr
-		}
-		return nil, nil, fallbackErr
+		return parseDevinSessionFromMessageNodes(ctx, dbPath, rawSessionID, machine, meta)
 	}
 
 	data, err := os.ReadFile(transcriptPath)
@@ -364,7 +355,7 @@ func parseDevinSession(dbPath, rawSessionID, machine string) (*ParsedSession, []
 	)
 
 	steps.ForEach(func(_, step gjson.Result) bool {
-		msg, ok := parseDevinStep(step, stepOrdinal, model)
+		msg, ok := parseDevinStep(ctx, rawSessionID, step, stepOrdinal, model)
 		stepOrdinal++
 		if !ok {
 			return true
@@ -402,22 +393,22 @@ func parseDevinSession(dbPath, rawSessionID, machine string) (*ParsedSession, []
 	fileInfo.Mtime = info.ModTime().UnixNano()
 	devinApplyFileInfoTimes(&fileInfo, meta, endedAt)
 
-	sess := buildDevinParsedSession(meta, rawSessionID, machine, cwd, firstMessage, startedAt, endedAt, userMsgCount, messages, fileInfo)
+	sess := buildDevinParsedSession(ctx, meta, rawSessionID, machine, cwd, firstMessage, startedAt, endedAt, userMsgCount, messages, fileInfo)
 	accumulateMessageTokenUsage(sess, messages)
 	applyDevinFinalMetrics(sess, root.Get("final_metrics"))
 	return sess, messages, nil
 }
 
-func parseDevinSessionFromMessageNodes(
+func parseDevinSessionFromMessageNodes(ctx context.Context,
 	dbPath, rawSessionID, machine string,
 	meta *DevinSessionMeta,
-) (*ParsedSession, []ParsedMessage, bool, error) {
-	rows, err := listDevinMessageNodes(dbPath, rawSessionID)
+) (*ParsedSession, []ParsedMessage, error) {
+	rows, err := listDevinMessageNodes(ctx, dbPath, rawSessionID)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, err
 	}
 	if len(rows) == 0 {
-		return nil, nil, false, nil
+		return nil, nil, nil
 	}
 
 	model := metaValue(meta, func(m *DevinSessionMeta) string { return m.Model })
@@ -433,9 +424,9 @@ func parseDevinSessionFromMessageNodes(
 		userMsgCount int
 	)
 	for _, row := range chain {
-		msg, ok, err := parseDevinDBMessageNode(row, len(messages), model)
+		msg, ok, err := parseDevinDBMessageNode(ctx, rawSessionID, row, len(messages), model)
 		if err != nil {
-			return nil, nil, false, err
+			return nil, nil, err
 		}
 		if !ok {
 			continue
@@ -455,7 +446,7 @@ func parseDevinSessionFromMessageNodes(
 		}
 	}
 	if len(messages) == 0 {
-		return nil, nil, false, nil
+		return nil, nil, nil
 	}
 
 	startedAt := firstNonZeroTime(
@@ -470,9 +461,9 @@ func parseDevinSessionFromMessageNodes(
 
 	fileInfo := devinBaseFileInfo(dbPath, rawSessionID)
 	devinApplyFileInfoTimes(&fileInfo, meta, endedAt)
-	sess := buildDevinParsedSession(meta, rawSessionID, machine, cwd, firstMessage, startedAt, endedAt, userMsgCount, messages, fileInfo)
+	sess := buildDevinParsedSession(ctx, meta, rawSessionID, machine, cwd, firstMessage, startedAt, endedAt, userMsgCount, messages, fileInfo)
 	accumulateMessageTokenUsage(sess, messages)
-	return sess, messages, true, nil
+	return sess, messages, nil
 }
 
 // devinMainChainRows returns the message-node rows along the session's main
@@ -529,14 +520,38 @@ type devinMessageNodeRow struct {
 	CreatedAt    int64
 }
 
-func listDevinMessageNodes(dbPath, rawSessionID string) ([]devinMessageNodeRow, error) {
+// Keep the original cause for errors.Is/As, but never log a driver-supplied
+// path or the source value that database/sql quotes in conversion errors.
+type devinMessageNodesError struct {
+	op    string
+	cause error
+}
+
+func (e *devinMessageNodesError) Unwrap() error { return e.cause }
+
+func (e *devinMessageNodesError) Error() string {
+	msg := e.op + " devin message_nodes"
+	if dbErr, ok := errors.AsType[sqlite3.Error](e.cause); ok {
+		// SQLite's message names schema objects but never the database
+		// path or bound values; the path comes only from openDevinDB's wrap.
+		return msg + ": " + dbErr.Error()
+	}
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded, os.ErrPermission, os.ErrNotExist} {
+		if errors.Is(e.cause, cause) {
+			return msg + ": " + cause.Error()
+		}
+	}
+	return msg
+}
+
+func listDevinMessageNodes(ctx context.Context, dbPath, rawSessionID string) ([]devinMessageNodeRow, error) {
 	db, err := openDevinDB(dbPath)
 	if err != nil {
-		return nil, err
+		return nil, &devinMessageNodesError{"opening", err}
 	}
 	defer db.Close()
 
-	rows, err := db.Query(`
+	rows, err := db.QueryContext(ctx, `
 		SELECT row_id,
 		       node_id,
 		       parent_node_id,
@@ -547,7 +562,7 @@ func listDevinMessageNodes(dbPath, rawSessionID string) ([]devinMessageNodeRow, 
 		 ORDER BY created_at ASC, row_id ASC
 	`, rawSessionID)
 	if err != nil {
-		return nil, err
+		return nil, &devinMessageNodesError{"querying", err}
 	}
 	defer rows.Close()
 
@@ -555,17 +570,19 @@ func listDevinMessageNodes(dbPath, rawSessionID string) ([]devinMessageNodeRow, 
 	for rows.Next() {
 		var row devinMessageNodeRow
 		if err := rows.Scan(&row.RowID, &row.NodeID, &row.ParentNodeID, &row.ChatMessage, &row.CreatedAt); err != nil {
-			return nil, err
+			return nil, &devinMessageNodesError{"scanning", err}
 		}
 		nodes = append(nodes, row)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, &devinMessageNodesError{"iterating", err}
 	}
 	return nodes, nil
 }
 
 func parseDevinDBMessageNode(
+	ctx context.Context,
+	rawSessionID string,
 	row devinMessageNodeRow,
 	ordinal int,
 	model string,
@@ -579,7 +596,7 @@ func parseDevinDBMessageNode(
 		return ParsedMessage{}, false, nil
 	}
 
-	content, thinking, hasThinking, hasToolUse, toolCalls, toolResults := ExtractTextContent(root.Get("content"))
+	content, thinking, dialogue, hasThinking, hasToolUse, toolCalls, toolResults := ExtractTextContent(ctx, root.Get("content"))
 	topThinking := strings.TrimSpace(root.Get("thinking").Str)
 	if topThinking != "" && topThinking != thinking {
 		thinking = joinNonEmpty(thinking, topThinking)
@@ -587,7 +604,7 @@ func parseDevinDBMessageNode(
 		hasThinking = true
 	}
 
-	topLevelToolCalls, topLevelToolText := parseDevinDBToolCalls(root.Get("tool_calls"))
+	topLevelToolCalls, topLevelToolText := parseDevinDBToolCalls(ctx, root.Get("tool_calls"))
 	if len(topLevelToolCalls) > 0 {
 		toolCalls = append(toolCalls, topLevelToolCalls...)
 		hasToolUse = true
@@ -595,13 +612,13 @@ func parseDevinDBMessageNode(
 	}
 
 	if role == RoleTool {
+		dialogue = ""
 		if toolResult, ok := parseDevinDBToolResult(root.Get("tool_call_id"), root.Get("content")); ok {
 			toolResults = append(toolResults, toolResult)
 		}
 	}
 
-	tokenUsage, contextTokens, outputTokens, hasContextTokens, hasOutputTokens :=
-		devinTokenUsageFromNodeMetrics(root.Get("metadata.metrics"))
+	tokenUsage, contextTokens, outputTokens, hasContextTokens, hasOutputTokens := devinTokenUsageFromNodeMetrics(root.Get("metadata.metrics"))
 
 	// The per-message generation model is the authoritative model for both
 	// display and pricing: the session-level sessions.model column is often
@@ -624,6 +641,7 @@ func parseDevinDBMessageNode(
 		Ordinal:          ordinal,
 		Role:             role,
 		Content:          content,
+		DialogueText:     new(dialogue),
 		ThinkingText:     thinking,
 		Timestamp:        devinUnixSec(row.CreatedAt),
 		HasThinking:      hasThinking,
@@ -638,12 +656,20 @@ func parseDevinDBMessageNode(
 		OutputTokens:     outputTokens,
 		HasContextTokens: hasContextTokens,
 		HasOutputTokens:  hasOutputTokens,
-		SourceUUID:       fmt.Sprintf("%d", row.NodeID),
+		SourceUUID:       devinNodeSourceUUID(rawSessionID, row.NodeID),
 	}
 	if row.ParentNodeID.Valid {
-		msg.SourceParentUUID = fmt.Sprintf("%d", row.ParentNodeID.Int64)
+		msg.SourceParentUUID = devinNodeSourceUUID(rawSessionID, row.ParentNodeID.Int64)
 	}
 	return msg, true, nil
+}
+
+// devinNodeSourceUUID scopes a message_nodes identity to its session. Devin's
+// node_id is a per-session sequence (UNIQUE(session_id, node_id)), so bare ids
+// collide across sessions in usage deduplication; prefixing the session id
+// makes the source identity global.
+func devinNodeSourceUUID(rawSessionID string, nodeID int64) string {
+	return fmt.Sprintf("%s:%d", rawSessionID, nodeID)
 }
 
 // devinTokenUsageFromNodeMetrics reads the per-assistant-message token counters
@@ -710,7 +736,7 @@ func devinMetricInt(value gjson.Result) (int, bool) {
 	return 0, true
 }
 
-func parseDevinDBToolCalls(toolCalls gjson.Result) ([]ParsedToolCall, string) {
+func parseDevinDBToolCalls(ctx context.Context, toolCalls gjson.Result) ([]ParsedToolCall, string) {
 	if !toolCalls.IsArray() {
 		return nil, ""
 	}
@@ -719,20 +745,21 @@ func parseDevinDBToolCalls(toolCalls gjson.Result) ([]ParsedToolCall, string) {
 		parts  []string
 	)
 	toolCalls.ForEach(func(_, tc gjson.Result) bool {
-		parsedCall, ok := parseDevinDBToolCall(tc)
+		parsedCall, ok := parseDevinDBToolCall(ctx, tc)
 		if ok {
-			parsed = append(parsed, parsedCall)
 			if text := formatDevinDBToolCall(parsedCall); text != "" {
+				parsedCall.Rendering = text
 				parts = append(parts, text)
 			}
+			parsed = append(parsed, parsedCall)
 		}
 		return true
 	})
 	return parsed, strings.Join(parts, "\n")
 }
 
-func parseDevinDBToolCall(tc gjson.Result) (ParsedToolCall, bool) {
-	if parsed, ok := parseToolCall(tc); ok {
+func parseDevinDBToolCall(ctx context.Context, tc gjson.Result) (ParsedToolCall, bool) {
+	if parsed, ok := parseToolCall(ctx, tc); ok {
 		return parsed, true
 	}
 	name := firstNonEmpty(tc.Get("function.name").Str, tc.Get("name").Str)
@@ -814,6 +841,7 @@ func devinApplyFileInfoTimes(fileInfo *FileInfo, meta *DevinSessionMeta, endedAt
 }
 
 func buildDevinParsedSession(
+	ctx context.Context,
 	meta *DevinSessionMeta,
 	rawSessionID, machine, cwd, firstMessage string,
 	startedAt, endedAt time.Time,
@@ -827,7 +855,7 @@ func buildDevinParsedSession(
 	)
 	return &ParsedSession{
 		ID:               "devin:" + rawSessionID,
-		Project:          ExtractProjectFromCwd(cwd),
+		Project:          ExtractProjectFromCwdWithBranchContext(ctx, cwd, ""),
 		Machine:          machine,
 		Agent:            AgentDevin,
 		Cwd:              cwd,
@@ -957,15 +985,14 @@ func positiveGJSONInt(value gjson.Result) (int, bool) {
 	return 0, false
 }
 
-func parseDevinStep(step gjson.Result, ordinal int, model string) (ParsedMessage, bool) {
+func parseDevinStep(ctx context.Context, rawSessionID string, step gjson.Result, ordinal int, model string) (ParsedMessage, bool) {
 	role, isSystem, ok := devinRoleForSource(step.Get("source").Str)
 	if !ok {
 		return ParsedMessage{}, false
 	}
 
-	content, thinking, hasThinking, hasToolUse, toolCalls, toolResults :=
-		ExtractTextContent(step.Get("message"))
-	topLevelToolText, topLevelToolCalls := formatTopLevelToolUses(step.Get("tool_use"))
+	content, thinking, dialogue, hasThinking, hasToolUse, toolCalls, toolResults := ExtractTextContent(ctx, step.Get("message"))
+	topLevelToolText, topLevelToolCalls := formatTopLevelToolUses(ctx, step.Get("tool_use"))
 	if topLevelToolText != "" {
 		content = joinNonEmpty(content, topLevelToolText)
 		hasToolUse = true
@@ -980,8 +1007,7 @@ func parseDevinStep(step gjson.Result, ordinal int, model string) (ParsedMessage
 		role = RoleTool
 		isSystem = false
 	}
-	tokenUsage, contextTokens, outputTokens, hasContextTokens, hasOutputTokens :=
-		devinTokenUsageFromMetrics(step.Get("metrics"))
+	tokenUsage, contextTokens, outputTokens, hasContextTokens, hasOutputTokens := devinTokenUsageFromMetrics(step.Get("metrics"))
 	messageModel := firstNonEmpty(
 		step.Get("extra.generation_model").Str,
 		step.Get("model_name").Str,
@@ -992,6 +1018,7 @@ func parseDevinStep(step gjson.Result, ordinal int, model string) (ParsedMessage
 		Ordinal:          ordinal,
 		Role:             role,
 		Content:          content,
+		DialogueText:     new(dialogue),
 		ThinkingText:     thinking,
 		Timestamp:        devinStepTimestamp(step),
 		HasThinking:      hasThinking,
@@ -1006,7 +1033,7 @@ func parseDevinStep(step gjson.Result, ordinal int, model string) (ParsedMessage
 		OutputTokens:     outputTokens,
 		HasContextTokens: hasContextTokens,
 		HasOutputTokens:  hasOutputTokens,
-		SourceUUID:       devinStepID(step.Get("step_id")),
+		SourceUUID:       devinStepSourceUUID(rawSessionID, step.Get("step_id")),
 	}, true
 }
 
@@ -1062,6 +1089,17 @@ func nonNegativeGJSONInt(value gjson.Result) (int, bool) {
 	return n, true
 }
 
+// devinStepSourceUUID scopes a transcript step_id the way
+// devinNodeSourceUUID scopes node_id: step_id is also a per-session sequence.
+// A step without a usable step_id yields "" rather than a bare prefix.
+func devinStepSourceUUID(rawSessionID string, stepID gjson.Result) string {
+	id := devinStepID(stepID)
+	if id == "" {
+		return ""
+	}
+	return rawSessionID + ":" + id
+}
+
 func devinStepID(stepID gjson.Result) string {
 	switch stepID.Type {
 	case gjson.String:
@@ -1073,7 +1111,7 @@ func devinStepID(stepID gjson.Result) string {
 	}
 }
 
-func formatTopLevelToolUses(toolUses gjson.Result) (string, []ParsedToolCall) {
+func formatTopLevelToolUses(ctx context.Context, toolUses gjson.Result) (string, []ParsedToolCall) {
 	if !toolUses.IsArray() {
 		return "", nil
 	}
@@ -1082,10 +1120,12 @@ func formatTopLevelToolUses(toolUses gjson.Result) (string, []ParsedToolCall) {
 		calls []ParsedToolCall
 	)
 	toolUses.ForEach(func(_, toolUse gjson.Result) bool {
-		if text := strings.TrimSpace(formatToolUse(toolUse)); text != "" {
+		text := strings.TrimSpace(formatToolUse(toolUse))
+		if text != "" {
 			parts = append(parts, text)
 		}
-		if tc, ok := parseToolCall(toolUse); ok {
+		if tc, ok := parseToolCall(ctx, toolUse); ok {
+			tc.Rendering = text
 			calls = append(calls, tc)
 		}
 		return true

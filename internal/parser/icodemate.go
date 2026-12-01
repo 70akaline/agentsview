@@ -1,14 +1,17 @@
 package parser
 
-import "strings"
+import (
+	"context"
+	"strings"
+)
 
 // Icodemate uses OpenCode's storage format and is exposed as a distinct
 // agent with the icodemate: ID prefix. Discovery and parsing run through
 // the shared OpenCode-format provider (openCodeProviderSpecForAgent); the
 // helpers below adapt the shared SQLite metadata reader, source mtime, and
 // session relabeling to Icodemate.
-func ListIcodemateSessionMeta(dbPath string) ([]OpenCodeSessionMeta, error) {
-	metas, err := ListOpenCodeSessionMeta(dbPath)
+func ListIcodemateSessionMeta(ctx context.Context, dbPath string) ([]OpenCodeSessionMeta, error) {
+	metas, err := ListOpenCodeSessionMeta(ctx, dbPath)
 	if err != nil {
 		return nil, err
 	}
@@ -20,12 +23,12 @@ func ListIcodemateSessionMeta(dbPath string) ([]OpenCodeSessionMeta, error) {
 	return metas, nil
 }
 
-func IcodemateSourceMtime(sourcePath string) (int64, error) {
+func IcodemateSourceMtime(ctx context.Context, sourcePath string) (int64, error) {
 	if sourcePath == "" {
 		return 0, nil
 	}
 	if dbPath, sessionID, ok := ParseIcodemateSQLiteVirtualPath(sourcePath); ok {
-		return openCodeSQLiteSessionMtime(dbPath, sessionID)
+		return openCodeSQLiteSessionMtime(ctx, dbPath, sessionID)
 	}
 	return openCodeStorageSessionMtime(sourcePath)
 }

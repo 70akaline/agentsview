@@ -6,6 +6,7 @@ package testjsonl
 import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"maps"
 	"strings"
 )
 
@@ -149,6 +150,25 @@ func CodexSessionMetaJSON(
 	return mustMarshal(m)
 }
 
+// CodexSessionMetaWithFieldsJSON returns a Codex session_meta message whose
+// payload carries the given extra fields alongside the standard ones. Used for
+// meta shapes that only some rollouts carry, such as paginated history.
+func CodexSessionMetaWithFieldsJSON(
+	id, cwd, originator, timestamp string, extra map[string]any,
+) string {
+	payload := map[string]any{
+		"id":         id,
+		"cwd":        cwd,
+		"originator": originator,
+	}
+	maps.Copy(payload, extra)
+	return mustMarshal(map[string]any{
+		"type":      "session_meta",
+		"timestamp": timestamp,
+		"payload":   payload,
+	})
+}
+
 // CodexSubagentSessionMetaJSON returns the session_meta shape written by
 // current Codex multi-agent rollouts.
 func CodexSubagentSessionMetaJSON(
@@ -179,6 +199,34 @@ func CodexSubagentSessionMetaJSON(
 		},
 	}
 	return mustMarshal(m)
+}
+
+// CodexSubagentSessionMetaVariantJSON returns a configurable subagent source.
+func CodexSubagentSessionMetaVariantJSON(
+	threadSource string,
+	subagentSource any,
+	id, parentID, cwd, originator, timestamp string,
+) string {
+	payload := map[string]any{
+		"id":               id,
+		"cwd":              cwd,
+		"originator":       originator,
+		"agent_nickname":   "worker",
+		"agent_path":       "/root/worker",
+		"parent_thread_id": parentID,
+		"session_id":       parentID,
+		"source": map[string]any{
+			"subagent": subagentSource,
+		},
+	}
+	if threadSource != "" {
+		payload["thread_source"] = threadSource
+	}
+	return mustMarshal(map[string]any{
+		"type":      "session_meta",
+		"timestamp": timestamp,
+		"payload":   payload,
+	})
 }
 
 // CodexAgentMessageJSON returns a current Codex inter-agent message. Codex
@@ -368,6 +416,9 @@ func CodexFunctionCallWithCallIDJSON(
 	return mustMarshal(m)
 }
 
+// CodexCodeModeWaitOutput is a synthetic two-block script result.
+const CodexCodeModeWaitOutput = `[{"type":"input_text","text":"Script completed\nWall time 9.6 seconds\nOutput:\n"},{"type":"input_text","text":"script stdout\n"}]`
+
 // CodexFunctionCallOutputJSON returns a Codex
 // function_call_output response_item.
 func CodexFunctionCallOutputJSON(
@@ -416,6 +467,31 @@ func CodexTokenCountJSON(
 					"output_tokens":       outputTokens,
 					"cached_input_tokens": cachedInputTokens,
 					"total_tokens":        inputTokens + outputTokens,
+				},
+			},
+		},
+	}
+	return mustMarshal(m)
+}
+
+// CodexTokenCountWithCacheWriteJSON returns a Codex token_count event whose
+// last_token_usage includes cache_write_input_tokens inside input_tokens.
+func CodexTokenCountWithCacheWriteJSON(
+	timestamp string,
+	inputTokens, outputTokens, cachedInputTokens, cacheWriteInputTokens int,
+) string {
+	m := map[string]any{
+		"type":      "event_msg",
+		"timestamp": timestamp,
+		"payload": map[string]any{
+			"type": "token_count",
+			"info": map[string]any{
+				"last_token_usage": map[string]any{
+					"input_tokens":             inputTokens,
+					"output_tokens":            outputTokens,
+					"cached_input_tokens":      cachedInputTokens,
+					"cache_write_input_tokens": cacheWriteInputTokens,
+					"total_tokens":             inputTokens + outputTokens,
 				},
 			},
 		},

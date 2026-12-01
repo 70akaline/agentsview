@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { reportErrorShown } from "../../utils/telemetry.js";
+vi.mock("../../utils/telemetry.js", () => ({ reportErrorShown: vi.fn() }));
 import { describe, it, expect, vi, beforeEach } from "vite-plus/test";
 import { render, screen, fireEvent } from "@testing-library/svelte";
 import { tick } from "svelte";
@@ -13,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   setAgent: vi.fn(),
   navigate: vi.fn(),
   agent: "claude" as string,
+  requestAgent: undefined as string | undefined,
   serverVersion: {
     read_only: false,
   } as {
@@ -24,7 +27,6 @@ vi.mock("../../api/generated/index", () => ({
   InsightsService: { getApiV1Insights: mocks.getInsights },
 }));
 vi.mock("../../api/runtime.js", () => ({
-  callGenerated: vi.fn((request: () => Promise<unknown>) => request()),
   isAbortError: vi.fn(() => false),
 }));
 vi.mock("../../api/client.js", () => ({
@@ -47,6 +49,9 @@ vi.mock("../../stores/insights.svelte.js", () => ({
     get agent() {
       return mocks.agent;
     },
+    get requestAgent() {
+      return mocks.requestAgent;
+    },
   },
 }));
 vi.mock("../../stores/router.svelte.js", () => ({
@@ -62,6 +67,7 @@ import ActivityInsight from "./ActivityInsight.svelte";
 // option list to keep the fixed-position popover placed correctly.
 class ResizeObserverMock {
   observe = vi.fn();
+  unobserve = vi.fn();
   disconnect = vi.fn();
 }
 
@@ -76,6 +82,7 @@ beforeEach(() => {
   }
   mocks.serverVersion = { read_only: false };
   mocks.agent = "claude";
+  mocks.requestAgent = undefined;
   mocks.getInsights.mockResolvedValue({ insights: [] });
 });
 
@@ -84,6 +91,17 @@ function settle() {
 }
 
 describe("ActivityInsight", () => {
+  it("reports the insight kind when generation fails", async () => {
+    mocks.generateInsight.mockImplementation(() => ({
+      abort: vi.fn(),
+      done: Promise.reject(new Error("Generation failed")),
+    }));
+    render(ActivityInsight, { dateFrom: "2026-06-15", dateTo: "2026-06-21" });
+    await settle();
+    await fireEvent.click(screen.getByRole("button", { name: /generate/i }));
+    await vi.waitFor(() => expect(reportErrorShown).toHaveBeenCalledExactlyOnceWith("insight"));
+  });
+
   it("fetches insights with both date bounds (full identity)", async () => {
     render(ActivityInsight, { dateFrom: "2026-06-15", dateTo: "2026-06-21" });
     await settle();
@@ -116,7 +134,7 @@ describe("ActivityInsight", () => {
     expect(screen.getByRole("button", { name: /generate/i })).toBeTruthy();
   });
 
-  it("generates for the current range", async () => {
+  it("generates for the current range using the server's default agent", async () => {
     mocks.generateInsight.mockReturnValue({
       abort: vi.fn(),
       done: new Promise(() => {}),
@@ -129,7 +147,7 @@ describe("ActivityInsight", () => {
         type: "daily_activity",
         date_from: "2026-06-15",
         date_to: "2026-06-21",
-        agent: "claude",
+        agent: undefined,
       }),
       expect.any(Function),
     );
@@ -147,6 +165,7 @@ describe("ActivityInsight", () => {
 
   it("generates with the selected agent, not a hardcoded one", async () => {
     mocks.agent = "codex";
+    mocks.requestAgent = "codex";
     mocks.generateInsight.mockReturnValue({
       abort: vi.fn(),
       done: new Promise(() => {}),
@@ -224,6 +243,16 @@ describe("ActivityInsight", () => {
     await settle();
     const btn = screen.getByRole("button", { name: /generate/i });
     expect(btn.hasAttribute("disabled")).toBe(true);
+  });
+
+  it("disables Generate when a writable server denies the capability", async () => {
+    mocks.serverVersion = { read_only: false, insight_generation_available: false };
+    render(ActivityInsight, { dateFrom: "2026-06-15", dateTo: "2026-06-21" });
+    await settle();
+    const btn = screen.getByRole("button", { name: /generate/i });
+    expect(btn.hasAttribute("disabled")).toBe(true);
+    await fireEvent.click(btn);
+    expect(mocks.generateInsight).not.toHaveBeenCalled();
   });
 
   it("allows Generate in read-only mode when insight generation is advertised", async () => {

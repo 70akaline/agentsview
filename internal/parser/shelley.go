@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"hash"
 	"hash/fnv"
@@ -14,6 +15,7 @@ import (
 	"strings"
 
 	_ "github.com/mattn/go-sqlite3"
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -93,6 +95,7 @@ type shelleyUsage struct {
 	CacheCreationInputTokens jsontext.Value `json:"cache_creation_input_tokens"`
 	CacheReadInputTokens     jsontext.Value `json:"cache_read_input_tokens"`
 	OutputTokens             jsontext.Value `json:"output_tokens"`
+	CostUSD                  jsontext.Value `json:"cost_usd"`
 	Model                    string         `json:"model"`
 }
 
@@ -104,7 +107,7 @@ func ShelleyVirtualPath(dbPath, conversationID string) string {
 
 // ShelleyConversationExists reports whether the Shelley DB has a
 // conversation row with the given ID.
-func ShelleyConversationExists(dbPath, conversationID string) bool {
+func ShelleyConversationExists(ctx context.Context, dbPath, conversationID string) bool {
 	if dbPath == "" || conversationID == "" || !IsRegularFile(dbPath) {
 		return false
 	}
@@ -115,7 +118,7 @@ func ShelleyConversationExists(dbPath, conversationID string) bool {
 	defer conn.Close()
 
 	var found int
-	err = conn.QueryRow(
+	err = conn.QueryRowContext(ctx,
 		`SELECT 1 FROM conversations WHERE conversation_id = ? LIMIT 1`,
 		conversationID,
 	).Scan(&found)
@@ -148,7 +151,7 @@ type ShelleyConversationMeta struct {
 //     updated_at as a real nanosecond timestamp. The sync skip compares it
 //     for equality, but it must also stay a true timestamp: a synthetic
 //     future value would inflate the trigger-maintained sync_marker and
-//     make the row a perpetual PG/DuckDB push candidate (the mirror window
+//     make the row a perpetual replica push candidate (the mirror window
 //     is unbounded above), and the parse-diff engine's bounded
 //     ListSessionsModifiedBetween would treat it as future.
 //   - Fingerprint, a digest stored in file_hash, distinguishes any
@@ -218,10 +221,10 @@ func shelleyFingerprint(h hash.Hash64) string {
 // loop does, so the meta digest and the stored file_hash match for
 // unchanged conversations. It shares the caller's open connection.
 func ListShelleyConversationMetas(
-	conn *sql.DB, dbPath string,
+	ctx context.Context, conn *sql.DB, dbPath string,
 ) ([]ShelleyConversationMeta, error) {
 	var metas []ShelleyConversationMeta
-	err := ForEachShelleyConversationMeta(context.Background(), conn, dbPath, func(meta ShelleyConversationMeta) error {
+	err := ForEachShelleyConversationMeta(ctx, conn, dbPath, func(meta ShelleyConversationMeta) error {
 		metas = append(metas, meta)
 		return nil
 	})
@@ -331,7 +334,7 @@ func forEachShelleyConversationMetaQuery(
 // edits.
 // This value is watcher-only and never written to file_mtime or
 // range-filtered, so the sub-second term is harmless here.
-func ShelleySourceMtime(path string) (int64, error) {
+func ShelleySourceMtime(ctx context.Context, path string) (int64, error) {
 	dbPath, conversationID, ok := parseShelleyVirtualPath(path)
 	if !ok {
 		return 0, fmt.Errorf("not a shelley virtual path: %s", path)
@@ -342,7 +345,7 @@ func ShelleySourceMtime(path string) (int64, error) {
 	}
 	defer conn.Close()
 
-	conv, err := loadShelleyConversation(conn, conversationID)
+	conv, err := loadShelleyConversation(ctx, conn, conversationID)
 	if err != nil {
 		return 0, fmt.Errorf(
 			"loading shelley conversation mtime %s: %w",
@@ -350,7 +353,7 @@ func ShelleySourceMtime(path string) (int64, error) {
 		)
 	}
 
-	rows, err := conn.Query(
+	rows, err := conn.QueryContext(ctx,
 		`SELECT COALESCE(sequence_id, 0), COALESCE(type, ''),
 		        COALESCE(llm_data, ''), COALESCE(user_data, ''),
 		        COALESCE(usage_data, ''), COALESCE(created_at, '')
@@ -390,9 +393,7 @@ func OpenShelleyDB(dbPath string) (*sql.DB, error) {
 }
 
 func openShelleyDB(dbPath string) (*sql.DB, error) {
-	dsn := "file:" + sqliteURIPath(dbPath) +
-		"?mode=ro&_busy_timeout=3000"
-	db, err := sql.Open("sqlite3", dsn)
+	db, err := openSQLiteReadOnly(dbPath, sqliteReadOptions{busyTimeoutMS: 3000})
 	if err != nil {
 		return nil, fmt.Errorf("opening shelley db %s: %w", dbPath, err)
 	}
@@ -402,26 +403,27 @@ func openShelleyDB(dbPath string) (*sql.DB, error) {
 // parseShelleyConversationFromDB parses one conversation using an
 // already-open connection. Callers parsing multiple conversations should
 // open the DB once and call this in a loop.
-func parseShelleyConversationFromDB(
+func parseShelleyConversationFromDB(ctx context.Context,
 	conn *sql.DB, dbPath, rawID, machine string, dbInfo os.FileInfo,
 ) (*ParseResult, error) {
-	conv, err := loadShelleyConversation(conn, rawID)
-	if err == sql.ErrNoRows {
+	conv, err := loadShelleyConversation(ctx, conn, rawID)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	messages, fingerprint, err := loadShelleyMessages(conn, conv)
+	messages, fingerprint, malformed, err := loadShelleyMessages(ctx, conn, conv)
 	if err != nil {
 		return nil, err
 	}
 	result, ok := buildShelleyParseResult(
-		conv, messages, fingerprint, dbPath, dbInfo, machine,
+		ctx, conv, messages, fingerprint, dbPath, dbInfo, machine,
 	)
 	if !ok {
 		return nil, nil
 	}
+	result.Session.MalformedLines = malformed
 	return &result, nil
 }
 
@@ -436,12 +438,12 @@ type shelleyConversationRow struct {
 	model                string
 }
 
-func loadShelleyConversation(
+func loadShelleyConversation(ctx context.Context,
 	conn *sql.DB, conversationID string,
 ) (shelleyConversationRow, error) {
 	row := shelleyConversationRow{conversationID: conversationID}
 	var userInitiated int64
-	err := conn.QueryRow(
+	err := conn.QueryRowContext(ctx,
 		`SELECT COALESCE(slug, ''), COALESCE(user_initiated, 1),
 		        COALESCE(created_at, ''), COALESCE(updated_at, ''),
 		        COALESCE(cwd, ''), COALESCE(parent_conversation_id, ''),
@@ -469,15 +471,17 @@ type shelleyMessageRow struct {
 	createdAt  string
 }
 
-func loadShelleyMessages(
+// loadShelleyMessages also returns how many rows carried data that did not
+// decode, so the session reports the content or usage it could not read.
+func loadShelleyMessages(ctx context.Context,
 	conn *sql.DB, conv shelleyConversationRow,
-) ([]ParsedMessage, string, error) {
+) ([]ParsedMessage, string, int, error) {
 	// All generations are included, ordered by sequence_id. A generation
 	// bump is a context-reset/compaction boundary within the conversation
 	// (e.g. distillation); older-generation rows remain as real history
 	// and must not be hidden. sequence_id is unique per conversation
 	// across generations, so it is a safe Ordinal.
-	rows, err := conn.Query(
+	rows, err := conn.QueryContext(ctx,
 		`SELECT COALESCE(sequence_id, 0), COALESCE(type, ''),
 		        COALESCE(llm_data, ''), COALESCE(user_data, ''),
 		        COALESCE(usage_data, ''), COALESCE(created_at, '')
@@ -487,13 +491,14 @@ func loadShelleyMessages(
 		conv.conversationID,
 	)
 	if err != nil {
-		return nil, "", fmt.Errorf(
+		return nil, "", 0, fmt.Errorf(
 			"listing shelley messages for %s: %w", conv.conversationID, err,
 		)
 	}
 	defer rows.Close()
 
 	var messages []ParsedMessage
+	malformed := 0
 	h := fnv.New64a()
 	shelleyDigestConversation(h, conv)
 	for rows.Next() {
@@ -502,26 +507,33 @@ func loadShelleyMessages(
 			&r.sequenceID, &r.msgType, &r.llmData,
 			&r.userData, &r.usageData, &r.createdAt,
 		); err != nil {
-			return nil, "", fmt.Errorf("scanning shelley message: %w", err)
+			return nil, "", 0, fmt.Errorf("scanning shelley message: %w", err)
 		}
 		// Digest every parser-observed row field (even for rows
 		// decodeShelleyMessage drops) in sequence_id order, exactly as
 		// ListShelleyConversationMetas does, so the stored fingerprint
 		// matches the meta skip query; a mismatch would re-parse forever.
 		shelleyDigestMessage(h, r)
-		if msg, ok := decodeShelleyMessage(r, conv.model); ok {
+		msg, ok, rowMalformed := decodeShelleyMessage(r, conv.model)
+		if rowMalformed {
+			malformed++
+		}
+		if ok {
 			messages = append(messages, msg)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, "", err
+		return nil, "", 0, err
 	}
-	return messages, shelleyFingerprint(h), nil
+	return messages, shelleyFingerprint(h), malformed, nil
 }
 
+// decodeShelleyMessage reports malformed when the row's llm_data or
+// usage_data, or the user_data it falls back to, does not decode. The row may
+// still yield a message from its other fields.
 func decodeShelleyMessage(
 	r shelleyMessageRow, convModel string,
-) (ParsedMessage, bool) {
+) (msg ParsedMessage, ok bool, malformed bool) {
 	var role RoleType
 	isSystem := false
 	switch r.msgType {
@@ -543,9 +555,11 @@ func decodeShelleyMessage(
 	)
 
 	if r.llmData != "" {
-		var msg shelleyLLMMessage
-		if err := json.Unmarshal([]byte(r.llmData), &msg); err == nil {
-			for _, c := range msg.Content {
+		var llm shelleyLLMMessage
+		if err := json.Unmarshal([]byte(r.llmData), &llm); err != nil {
+			malformed = true
+		} else {
+			for _, c := range llm.Content {
 				switch c.Type {
 				case shelleyContentText:
 					if c.Text != "" {
@@ -589,9 +603,12 @@ func decodeShelleyMessage(
 	// User-typed text may live only in user_data for some message types.
 	if content == "" && len(toolCalls) == 0 && len(toolResults) == 0 {
 		content = shelleyUserDataText(r.userData)
+		if r.userData != "" && !jsontext.Value(r.userData).IsValid() {
+			malformed = true
+		}
 	}
 
-	msg := ParsedMessage{
+	msg = ParsedMessage{
 		Ordinal:       int(r.sequenceID),
 		Role:          role,
 		Content:       content,
@@ -610,16 +627,19 @@ func decodeShelleyMessage(
 	// as type="error"), and applyShelleyUsage no-ops on the all-zero
 	// usage blobs Shelley writes for user/tool messages.
 	if r.usageData != "" {
-		applyShelleyUsage(&msg, r.usageData, convModel)
+		if applyShelleyUsage(&msg, r.usageData, convModel) != nil {
+			malformed = true
+		}
 	}
 	if content == "" && thinking == "" &&
 		len(toolCalls) == 0 && len(toolResults) == 0 {
-		if !msg.HasContextTokens && !msg.HasOutputTokens {
-			return ParsedMessage{}, false
+		if _, charged := msg.RecordedCost(); !msg.HasContextTokens &&
+			!msg.HasOutputTokens && !charged {
+			return ParsedMessage{}, false, malformed
 		}
 		msg.IsSystem = true
 	}
-	return msg, true
+	return msg, true, malformed
 }
 
 // shelleyToolInput returns the raw tool input JSON, normalizing the
@@ -684,32 +704,37 @@ func shelleyUserDataText(userData string) string {
 	return ""
 }
 
-func applyShelleyUsage(msg *ParsedMessage, usageData, convModel string) {
+// applyShelleyUsage returns the decode error when usageData does not fit the
+// usage shape, so the caller can count the row as malformed.
+func applyShelleyUsage(msg *ParsedMessage, usageData, convModel string) error {
 	var u shelleyUsage
 	if err := json.Unmarshal([]byte(usageData), &u); err != nil {
-		return
+		return err
 	}
 	context := shelleyTokenCount(u.InputTokens) +
 		shelleyTokenCount(u.CacheCreationInputTokens) +
 		shelleyTokenCount(u.CacheReadInputTokens)
 	output := shelleyTokenCount(u.OutputTokens)
 
+	// cost_usd is the exe.dev gateway's Exedev-Gateway-Cost header, or 0
+	// when the header was missing. It is kept as a recorded cost, which
+	// prices the message only when the catalog has no rate for its model.
+	cost, hasCost := recordedCostDollars(gjson.ParseBytes(u.CostUSD))
+
 	// Shelley writes an all-zero usage blob on user/tool rows; skip those
 	// so they do not produce spurious token-presence flags or empty
-	// token_usage rows in the cost UNION.
-	if context == 0 && output == 0 {
-		return
+	// token_usage rows in the cost UNION. A charged row without token
+	// counts still keeps its cost.
+	if context == 0 && output == 0 && (!hasCost || cost.Microdollars == 0) {
+		return nil
 	}
 
 	// The usage_data keys are already the AgentsView canonical names, so
 	// the raw blob is stored verbatim for catalog cost pricing.
-	//
-	// usage_data also carries an exact gateway cost_usd. It is not yet
-	// surfaced: capturing it cleanly (without double-counting cost
-	// against the catalog-priced per-message tokens) needs a dedicated
-	// usage-event path and is left as a follow-up. Standard gateway
-	// models are priced correctly by the catalog today.
 	msg.TokenUsage = jsontext.Value(usageData)
+	if hasCost {
+		msg.SetRecordedCost(cost)
+	}
 	msg.ContextTokens = context
 	msg.OutputTokens = output
 	msg.HasContextTokens = context > 0
@@ -723,6 +748,7 @@ func applyShelleyUsage(msg *ParsedMessage, usageData, convModel string) {
 	if model != "" {
 		msg.Model = model
 	}
+	return nil
 }
 
 // shelleyTokenCount tolerantly decodes a token count, mapping
@@ -754,6 +780,7 @@ func shelleyTokenCount(n jsontext.Value) int {
 }
 
 func buildShelleyParseResult(
+	ctx context.Context,
 	conv shelleyConversationRow,
 	messages []ParsedMessage,
 	fingerprint string,
@@ -792,7 +819,7 @@ func buildShelleyParseResult(
 	}
 
 	cwd := strings.TrimSpace(conv.cwd)
-	project := ExtractProjectFromCwd(cwd)
+	project := ExtractProjectFromCwdWithBranchContext(ctx, cwd, "")
 	if project == "" {
 		project = "unknown"
 	}
@@ -800,7 +827,7 @@ func buildShelleyParseResult(
 	// Count only genuine user turns: tool-result messages also carry
 	// the user role but hold their payload in ToolResults with empty
 	// Content, so the Content != "" guard excludes them (matching the
-	// Claude parser's firstMessageAndUserCount convention).
+	// Claude parser's firstMessageAndUserCountContext convention).
 	var firstMessage string
 	var userCount int
 	for _, m := range messages {

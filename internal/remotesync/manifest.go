@@ -1,6 +1,8 @@
 package remotesync
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -20,15 +22,17 @@ type ManifestEntry struct {
 	MtimeNS int64  `json:"mtime_ns"`
 }
 
-// Manifest lists every syncable regular file under a TargetSet.
+// Manifest lists every syncable regular file under a TargetSet, sorted by
+// the path each file takes in the collector's mirror.
 type Manifest struct {
 	Files []ManifestEntry `json:"files"`
 }
 
 // BuildManifest walks the target dirs and extra files and returns a
-// manifest of regular files, sorted by path. Symlinks and special
-// files are excluded, matching WriteArchive. Missing roots and extra
-// files are tolerated: sync races against live agents deleting files.
+// manifest of regular files, sorted by path. Symlinks, special files,
+// and unreadable child entries are excluded, matching WriteArchive and
+// WriteArchiveFiles. Missing roots and extra files are tolerated: sync
+// races against live agents deleting files.
 //
 // Sanitized file-scoped agents (Windsurf) are rejected: their raw
 // directory tree differs from the sanitized subset WriteArchive
@@ -37,10 +41,9 @@ type Manifest struct {
 // the full-archive flow. Verbatim file-scoped agents (RooCode) are
 // listed by their curated files instead of a raw walk — the manifest
 // never advertises settings or caches under their directory roots.
-func BuildManifest(targets TargetSet) (Manifest, error) {
+func BuildManifest(ctx context.Context, targets TargetSet) (Manifest, error) {
 	if targets.HasSanitizedFileScopedAgents() {
-		return Manifest{}, fmt.Errorf(
-			"manifest not supported for sanitized file-scoped agents")
+		return Manifest{}, errors.New("manifest not supported for sanitized file-scoped agents")
 	}
 	m := Manifest{Files: []ManifestEntry{}}
 	forbidden := newForbiddenRootMatcher(targets.ForbiddenRoots)
@@ -52,6 +55,9 @@ func BuildManifest(targets TargetSet) (Manifest, error) {
 		}
 	}
 	add := func(path string, info os.FileInfo) {
+		if _, snapshot := snapshotPaths[filepath.Clean(path)]; snapshot {
+			return
+		}
 		m.Files = append(m.Files, ManifestEntry{
 			Path:    path,
 			Size:    info.Size(),
@@ -64,13 +70,19 @@ func BuildManifest(targets TargetSet) (Manifest, error) {
 		}
 		info, err := os.Lstat(path)
 		if err != nil {
-			if os.IsNotExist(err) {
+			if isSkippableArchiveError(err) {
 				return nil
 			}
 			return fmt.Errorf("stat manifest file %q: %w", path, err)
 		}
 		if info.Mode().IsRegular() {
-			add(path, info)
+			readable, readErr := archiveFileReadable(path)
+			if readErr != nil {
+				return fmt.Errorf("check manifest file %q: %w", path, readErr)
+			}
+			if readable {
+				add(path, info)
+			}
 		}
 		return nil
 	}
@@ -115,17 +127,34 @@ func BuildManifest(targets TargetSet) (Manifest, error) {
 		if forbidden.within(stateDB) {
 			continue
 		}
-		size, modTime, exists := sqliteSnapshotIdentity(stateDB)
+		size, modTime, exists := sqliteSnapshotIdentity(ctx, stateDB)
 		if exists {
 			m.Files = append(m.Files, ManifestEntry{
 				Path: stateDB, Size: size, MtimeNS: modTime.UnixNano(),
 			})
 		}
 	}
-	sort.Slice(m.Files, func(i, j int) bool {
-		return m.Files[i].Path < m.Files[j].Path
-	})
+	sortManifestByMirrorPath(m.Files)
 	return m, nil
+}
+
+// sortManifestByMirrorPath orders entries by the path each one takes in the
+// collector's mirror, the order the collector's diff walks the mirror in.
+// Raw path order differs from it for Windows paths, whose separator is a
+// backslash. A path with no mirror form sorts by its raw text; the
+// collector rejects it.
+func sortManifestByMirrorPath(entries []ManifestEntry) {
+	keys := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		key, err := safeRemotePathArchiveName(entry.Path)
+		if err != nil {
+			key = entry.Path
+		}
+		keys[entry.Path] = key
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		return keys[entries[i].Path] < keys[entries[j].Path]
+	})
 }
 
 func manifestWalk(
@@ -146,13 +175,20 @@ func manifestWalk(
 	}
 	if !info.IsDir() {
 		if info.Mode().IsRegular() {
-			add(root, info)
+			readable, readErr := archiveFileReadable(root)
+			if readErr != nil {
+				return fmt.Errorf("check manifest file %q: %w", root, readErr)
+			}
+			if readable {
+				add(root, info)
+			}
 		}
 		return nil
 	}
+	cleanRoot := filepath.Clean(root)
 	return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
-			if os.IsNotExist(err) {
+			if os.IsNotExist(err) || (filepath.Clean(path) != cleanRoot && isSkippableArchiveError(err)) {
 				return nil
 			}
 			return err
@@ -165,7 +201,10 @@ func manifestWalk(
 		}
 		info, err := entry.Info()
 		if err != nil {
-			if os.IsNotExist(err) {
+			// Lstat on a direct child fails with EACCES only when root itself
+			// lacks search (+x) permission (e.g. mode 0400), so fail the root
+			// rather than emitting an empty manifest.
+			if os.IsNotExist(err) || (filepath.Clean(filepath.Dir(path)) != cleanRoot && isSkippableArchiveError(err)) {
 				return nil
 			}
 			return err
@@ -173,7 +212,26 @@ func manifestWalk(
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			return nil
 		}
+		readable, readErr := archiveFileReadable(path)
+		if readErr != nil {
+			return fmt.Errorf("check manifest file %q: %w", path, readErr)
+		}
+		if !readable {
+			return nil
+		}
 		add(path, info)
 		return nil
 	})
+}
+
+func probeOpenReadable(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if isSkippableArchiveError(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	_ = f.Close()
+	return true, nil
 }

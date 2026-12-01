@@ -94,24 +94,40 @@ func TestClaudeDAGPostProcessingStopsAfterContextCancellation(t *testing.T) {
 			entryType: "user", line: `{"type":"user","message":{"content":"x"}}`,
 		}
 	}
-	ctx := newCancelOnErrCheckContext(t, 2)
-
-	_, err := parseDAG(
-		ctx, entries, "session", "project", "machine", "",
-		FileInfo{}, nil, time.Time{}, time.Time{}, claudeSessionMeta{},
+	_, _, err := parseDAG(
+		newCancelOnErrCheckContext(t, 2), entries, "session", "project", "machine", "",
+		FileInfo{}, nil, time.Time{}, time.Time{}, claudeSessionMeta{}, false,
 	)
-
 	require.ErrorIs(t, err, context.Canceled)
 }
 
-func TestCodexPostReadNormalizationStopsAfterContextCancellation(t *testing.T) {
-	builder := newCodexSessionBuilder(context.Background(), false, nil)
-	for i := 1024; i > 0; i-- {
-		builder.messages = append(builder.messages, ParsedMessage{Ordinal: i})
+func TestClaudeSubtreeUserTurnsStopsAfterContextCancellation(t *testing.T) {
+	entries := make([]dagEntry, 1024)
+	children := make(map[string][]int, len(entries))
+	for i := range entries {
+		entries[i] = dagEntry{uuid: fmt.Sprintf("entry-%d", i), entryType: "assistant"}
+		if i > 0 {
+			children[entries[i-1].uuid] = []int{i}
+		}
+	}
+	// Four checks traverse the tree; the fifth cancels during counting.
+	turns, channel, err := subtreeBranchWeightsContext(newCancelOnErrCheckContext(t, 5), entries, children, 0)
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, turns, "counting must stop before returning completed counts")
+	assert.Nil(t, channel, "counting must stop before returning completed counts")
+}
+
+func TestCodexPostReadUsageAccumulationStopsAfterContextCancellation(t *testing.T) {
+	// Ordinal normalization now lives in the sink's Finalize; the post-read
+	// work the parser still owns is the per-message usage accumulation.
+	messages := make([]ParsedMessage, 1024)
+	for i := range messages {
+		messages[i] = ParsedMessage{Ordinal: i, HasOutputTokens: true, OutputTokens: 1}
 	}
 	ctx := newCancelOnErrCheckContext(t, 3)
 
-	err := builder.normalizeOrdinalsContext(ctx)
+	err := accumulateMessageTokenUsageContext(ctx, &ParsedSession{}, messages)
 
 	require.ErrorIs(t, err, context.Canceled)
 }
@@ -165,7 +181,7 @@ func TestUsageEventTokenAggregateStopsAfterContextCancellation(t *testing.T) {
 func TestTokenCoverageStopsAfterContextCancellation(t *testing.T) {
 	messages := make([]ParsedMessage, 1024)
 
-	_, _, err := (ParsedSession{}).TokenCoverageContext(
+	_, _, err := (&ParsedSession{}).TokenCoverageContext(
 		newCancelOnErrCheckContext(t, 2), messages,
 	)
 

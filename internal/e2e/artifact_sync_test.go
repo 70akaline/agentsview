@@ -10,12 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"go.kenn.io/agentsview/internal/artifact"
 	"go.kenn.io/agentsview/internal/db"
+	gitlog "go.kenn.io/agentsview/internal/db/git"
 	"go.kenn.io/agentsview/internal/parser"
 	agentsync "go.kenn.io/agentsview/internal/sync"
 	"go.kenn.io/agentsview/internal/testjsonl"
@@ -131,9 +133,9 @@ func TestArtifactSyncTwoInstanceFolder(t *testing.T) {
 	assert.Equal(t, updatedSource, preservedSource)
 
 	controlDataDir := t.TempDir()
-	controlDB, err := db.Open(filepath.Join(controlDataDir, "sessions.db"))
+	controlDB, err := db.Open(t.Context(), filepath.Join(controlDataDir, "sessions.db"))
 	require.NoError(t, err)
-	require.NoError(t, controlDB.ConfigureArtifactLocalMachine("control"))
+	require.NoError(t, controlDB.ConfigureArtifactLocalMachine(t.Context(), "control"))
 	require.NoError(t, controlDB.Close())
 	assert.NoDirExists(t, filepath.Join(controlDataDir, "artifacts"))
 }
@@ -170,11 +172,11 @@ func newArtifactSyncNode(
 
 func (n *artifactSyncNode) open(t *testing.T) {
 	t.Helper()
-	database, err := db.Open(n.databasePath)
+	database, err := db.Open(t.Context(), n.databasePath)
 	require.NoError(t, err)
-	require.NoError(t, database.ConfigureArtifactLocalMachine(n.machine))
+	require.NoError(t, database.ConfigureArtifactLocalMachine(t.Context(), n.machine))
 	n.database = database
-	n.engine = agentsync.NewEngine(database, agentsync.EngineConfig{
+	n.engine = agentsync.NewEngine(t.Context(), database, agentsync.EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentClaude: {n.providerRoot},
 		},
@@ -326,4 +328,28 @@ func (artifactSyncTransportStore) RecordTransportChanged(
 	artifact.Entry,
 ) error {
 	return nil
+}
+
+func TestArtifactSyncResolvedPushLink(t *testing.T) {
+	nodeA := newArtifactSyncNode(t, "workstation-a", "node-a1b2c3")
+	nodeB := newArtifactSyncNode(t, "workstation-b", "node-d4e5f6")
+	target := filepath.Join(t.TempDir(), "shared-artifacts")
+	ctx := t.Context()
+	sourcePath := filepath.Join(nodeA.providerRoot, "project", "session.jsonl")
+	source := testjsonl.ClaudeUserJSON("update the branch", "2026-07-01T09:59:59Z") + "\n" +
+		testjsonl.ClaudeAssistantJSON([]map[string]any{{"type": "tool_use", "id": "push-call", "name": "Bash", "input": map[string]string{"command": "bash -lc 'git push --porcelain'"}}}, "2026-07-01T10:00:00Z") + "\n" +
+		testjsonl.ClaudeToolResultUserJSON("push-call", "To https://github.com/example/project.git\n \trefs/heads/feature:refs/heads/feature\tabc1234..def5678", "2026-07-01T10:00:01Z") + "\n"
+	writeArtifactSyncSource(t, sourcePath, []byte(source))
+	require.Equal(t, 1, nodeA.engine.SyncAll(ctx, nil).Synced)
+	assert.Equal(t, 1, syncArtifactNode(t, nodeA, target).ExportedSessions)
+	assert.Equal(t, 1, syncArtifactNode(t, nodeB, target).ImportedSessions)
+	require.NoError(t, nodeA.database.ResolveBranchPushes(ctx, func(context.Context, string, string, []time.Time) ([]gitlog.HeadBranchPR, error) {
+		return []gitlog.HeadBranchPR{{URL: "https://github.com/example/project/pull/42", Repository: "example/project", Number: 42, CreatedAt: "2026-01-01T00:00:00Z"}}, nil
+	}))
+	assert.Equal(t, 1, syncArtifactNode(t, nodeA, target).ExportedSessions)
+	assert.Equal(t, 1, syncArtifactNode(t, nodeB, target).ImportedSessions)
+	page, err := nodeB.database.ListSessions(ctx, db.SessionFilter{PR: db.PRFilter{Repository: "example/project", Number: 42}})
+	require.NoError(t, err)
+	require.Len(t, page.Sessions, 1)
+	assert.Equal(t, nodeA.origin+"~session", page.Sessions[0].ID)
 }

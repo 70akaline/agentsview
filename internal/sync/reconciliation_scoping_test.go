@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -36,6 +37,7 @@ func writeClaudeProjectSession(t *testing.T, root, project, name string) string 
 // reproduction row: a pass asked about one project directory must not open or
 // tombstone sessions under a sibling directory it never requested.
 func TestReconcileProviderRootsDescendantDoesNotClaimSiblingScope(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping integration test")
 	}
@@ -48,7 +50,7 @@ func TestReconcileProviderRootsDescendantDoesNotClaimSiblingScope(t *testing.T) 
 	siblingDeleted := writeClaudeProjectSession(t, claudeRoot, "projB", "b1")
 	writeClaudeProjectSession(t, claudeRoot, "projB", "b2")
 
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentClaude: {claudeRoot},
 		},
@@ -75,15 +77,13 @@ func TestReconcileProviderRootsDescendantDoesNotClaimSiblingScope(t *testing.T) 
 	}
 	assert.Zero(t, rec.countUnder(projectB),
 		"a projA-scoped pass must not stat sibling sources")
-	assert.LessOrEqual(t,
-		engine.LastReconciliationResult().Metrics.MaxRehydratedSources, 2,
+	assert.LessOrEqual(t, engine.LastReconciliationResult().Metrics.MaxRehydratedSources, 2,
 		"rehydration must stay bounded by the requested scope")
 }
 
-// TestReconcileProviderRootsClaudeDescendantUsesConfiguredTraversal verifies
-// the provider-owned gateway: a requested project directory traverses from
-// the configured projects root while admission stays inside the descendant.
-func TestReconcileProviderRootsClaudeDescendantUsesConfiguredTraversal(t *testing.T) {
+// Descendant discovery buffers only requested sources, even with many sibling projects.
+func TestReconcileProviderRootsClaudeDescendantBoundsDiscovery(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping integration test")
 	}
@@ -92,7 +92,7 @@ func TestReconcileProviderRootsClaudeDescendantUsesConfiguredTraversal(t *testin
 	projectA := filepath.Join(claudeRoot, "projA")
 	writeClaudeProjectSession(t, claudeRoot, "projA", "a1")
 
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentClaude: {claudeRoot},
 		},
@@ -102,7 +102,9 @@ func TestReconcileProviderRootsClaudeDescendantUsesConfiguredTraversal(t *testin
 	require.Equal(t, 1, engine.SyncAll(t.Context(), nil).Synced)
 
 	writeClaudeProjectSession(t, claudeRoot, "projA", "new-a")
-	writeClaudeProjectSession(t, claudeRoot, "projB", "new-b")
+	for i := range 128 {
+		writeClaudeProjectSession(t, claudeRoot, fmt.Sprintf("projB-%d", i), "new-b")
+	}
 
 	require.NoError(t, engine.ReconcileProviderRoots(
 		t.Context(), parser.AgentClaude, []string{projectA},
@@ -116,6 +118,8 @@ func TestReconcileProviderRootsClaudeDescendantUsesConfiguredTraversal(t *testin
 	require.NoError(t, err)
 	assert.Nil(t, sibling,
 		"admission must stay bounded to the requested descendant")
+	assert.Equal(t, 2, engine.LastReconciliationResult().Metrics.MaxProviderBuffered,
+		"discovery must buffer only the two sources in the requested project")
 }
 
 // TestReconcileProviderRootsProofBoundedTombstoneWithinDescendant verifies
@@ -123,6 +127,7 @@ func TestReconcileProviderRootsClaudeDescendantUsesConfiguredTraversal(t *testin
 // descendant proof is tombstoned while an equally missing source outside the
 // proof is neither paged nor touched.
 func TestReconcileProviderRootsProofBoundedTombstoneWithinDescendant(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	const agent = parser.AgentType("scoped-descendant")
 	root := t.TempDir()
@@ -139,7 +144,7 @@ func TestReconcileProviderRootsProofBoundedTombstoneWithinDescendant(t *testing.
 		scopedTestSource(agent, inProof),
 		scopedTestSource(agent, outOfProof),
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{agent: {root}},
 		Machine:   "local",
 		ProviderFactories: []parser.ProviderFactory{
@@ -182,6 +187,7 @@ func TestReconcileProviderRootsProofBoundedTombstoneWithinDescendant(t *testing.
 // gateway walks the gateway once, admitting each descendant against its own
 // proof from that single stream.
 func TestReconcileProviderRootsSharedGatewayTraversesOnce(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	const agent = parser.AgentType("scoped-shared-gateway")
 	root := t.TempDir()
@@ -198,7 +204,7 @@ func TestReconcileProviderRootsSharedGatewayTraversesOnce(t *testing.T) {
 		scopedTestSource(agent, firstSource),
 		scopedTestSource(agent, secondSource),
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{agent: {root}},
 		Machine:   "local",
 		ProviderFactories: []parser.ProviderFactory{
@@ -234,7 +240,7 @@ func TestReconcileProviderRootsUnresolvedRootsAreBoundedNoOp(t *testing.T) {
 	database := openTestDB(t)
 	claudeRoot := filepath.Join(t.TempDir(), "claude")
 	writeClaudeProjectSession(t, claudeRoot, "proj", "keep")
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentClaude: {claudeRoot},
 		},
@@ -246,10 +252,10 @@ func TestReconcileProviderRootsUnresolvedRootsAreBoundedNoOp(t *testing.T) {
 	var spools atomic.Int32
 	factory := engine.reconciliationSpoolFactory
 	engine.reconciliationSpoolFactory = func(
-		path string,
+		ctx context.Context, path string,
 	) (reconciliationSpoolStore, error) {
 		spools.Add(1)
-		return factory(path)
+		return factory(ctx, path)
 	}
 
 	for _, tc := range []struct {
@@ -283,6 +289,7 @@ func TestReconcileProviderRootsUnresolvedRootsAreBoundedNoOp(t *testing.T) {
 // path equality: on Windows a case-variant spelling of a configured root
 // resolves to the exact configured scope instead of an empty pass.
 func TestReconcileProviderRootsCaseVariantRootAdmitsAsExact(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "windows" {
 		t.Skip("case-variant admission is a Windows filesystem property")
 	}
@@ -295,7 +302,7 @@ func TestReconcileProviderRootsCaseVariantRootAdmitsAsExact(t *testing.T) {
 	variant := strings.ToUpper(claudeRoot)
 	require.NotEqual(t, claudeRoot, variant)
 
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentClaude: {claudeRoot},
 		},
@@ -460,6 +467,7 @@ func newScopedStreamingProvider(
 func TestReconcileProviderRootsScopedVirtualMemberChecksRelocationWhenContainerGone(
 	t *testing.T,
 ) {
+	t.Parallel()
 	database := openTestDB(t)
 	const agent = parser.AgentType("scoped-virtual-relocation")
 	rootOne := t.TempDir()
@@ -473,7 +481,7 @@ func TestReconcileProviderRootsScopedVirtualMemberChecksRelocationWhenContainerG
 		"moved": movedPath, "gone": gonePath,
 	} {
 		p := path
-		require.NoError(t, database.UpsertSession(db.Session{
+		require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 			ID: id, Agent: string(agent), Project: "proj",
 			Machine: "local", FilePath: &p,
 		}))
@@ -489,7 +497,7 @@ func TestReconcileProviderRootsScopedVirtualMemberChecksRelocationWhenContainerG
 	provider.findable["moved"] = scopedTestSource(
 		agent, filepath.Join(rootTwo, "traces", "chat.db")+"#moved",
 	)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{agent: {rootOne, rootTwo}},
 		Machine:   "local",
 		ProviderFactories: []parser.ProviderFactory{
@@ -527,6 +535,7 @@ func scopedTestSource(agent parser.AgentType, path string) parser.SourceRef {
 // its proof-bounded tombstone while the failed scope returns only its own
 // retry roots.
 func TestReconcileProviderRootsScopedFailureCommitsHealthySiblingScope(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	const agent = parser.AgentType("scoped-stream")
 	rootOne := t.TempDir()
@@ -542,7 +551,7 @@ func TestReconcileProviderRootsScopedFailureCommitsHealthySiblingScope(t *testin
 	provider.sourcesByRoot[rootTwo] = []parser.SourceRef{
 		scopedTestSource(agent, pathTwo),
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{agent: {rootOne, rootTwo}},
 		Machine:   "local",
 		ProviderFactories: []parser.ProviderFactory{
@@ -583,6 +592,7 @@ func TestReconcileProviderRootsScopedFailureCommitsHealthySiblingScope(t *testin
 // fail-closed path: a provider emitting a source outside both traversal and
 // proof fails that scope, preserves its sessions, and returns retry roots.
 func TestReconcileProviderRootsContractViolationFailsScopeClosed(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	const agent = parser.AgentType("scoped-violation")
 	root := t.TempDir()
@@ -594,7 +604,7 @@ func TestReconcileProviderRootsContractViolationFailsScopeClosed(t *testing.T) {
 	provider.sourcesByRoot[root] = []parser.SourceRef{
 		scopedTestSource(agent, live),
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{agent: {root}},
 		Machine:   "local",
 		ProviderFactories: []parser.ProviderFactory{
@@ -636,6 +646,7 @@ func TestReconcileProviderRootsContractViolationFailsScopeClosed(t *testing.T) {
 // full-coverage preservation row: a partial request naming every configured
 // root keeps exactly the authority a full pass has.
 func TestReconcilePartialRequestCoveringAllRootsKeepsFullAuthority(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping integration test")
 	}
@@ -647,7 +658,7 @@ func TestReconcilePartialRequestCoveringAllRootsKeepsFullAuthority(t *testing.T)
 	writeClaudeProjectSession(t, rootTwo, "proj", "keep-two")
 	removedTwo := writeClaudeProjectSession(t, rootTwo, "proj", "gone-two")
 
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentClaude: {rootOne, rootTwo},
 		},
@@ -679,6 +690,7 @@ func TestReconcilePartialRequestCoveringAllRootsKeepsFullAuthority(t *testing.T)
 // deliberate replacement-index bypass: proving a replacement must span the
 // provider's full configured scope even when the pass itself is narrow.
 func TestSyncPathsMissingSourceResolvesReplacementAcrossRoots(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping integration test")
 	}
@@ -688,7 +700,7 @@ func TestSyncPathsMissingSourceResolvesReplacementAcrossRoots(t *testing.T) {
 	moved := writeClaudeProjectSession(t, rootOne, "proj", "moved-session")
 	require.NoError(t, os.MkdirAll(filepath.Join(rootTwo, "proj"), 0o755))
 
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentClaude: {rootOne, rootTwo},
 		},
@@ -707,17 +719,4 @@ func TestSyncPathsMissingSourceResolvesReplacementAcrossRoots(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, active,
 		"a surviving same-identity copy under another configured root is a replacement")
-}
-
-// TestStoredSourceDBHintScopesPreservesFields is the adapter-fidelity row:
-// parser scopes convert to database scopes without losing either field.
-func TestStoredSourceDBHintScopesPreservesFields(t *testing.T) {
-	converted := storedSourceDBHintScopes([]parser.StoredSourceHintScope{
-		{Path: "/archive/state.db", IncludeVirtualMembers: true},
-		{Path: "/archive/sessions"},
-	})
-	assert.Equal(t, []db.StoredSourcePathHintScope{
-		{Path: "/archive/state.db", IncludeVirtualMembers: true},
-		{Path: "/archive/sessions"},
-	}, converted)
 }

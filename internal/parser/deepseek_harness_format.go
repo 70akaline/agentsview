@@ -18,17 +18,26 @@ import (
 	"strings"
 	"unicode/utf16"
 
+	"go.kenn.io/agentsview/internal/ctxio"
+
 	"github.com/klauspost/compress/zstd"
+	"go.kenn.io/agentsview/internal/zstdframe"
 )
 
 const (
-	deepSeekHarnessFormatVersion = 0
-	deepSeekHarnessMaxSafeInt    = int64(1<<53 - 1)
-	deepSeekHarnessMaxWindow     = 8 << 20
-	deepSeekHarnessDecoderMemory = 64 << 20
+	// deepSeekHarnessOldestFormatVersion and deepSeekHarnessNewestFormatVersion
+	// bound the released log generations Agentsview interprets. Generation zero
+	// keeps the original suffix-only filename (session.jsonl[.zstd]); later
+	// generations add a lowercase .vN component (session.vN.jsonl[.zstd]).
+	deepSeekHarnessOldestFormatVersion = 0
+	deepSeekHarnessNewestFormatVersion = 4
+	deepSeekHarnessMaxSafeInt          = int64(1<<53 - 1)
 )
 
 type deepSeekHarnessHeader struct {
+	Version         int64
+	IsSeeded        bool
+	HasIsSeeded     bool
 	ID              string
 	CreatedAt       int64
 	Cwd             string
@@ -72,29 +81,43 @@ func (err deepSeekHarnessUnsupportedError) Error() string {
 	return err.message
 }
 
+// deepSeekHarnessKnownEvents is the union of the released generation-0 and
+// generation-4 inventories plus the compatibility events introduced between
+// them; see the pinned provenance in session-format-sources.md.
 var deepSeekHarnessKnownEvents = map[string]struct{}{
 	"agent-preset/selected": {}, "agent/inbox/spliced": {},
 	"approval/asked": {}, "approval/decided": {}, "approval/policy": {},
-	"assistant/chunk": {}, "assistant/message": {},
+	"assistant/attempt": {}, "assistant/chunk": {}, "assistant/message": {},
 	"command/done": {}, "command/run": {},
 	"compaction/end": {}, "compaction/prune": {}, "compaction/start": {},
-	"compaction/summary": {}, "feedback/record": {}, "goal/change": {},
-	"hook/invoked": {}, "hook/result": {}, "llm/retry": {},
-	"llm/retry-started": {}, "permission/preset": {}, "plan/mode": {},
+	"compaction/summary": {}, "deliverables/presented": {}, "developer/message": {},
+	"feedback/message-delete": {}, "feedback/message-put": {},
+	"feedback/record": {}, "goal/change": {},
+	"hook/invoked": {}, "hook/result": {}, "image/offload": {},
+	"job/registered": {}, "job/settled": {}, "llm/retry": {},
+	"llm/retry-started": {}, "model/selection": {},
+	"permission/preset": {}, "plan/mode": {},
 	"request/context": {}, "request/header": {}, "sandbox/mode": {},
-	"schedule/change": {}, "session/end-seed": {}, "session/title": {},
+	"schedule/change": {}, "session-log-deepseek/delivery-accepted": {},
+	"session/end-seed": {}, "session/title": {},
 	"session/title-llm-request": {}, "step/end": {}, "step/start": {},
-	"subagent/descriptor": {}, "todo/write": {},
+	"subagent/catalog": {}, "subagent/descriptor": {},
+	"subagent/model-selection-policy": {}, "system/message": {},
+	"team/member": {}, "team/message/delivered": {},
+	"team/message/queued": {}, "team/mode": {}, "team/task": {}, "todo/write": {},
 	"tool-workflow/agent-end": {}, "tool-workflow/agent-start": {},
 	"tool-workflow/run-end": {}, "tool-workflow/run-start": {},
 	"tool/call": {}, "tool/code-dispatch": {},
-	"tool/code-dispatch-start": {}, "tool/result": {},
+	"tool/code-dispatch-start": {}, "tool/ptc-dispatch": {},
+	"tool/ptc-dispatch-start": {}, "tool/result": {},
 	"turn/end": {}, "turn/start": {}, "user/message": {},
-	"web/deepseek-search-llm-request": {},
+	"web/deepseek-search-llm-request": {}, "workspace/changes": {},
+	"working-directory/change": {},
 }
 
 var deepSeekHarnessSurfaceEvents = map[string]struct{}{
-	"user/message": {}, "assistant/message": {}, "tool/result": {},
+	"system/message": {}, "developer/message": {}, "user/message": {}, "assistant/message": {},
+	"tool/result": {},
 }
 
 func scanDeepSeekHarnessLog(
@@ -138,7 +161,7 @@ func scanDeepSeekHarnessLog(
 		source = decoder
 	}
 
-	reader := newDeepSeekHarnessLineReader(&contextReader{ctx: ctx, r: source})
+	reader := newDeepSeekHarnessLineReader(ctxio.Reader{Context: ctx, Reader: source})
 	headerLine, complete, lineErr := reader.next()
 	if lineErr != nil {
 		return deepSeekHarnessScan{}, classifyDeepSeekHarnessPhysicalError(path, lineErr)
@@ -265,13 +288,7 @@ func scanDeepSeekHarnessLog(
 }
 
 func newDeepSeekHarnessZstdDecoder(r io.Reader) (*zstd.Decoder, error) {
-	return zstd.NewReader(
-		r,
-		zstd.WithDecoderConcurrency(1),
-		zstd.WithDecoderLowmem(true),
-		zstd.WithDecoderMaxMemory(deepSeekHarnessDecoderMemory),
-		zstd.WithDecoderMaxWindow(deepSeekHarnessMaxWindow),
-	)
+	return zstdframe.NewDecoder(r)
 }
 
 func inspectDeepSeekHarnessZstdFrames(
@@ -281,133 +298,24 @@ func inspectDeepSeekHarnessZstdFrames(
 	if err != nil {
 		return deepSeekHarnessZstdLayout{}, err
 	}
-	size := info.Size()
-	layout := deepSeekHarnessZstdLayout{Size: size}
-	for offset := int64(0); offset < size; {
-		start := offset
-		magic, complete, err := deepSeekHarnessReadUintAt(f, size, offset, 4)
-		if err != nil {
-			return deepSeekHarnessZstdLayout{}, err
-		}
-		if !complete {
-			layout.Torn = true
-			break
-		}
-		if magic != 0xfd2fb528 {
-			return deepSeekHarnessZstdLayout{}, fmt.Errorf(
-				"corrupt DeepSeek Harness zstd log: invalid frame magic at byte %d", offset,
-			)
-		}
-		offset += 4
-		descriptor, complete, err := deepSeekHarnessReadUintAt(f, size, offset, 1)
-		if err != nil {
-			return deepSeekHarnessZstdLayout{}, err
-		}
-		if !complete {
-			layout.Torn = true
-			break
-		}
-		offset++
-		if descriptor&0x18 != 0 {
-			return deepSeekHarnessZstdLayout{}, fmt.Errorf(
-				"corrupt DeepSeek Harness zstd log: reserved frame-header bit at byte %d",
-				offset-1,
-			)
-		}
-		if descriptor&0x04 == 0 {
-			return deepSeekHarnessZstdLayout{}, fmt.Errorf(
-				"unsupported DeepSeek Harness zstd frame without checksum at byte %d", start,
-			)
-		}
-		contentSizeFlag := descriptor >> 6
-		singleSegment := descriptor&0x20 != 0
-		dictionaryFlag := descriptor & 0x03
-		dictionaryBytes := dictionaryFlag
-		if dictionaryFlag == 3 {
-			dictionaryBytes = 4
-		}
-		contentSizeBytes := uint64(0)
-		if contentSizeFlag == 0 {
-			if singleSegment {
-				contentSizeBytes = 1
-			}
-		} else {
-			contentSizeBytes = 1 << contentSizeFlag
-		}
-		remainingHeader := int64(dictionaryBytes + contentSizeBytes)
-		if !singleSegment {
-			remainingHeader++
-		}
-		if remainingHeader > size-offset {
-			layout.Torn = true
-			break
-		}
-		offset += remainingHeader
-
-		frameComplete := false
-		for {
-			blockHeader, complete, err := deepSeekHarnessReadUintAt(f, size, offset, 3)
-			if err != nil {
-				return deepSeekHarnessZstdLayout{}, err
-			}
-			if !complete {
-				layout.Torn = true
-				break
-			}
-			offset += 3
-			lastBlock := blockHeader&1 != 0
-			blockType := (blockHeader >> 1) & 0x03
-			blockSize := blockHeader >> 3
-			if blockType == 0x03 {
-				return deepSeekHarnessZstdLayout{}, fmt.Errorf(
-					"corrupt DeepSeek Harness zstd log: reserved block type at byte %d", offset-3,
-				)
-			}
-			payloadBytes := int64(blockSize)
-			if blockType == 0x01 {
-				payloadBytes = 1
-			}
-			if payloadBytes > size-offset {
-				layout.Torn = true
-				break
-			}
-			offset += payloadBytes
-			if lastBlock {
-				frameComplete = true
-				break
-			}
-		}
-		if !frameComplete {
-			break
-		}
-		if 4 > size-offset {
-			layout.Torn = true
-			break
-		}
-		offset += 4
-		layout.CompleteFrames++
-		if layout.CompleteFrames == 1 {
-			layout.FirstFrameEnd = offset
-		}
+	layout, err := zstdframe.Inspect(f, info.Size(), 0)
+	if formatErr, ok := errors.AsType[*zstdframe.FormatError](err); ok {
+		return deepSeekHarnessZstdLayout{}, fmt.Errorf(
+			"corrupt DeepSeek Harness zstd log: %w", formatErr,
+		)
 	}
-	return layout, nil
-}
-
-func deepSeekHarnessReadUintAt(
-	f *os.File, size, offset int64, width int,
-) (uint64, bool, error) {
-	if offset < 0 || int64(width) > size-offset {
-		return 0, false, nil
+	if err != nil {
+		return deepSeekHarnessZstdLayout{}, err
 	}
-	var data [8]byte
-	if _, err := f.ReadAt(data[:width], offset); err != nil {
-		return 0, false, err
+	result := deepSeekHarnessZstdLayout{
+		CompleteFrames: layout.CompleteFrames,
+		Size:           layout.Size,
+		Torn:           layout.Torn,
 	}
-	var value uint64
-	for index := range width {
-		value |= uint64(data[index]) << (8 * index)
+	if len(layout.FrameEnds) > 0 {
+		result.FirstFrameEnd = layout.FrameEnds[0]
 	}
-	return value, true, nil
+	return result, nil
 }
 
 func validateDeepSeekHarnessZstdHeaderFrame(
@@ -418,7 +326,7 @@ func validateDeepSeekHarnessZstdHeaderFrame(
 		return fmt.Errorf("open DeepSeek Harness zstd header frame: %w", err)
 	}
 	defer decoder.Close()
-	reader := newDeepSeekHarnessLineReader(&contextReader{ctx: ctx, r: decoder})
+	reader := newDeepSeekHarnessLineReader(ctxio.Reader{Context: ctx, Reader: decoder})
 	line, complete, readErr := reader.next()
 	if readErr != nil || !complete || len(line) == 0 {
 		return errors.New("corrupt DeepSeek Harness zstd log: first frame has no complete header line")
@@ -428,18 +336,6 @@ func validateDeepSeekHarnessZstdHeaderFrame(
 		return errors.New("corrupt DeepSeek Harness zstd log: first frame is not exactly one header line")
 	}
 	return nil
-}
-
-type contextReader struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-func (r *contextReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.r.Read(p)
 }
 
 type deepSeekHarnessLineReader struct {
@@ -510,7 +406,10 @@ func parseDeepSeekHarnessHeader(line []byte) (deepSeekHarnessHeader, error) {
 		return deepSeekHarnessHeader{}, errors.New("invalid DeepSeek Harness header: version is not a number")
 	}
 	numericVersion, numericErr := strconv.ParseFloat(version.String(), 64)
-	if numericErr != nil || numericVersion != deepSeekHarnessFormatVersion {
+	if numericErr != nil ||
+		numericVersion != math.Trunc(numericVersion) ||
+		numericVersion < deepSeekHarnessOldestFormatVersion ||
+		numericVersion > deepSeekHarnessNewestFormatVersion {
 		return deepSeekHarnessHeader{}, deepSeekHarnessUnsupportedError{message: fmt.Sprintf(
 			"unsupported DeepSeek Harness session format version %s", version,
 		)}
@@ -538,7 +437,17 @@ func parseDeepSeekHarnessHeader(line []byte) (deepSeekHarnessHeader, error) {
 		return deepSeekHarnessHeader{}, fmt.Errorf("invalid DeepSeek Harness header: %w", err)
 	}
 	header := deepSeekHarnessHeader{
-		ID: id, CreatedAt: createdAt, DelegationDepth: depth,
+		Version: int64(numericVersion), ID: id, CreatedAt: createdAt,
+		DelegationDepth: depth,
+	}
+	if raw, ok := fields["isSeeded"]; ok {
+		if err := json.Unmarshal(raw, &header.IsSeeded); err != nil {
+			return deepSeekHarnessHeader{}, errors.New("DeepSeek Harness header has invalid isSeeded")
+		}
+		header.HasIsSeeded = true
+	}
+	if header.Version >= 2 && !header.HasIsSeeded {
+		return deepSeekHarnessHeader{}, errors.New("DeepSeek Harness header is missing isSeeded")
 	}
 	if raw, ok := fields["cwd"]; ok {
 		header.Cwd, err = deepSeekHarnessString(raw)
@@ -578,9 +487,16 @@ func parseDeepSeekHarnessHeader(line []byte) (deepSeekHarnessHeader, error) {
 func validateDeepSeekHarnessPathIdentity(
 	path string, header deepSeekHarnessHeader,
 ) error {
+	pathVersion, versionOK := deepSeekHarnessPathVersion(path)
+	if !versionOK || pathVersion != header.Version {
+		return fmt.Errorf(
+			"DeepSeek Harness header version %d does not match source path",
+			header.Version,
+		)
+	}
 	encodedID := filepath.Base(filepath.Dir(path))
 	if encodeDeepSeekHarnessSegment(header.ID) != encodedID {
-		return fmt.Errorf("DeepSeek Harness header id does not match source path")
+		return errors.New("DeepSeek Harness header id does not match source path")
 	}
 	projectDir := filepath.Base(filepath.Dir(filepath.Dir(path)))
 	wantProject := "_no-cwd"
@@ -588,7 +504,7 @@ func validateDeepSeekHarnessPathIdentity(
 		wantProject = deepSeekHarnessProjectKey(header.Cwd)
 	}
 	if projectDir != wantProject {
-		return fmt.Errorf("DeepSeek Harness header cwd does not match source path")
+		return errors.New("DeepSeek Harness header cwd does not match source path")
 	}
 	return nil
 }
@@ -674,8 +590,8 @@ func parseDeepSeekHarnessEvent(
 		)
 	}
 	if hasSourceEventSeqs {
-		if _, err := deepSeekHarnessSafeIntArray(sourceEventSeqs, true); err != nil {
-			return deepSeekHarnessEvent{}, errors.New("event sourceEventSeqs is invalid")
+		if err := validateDeepSeekHarnessSourceEventSeqs(sourceEventSeqs, seq); err != nil {
+			return deepSeekHarnessEvent{}, fmt.Errorf("event sourceEventSeqs is invalid: %w", err)
 		}
 	}
 	if hasSurfaceOp {
@@ -703,17 +619,23 @@ func validateDeepSeekHarnessSurfaceOp(raw jsontext.Value) error {
 	if err != nil {
 		return errors.New("invalid surface operation")
 	}
-	if !deepSeekHarnessExactKeys(fields, "op", "start", "end") {
-		return errors.New("invalid surface replacement")
+	startKey, endKey := "start", "end"
+	if !deepSeekHarnessExactKeys(fields, "op", startKey, endKey) {
+		// Generation 3 canonicalized envelope replacements to the explicit
+		// startSeq/endSeq coordinate names.
+		startKey, endKey = "startSeq", "endSeq"
+		if !deepSeekHarnessExactKeys(fields, "op", startKey, endKey) {
+			return errors.New("invalid surface replacement")
+		}
 	}
 	op, err := deepSeekHarnessRequiredString(fields, "op")
 	if err != nil || op != "replace" {
 		return errors.New("invalid surface replacement")
 	}
-	if _, err := deepSeekHarnessRequiredSafeInt(fields, "start", true); err != nil {
+	if _, err := deepSeekHarnessRequiredSafeInt(fields, startKey, true); err != nil {
 		return err
 	}
-	if _, err := deepSeekHarnessRequiredSafeInt(fields, "end", true); err != nil {
+	if _, err := deepSeekHarnessRequiredSafeInt(fields, endKey, true); err != nil {
 		return err
 	}
 	return nil
@@ -906,6 +828,48 @@ func deepSeekHarnessSafeIntArray(raw jsontext.Value, nonNegative bool) ([]int64,
 		out = append(out, value)
 	}
 	return out, nil
+}
+
+func validateDeepSeekHarnessSourceEventSeqs(raw jsontext.Value, maxEntries int64) error {
+	if raw.Kind() != '[' {
+		return errors.New("expected array")
+	}
+	var entries []jsontext.Value
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return err
+	}
+	// Lineage is not used for transcript reconstruction. Validate inclusive
+	// ranges and their expanded count without allocating the expanded list.
+	previous := int64(-1)
+	hasRange, increasing := false, true
+	for _, entry := range entries {
+		var start, end int64
+		if entry.Kind() == '[' {
+			pair, err := deepSeekHarnessSafeIntArray(entry, true)
+			if err != nil || len(pair) != 2 || pair[0] > pair[1] {
+				return errors.New("expected safe integer range [start, end] with start <= end")
+			}
+			start, end = pair[0], pair[1]
+			hasRange = true
+		} else {
+			value, err := deepSeekHarnessRequiredSafeInt(map[string]jsontext.Value{"value": entry}, "value", true)
+			if err != nil {
+				return err
+			}
+			start, end = value, value
+		}
+		count := end - start + 1
+		if count > maxEntries {
+			return errors.New("expanded sources exceed event sequence")
+		}
+		maxEntries -= count
+		increasing = increasing && start > previous
+		previous = end
+	}
+	if hasRange && !increasing {
+		return errors.New("ranges must be strictly increasing")
+	}
+	return nil
 }
 
 func deepSeekHarnessStringArray(raw jsontext.Value) ([]string, error) {

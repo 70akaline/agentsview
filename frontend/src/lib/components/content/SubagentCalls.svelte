@@ -1,14 +1,15 @@
 <!-- ABOUTME: Inline-expansion of a sub-agent session's call list inside the parent Calls section. -->
 <script lang="ts">
   import { m } from "../../i18n/index.js";
-  import type {
-    SessionTiming,
-    CallTiming,
-    TurnTiming,
-  } from "../../api/types/timing.js";
-  import { formatDuration } from "../../utils/duration.js";
-  import { formatNumber } from "../../utils/format.js";
   import { liveTick } from "../../stores/liveTick.svelte.js";
+  import type {
+    DbSessionTiming as SessionTiming,
+    DbCallTiming as CallTiming,
+    DbTurnTiming as TurnTiming,
+  } from "../../api/generated/index.js";
+  import { formatDuration } from "../../utils/duration.js";
+  import { formatCount } from "../../utils/format.js";
+  import { callsHaveTiming, turnHasCategory } from "../../utils/timing.js";
   import CallRow from "./CallRow.svelte";
   import CallGroup from "./CallGroup.svelte";
 
@@ -34,20 +35,10 @@
     /* no-op for nested rows */
   }
 
+  let showTiming = $derived(callsHaveTiming(timing));
+
   function isLastTurn(idx: number): boolean {
     return idx === timing.turns.length - 1;
-  }
-
-  function turnHeaderBarPct(turn: {
-    duration_ms: number | null;
-  }): number {
-    if (turn.duration_ms == null || timing.total_duration_ms <= 0) {
-      return 0;
-    }
-    return Math.min(
-      100,
-      (turn.duration_ms / timing.total_duration_ms) * 100,
-    );
   }
 
   function liveElapsedFor(turn: TurnTiming): number {
@@ -63,7 +54,7 @@
     <span class="sa-eh-meta">
       {m.subagent_calls_summary({
         count: timing.tool_call_count,
-        countLabel: formatNumber(timing.tool_call_count),
+        countLabel: formatCount(timing.tool_call_count),
         duration: formatDuration(timing.total_duration_ms),
         running: timing.running ? "true" : "false",
       })}
@@ -82,20 +73,19 @@
           isLive={isLive}
           liveDurationMs={liveElapsed}
           expandable={false}
+          {showTiming}
           dimmed={categoryFilter !== null &&
             call.category !== categoryFilter}
         />
       {:else}
         <CallGroup
           calls={turn.calls}
-          groupDurationMs={turn.duration_ms}
           {barScalePct}
-          headerBarPct={turnHeaderBarPct(turn)}
           isLive={isLive}
           liveDurationMs={liveElapsed}
           expandable={false}
-          dimmed={categoryFilter !== null &&
-            turn.primary_category !== categoryFilter}
+          {showTiming}
+          dimmed={categoryFilter !== null && !turnHasCategory(turn, categoryFilter)}
           onCallClick={() => {}}
           onSubagentExpand={noopExpand}
           expandedSubagentIds={noSubagentExpansion}

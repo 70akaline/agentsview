@@ -1,4 +1,5 @@
-import { getAuthToken, isRemoteConnection } from "../api/runtime.js";
+import { MetadataService } from "../api/generated/index.js";
+import { ApiError, isAbortError, isRemoteConnection } from "../api/runtime.js";
 
 const DEBOUNCE_MS = 5_000;
 const TIMEOUT_MS = 3_000;
@@ -9,8 +10,8 @@ interface VisibilityHealthCheckOptions {
 
 /**
  * Set up a visibilitychange listener that pings the backend when the
- * page becomes visible. If the backend is unreachable (network error or
- * timeout), the page reloads automatically.
+ * page becomes visible. Network failures reload the page. Timeout aborts
+ * leave the page loaded because the backend's health is still unknown.
  *
  * 4xx responses (401/403) are treated as proof the backend is alive
  * and do not trigger a reload — auth recovery is handled elsewhere. The same
@@ -27,10 +28,7 @@ interface VisibilityHealthCheckOptions {
  *
  * Returns a cleanup function that removes the listener.
  */
-export function setupVisibilityHealthCheck(
-  getBaseUrl: () => string,
-  opts: VisibilityHealthCheckOptions = {},
-): () => void {
+export function setupVisibilityHealthCheck(opts: VisibilityHealthCheckOptions = {}): () => void {
   // In desktop mode with a local sidecar, Tauri owns recovery via
   // on_window_event focus. Skip the frontend handler to avoid racing
   // with Rust's navigate. Keep it enabled when a remote server is
@@ -48,24 +46,16 @@ export function setupVisibilityHealthCheck(
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-    const init: RequestInit = { signal: controller.signal };
-    const token = getAuthToken();
-    if (token) {
-      init.headers = { Authorization: `Bearer ${token}` };
-    }
-
-    fetch(`${getBaseUrl()}/version`, init)
-      .then((res) => {
-        clearTimeout(timer);
-        if (res.status >= 500) {
-          opts.onBackendDegraded?.(res.status);
+    MetadataService.getApiV1Version({ signal: controller.signal })
+      .catch((error: unknown) => {
+        if (isAbortError(error)) return;
+        if (error instanceof ApiError) {
+          if (error.status >= 500) opts.onBackendDegraded?.(error.status);
           return;
         }
-      })
-      .catch(() => {
-        clearTimeout(timer);
         window.location.reload();
-      });
+      })
+      .finally(() => clearTimeout(timer));
   }
 
   document.addEventListener("visibilitychange", onVisibilityChange);

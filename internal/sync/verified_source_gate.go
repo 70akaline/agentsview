@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"hash/fnv"
@@ -78,13 +79,20 @@ func (e *Engine) captureVerifiedSource(
 	if e.verifiedSourceActivePass != 0 {
 		record.lastSeenPass = e.verifiedSourceActivePass
 	}
+	matched := record.trusted && record.signature == signature
+	if record.trusted && !matched {
+		// Drop stale trust for the previous signature so a later revert (such
+		// as creating and then deleting a companion file) cannot false-match
+		// the pre-change signature after the DB moved on.
+		record.trusted = false
+	}
 	e.verifiedSources[key] = record
 	return verifiedSourceCapture{
 		key:          key,
 		signature:    signature,
 		epoch:        e.verifiedSourceEpoch,
 		invalidation: record.invalidationGen,
-	}, record.trusted && record.signature == signature
+	}, matched
 }
 
 // promoteVerifiedSource trusts a capture only when no path invalidation,
@@ -176,6 +184,7 @@ func (e *Engine) finishVerifiedSourcePass(pass uint64, complete bool) {
 // path-rewritten, non-regular, and unreliable-change-time sources bypass the
 // gate and retain their existing verification path.
 func (e *Engine) verifiedProviderSourceState(
+	ctx context.Context,
 	provider parser.Provider,
 	source parser.SourceRef,
 	file parser.DiscoveredFile,
@@ -202,12 +211,20 @@ func (e *Engine) verifiedProviderSourceState(
 	mtime := info.ModTime().UnixNano()
 	sidecar := verifiedSourceSignature{}
 	latestIndexMtime := int64(0)
-	if provider.Definition().Type == parser.AgentCodex {
+	switch provider.Definition().Type {
+	case parser.AgentCodex:
 		var ok bool
 		sidecar, latestIndexMtime, ok = codexSidecarSignature(path, e.codexMetadata())
 		if !ok {
 			return verifiedSourceCapture{}, 0, false, false
 		}
+	case parser.AgentClaude:
+		var ok bool
+		sidecar, ok = claudeSubagentMetaSidecarSignature(ctx, path)
+		if !ok {
+			return verifiedSourceCapture{}, 0, false, false
+		}
+	default:
 	}
 	agent := provider.Definition().Type
 	capture, fresh := e.captureVerifiedSource(agent, path, verifiedSourceSignature{
@@ -237,7 +254,7 @@ func (e *Engine) verifiedProviderSourceState(
 // below the verified-source fast path. A matching filesystem signature cannot
 // hide a missing active row, forced file-metadata reset, old parser data
 // version, or project value that the current parser knows how to repair.
-func (e *Engine) verifiedProviderSourceFreshInDB(
+func (e *Engine) verifiedProviderSourceFreshInDB(ctx context.Context,
 	agent parser.AgentType,
 	source parser.SourceRef,
 	wantSize, wantMtime int64,
@@ -246,8 +263,7 @@ func (e *Engine) verifiedProviderSourceFreshInDB(
 	if path == "" {
 		return false
 	}
-	project, dataVersion, storedSize, storedMtime, ok :=
-		e.db.GetSourceRepairStateByAgentPath(path, string(agent))
+	project, dataVersion, storedSize, storedMtime, ok := e.db.GetSourceRepairStateByAgentPath(ctx, path, string(agent))
 	if !ok || parser.NeedsProjectReparse(project) {
 		return false
 	}
@@ -257,7 +273,7 @@ func (e *Engine) verifiedProviderSourceFreshInDB(
 }
 
 func (e *Engine) verifiedLocalStatSupported(agent parser.AgentType) bool {
-	factory, ok := e.providerFactories[agent]
+	factory, ok := e.sources().providerFactories[agent]
 	return ok && factory != nil &&
 		factory.Capabilities().Source.VerifiedLocalStat ==
 			parser.CapabilitySupported
@@ -359,4 +375,52 @@ func codexSidecarSignature(path string, metadata parser.CodexMetadata) (verified
 		sig.sidecarAliases = aliasDigest.Sum64()
 	}
 	return sig, latest, true
+}
+
+// claudeSubagentMetaSidecarSignature stats a Claude subagent transcript's
+// sibling agent-*.meta.json sidecar and, when continuation siblings exist,
+// folds the combined parser.ClaudeSubagentMetaStatHash into sidecarAliases so
+// a late-arriving, edited, or deleted sidecar invalidates in-memory
+// verified-source trust without changing the transcript's own mtime or content
+// hash. Non-regular files or unreliable change times fail closed.
+func claudeSubagentMetaSidecarSignature(ctx context.Context, path string) (verifiedSourceSignature, bool) {
+	metaPaths, err := parser.ClaudeSubagentMetaPaths(ctx, path)
+	if err != nil {
+		return verifiedSourceSignature{}, false
+	}
+	if len(metaPaths) == 0 {
+		return verifiedSourceSignature{}, true
+	}
+	sig := verifiedSourceSignature{}
+	if info, err := os.Stat(metaPaths[0]); err == nil {
+		if !info.Mode().IsRegular() {
+			return verifiedSourceSignature{}, false
+		}
+		changeTime, reliable := fileChangeTime(metaPaths[0], info)
+		if !reliable {
+			return verifiedSourceSignature{}, false
+		}
+		inode, device := getFileIdentity(metaPaths[0], info)
+		sig = verifiedSourceSignature{
+			sidecarSize:       info.Size(),
+			sidecarMtime:      info.ModTime().UnixNano(),
+			sidecarInode:      inode,
+			sidecarDevice:     device,
+			sidecarChangeTime: changeTime,
+			sidecarAliases:    1,
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return verifiedSourceSignature{}, false
+	}
+	if len(metaPaths) > 1 {
+		digest := parser.ClaudeSubagentMetaStatHash(ctx, path)
+		if digest == 0 {
+			return verifiedSourceSignature{}, false
+		}
+		if digest <= 1 {
+			digest += 2
+		}
+		sig.sidecarAliases = digest
+	}
+	return sig, true
 }

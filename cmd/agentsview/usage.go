@@ -8,13 +8,15 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
-	"strconv"
+	"os/signal"
 	"strings"
+	"sync/atomic"
 	"text/tabwriter"
 	"time"
 
+	"github.com/doordash-oss/oapi-codegen-dd/v3/pkg/runtime"
+	"go.kenn.io/agentsview/internal/apiclient"
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/export"
@@ -61,15 +63,27 @@ func defaultUsageDateRange(
 }
 
 type UsageDailyConfig struct {
-	JSON      bool
-	Since     string
-	Until     string
-	All       bool
-	Agent     string
-	Breakdown bool
-	Offline   bool
-	NoSync    bool
-	Timezone  string
+	JSON         bool
+	Since        string
+	Until        string
+	All          bool
+	Agent        string
+	Breakdown    bool
+	Offline      bool
+	NoSync       bool
+	Timezone     string
+	OutputWriter io.Writer
+	ErrorWriter  io.Writer
+}
+
+type usageDailyDocument struct {
+	db.DailyUsageResult
+	MachineLabels service.MachineLabelCatalog `json:"machine_labels,omitzero"`
+	// PlanOnlySessions and PartlyCapturedSessions match the usage summary
+	// API: sessions left out of the totals as billed to plan usage, and
+	// sessions whose token counts are low.
+	PlanOnlySessions       int `json:"planOnlySessions,omitzero"`
+	PartlyCapturedSessions int `json:"partlyCapturedSessions,omitzero"`
 }
 
 // resolveUsageWindow resolves the raw --since/--until flags into concrete
@@ -130,7 +144,18 @@ func resolveUsageWindowPoint(
 	return t, t.In(loc).Format("2006-01-02"), nil
 }
 
-func runUsageDaily(cfg UsageDailyConfig) {
+func runUsageDaily(ctx context.Context, cfg UsageDailyConfig) error {
+	return runUsageDailyResult(ctx, cfg)
+}
+
+func runUsageDailyResult(ctx context.Context, cfg UsageDailyConfig) error {
+	output, diagnostics := cfg.OutputWriter, cfg.ErrorWriter
+	if output == nil {
+		output = os.Stdout
+	}
+	if diagnostics == nil {
+		diagnostics = os.Stderr
+	}
 	tz := cfg.Timezone
 	if tz == "" {
 		tz = localTimezone()
@@ -138,14 +163,14 @@ func runUsageDaily(cfg UsageDailyConfig) {
 
 	loc, err := time.LoadLocation(tz)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: invalid --timezone: %v\n", err)
-		os.Exit(1)
+		return cliValidationError(fmt.Errorf("invalid --timezone: %w", err),
+			"Use --timezone with an IANA timezone such as UTC or America/New_York.")
 	}
 
 	since, until, err := resolveUsageWindow(cfg.Since, cfg.Until, time.Now(), loc)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		return cliValidationError(err,
+			"Use --since and --until with a duration such as 28d or a date YYYY-MM-DD; --since must not be after --until.")
 	}
 
 	filter := db.UsageFilter{
@@ -156,44 +181,94 @@ func runUsageDaily(cfg UsageDailyConfig) {
 	}
 	noDefaultRange := cfg.All || cfg.Since != "" || cfg.Until != ""
 
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
+	defer stop()
 	backend, cleanup, err := resolveArchiveQueryBackend(ctx, archiveQueryPolicy{
 		Offline:              cfg.Offline,
 		NoSync:               cfg.NoSync,
 		AutoStart:            true,
+		SkipInitialSync:      true,
 		ReadOnlyDaemon:       archiveQuerySkipReadOnlyDaemon,
 		DirectReadOnlyAction: "refresh usage directly",
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 	defer closeArchiveQueryBackend(cleanup)
 
+	progress, finishProgress := newUsageProgressPrinter(diagnostics)
 	result, err := backend.DailyUsage(ctx, dailyUsageQuery{
+		Progress:       progress,
 		Filter:         filter,
 		NoDefaultRange: noDefaultRange,
 		Breakdowns:     cfg.Breakdown,
 		SessionCounts:  cfg.JSON,
 	})
+	finishProgress()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 
 	if cfg.JSON {
-		enc := jsontext.NewEncoder(os.Stdout, jsontext.WithIndent("  "))
-		if err := json.MarshalEncode(enc, result); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
+		document := usageDailyDocument{
+			DailyUsageResult:       result.DailyUsageResult,
+			PlanOnlySessions:       result.PlanOnlySessions,
+			PartlyCapturedSessions: result.PartlyCapturedSessions,
 		}
-		return
+		if cfg.Breakdown {
+			keys := make(map[string]struct{})
+			for _, day := range result.Daily {
+				for _, breakdown := range day.MachineBreakdowns {
+					keys[breakdown.MachineName] = struct{}{}
+				}
+			}
+			document.MachineLabels = machineLabelsForKeys(machineLabelCatalog(
+				ctx, diagnostics, backend.MachineLabels,
+			), keys)
+		}
+		enc := jsontext.NewEncoder(output, jsontext.WithIndent("  "))
+		if err := json.MarshalEncode(enc, document); err != nil {
+			return err
+		}
+		return nil
 	}
 
-	printDailyTable(result, cfg.Breakdown)
-	if note := noTokenDataNote(cfg.Agent, result.Totals); note != "" {
-		fmt.Fprintln(os.Stderr, note)
+	if err := printDailyTable(output, result.DailyUsageResult, cfg.Breakdown); err != nil {
+		return err
 	}
+	if note := noTokenDataNote(cfg.Agent, result.Totals); note != "" {
+		fmt.Fprintln(diagnostics, note)
+	}
+	for _, note := range planUsageNotes(result) {
+		fmt.Fprintln(diagnostics, note)
+	}
+	return nil
+}
+
+// planUsageNotes returns the stderr notes that explain sessions the totals
+// leave out or undercount: codex-cloud sessions billed only as plan usage,
+// which have no token counts to price, and sessions live capture saw only
+// in part.
+func planUsageNotes(report dailyUsageReport) []string {
+	var notes []string
+	if n := report.PlanOnlySessions; n > 0 {
+		notes = append(notes, fmt.Sprintf(
+			"note: %d %s billed as plan usage, not priced, %s left out of these totals.",
+			n, plural(n, "session", "sessions"), plural(n, "is", "are")))
+	}
+	if n := report.PartlyCapturedSessions; n > 0 {
+		notes = append(notes, fmt.Sprintf(
+			"note: %d %s partly captured; %s token counts are low.",
+			n, plural(n, "session", "sessions"), plural(n, "its", "their")))
+	}
+	return notes
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
 }
 
 // noTokenDataNote returns a one-line stderr note for a zero usage result when
@@ -220,10 +295,12 @@ func noTokenDataNote(agent string, totals db.UsageTotals) string {
 }
 
 type UsageStatuslineConfig struct {
-	JSON    bool
-	Agent   string
-	Offline bool
-	NoSync  bool
+	JSON         bool
+	Agent        string
+	Offline      bool
+	NoSync       bool
+	OutputWriter io.Writer
+	ErrorWriter  io.Writer
 }
 
 // usageStatuslineReport is the machine-readable form of the statusline. It
@@ -245,7 +322,15 @@ func usageDateForTimezone(now time.Time, timezone string) string {
 	return now.In(loc).Format("2006-01-02")
 }
 
-func runUsageStatusline(cfg UsageStatuslineConfig) {
+func runUsageStatusline(ctx context.Context, cfg UsageStatuslineConfig) error {
+	return runUsageStatuslineResult(ctx, cfg)
+}
+
+func runUsageStatuslineResult(ctx context.Context, cfg UsageStatuslineConfig) error {
+	output := cfg.OutputWriter
+	if output == nil {
+		output = os.Stdout
+	}
 	timezone := localTimezone()
 	today := usageDateForTimezone(time.Now(), timezone)
 	filter := db.UsageFilter{
@@ -255,7 +340,8 @@ func runUsageStatusline(cfg UsageStatuslineConfig) {
 		Timezone: timezone,
 	}
 
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	backend, cleanup, err := resolveArchiveQueryBackend(ctx, archiveQueryPolicy{
 		Offline:              cfg.Offline,
 		NoSync:               cfg.NoSync,
@@ -264,51 +350,55 @@ func runUsageStatusline(cfg UsageStatuslineConfig) {
 		DirectReadOnlyAction: "refresh usage directly",
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 	defer closeArchiveQueryBackend(cleanup)
 
-	result, err := backend.DailyUsage(ctx, dailyUsageQuery{
+	report, err := backend.DailyUsage(ctx, dailyUsageQuery{
 		Filter:         filter,
 		NoDefaultRange: true,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		return err
 	}
+	result := report.DailyUsageResult
 
 	if cfg.JSON {
-		printUsageStatuslineJSON(result, cfg.Agent, today)
-		return
+		return writeUsageStatuslineJSON(output, result, cfg.Agent, today)
 	}
 
-	printUsageStatusline(result, cfg.Agent)
+	return printUsageStatusline(output, result, cfg.Agent)
 }
 
 func printUsageStatuslineJSON(
 	result db.DailyUsageResult, agent, date string,
-) {
-	enc := jsontext.NewEncoder(os.Stdout, jsontext.WithIndent("  "))
+) error {
+	return writeUsageStatuslineJSON(os.Stdout, result, agent, date)
+}
+
+func writeUsageStatuslineJSON(
+	w io.Writer, result db.DailyUsageResult, agent, date string,
+) error {
+	enc := jsontext.NewEncoder(w, jsontext.WithIndent("  "))
 	report := usageStatuslineReport{
 		Date:  date,
 		Cost:  result.Totals.TotalCost,
 		Agent: agent,
 	}
 	if err := json.MarshalEncode(enc, report); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		return err
 	}
+	return nil
 }
 
-func printUsageStatusline(result db.DailyUsageResult, agent string) {
+func printUsageStatusline(w io.Writer, result db.DailyUsageResult, agent string) error {
 	if agent != "" {
-		fmt.Printf("%s today (%s)\n",
+		_, err := fmt.Fprintf(w, "%s today (%s)\n",
 			fmtCost(result.Totals.TotalCost), agent)
-	} else {
-		fmt.Printf("%s today\n",
-			fmtCost(result.Totals.TotalCost))
+		return err
 	}
+	_, err := fmt.Fprintf(w, "%s today\n", fmtCost(result.Totals.TotalCost))
+	return err
 }
 
 func applyCustomPricing(database *db.DB, cfg config.Config) {
@@ -324,9 +414,8 @@ func applyCustomPricing(database *db.DB, cfg config.Config) {
 // Decision tree:
 //  1. If the stored data version is stale (parser changes on
 //     upgrade), run a full resync.
-//  2. If a server process is active (via kit runtime record), trust
-//     its file watcher and skip on-demand sync. This avoids
-//     duplicate work and write contention.
+//  2. If a server process is active (via kit runtime record), wake
+//     it through the API and wait for its bounded catch-up.
 //  3. Otherwise, run a quick incremental sync scoped to files
 //     modified since the last recorded sync start time, with
 //     a small safety margin.
@@ -352,14 +441,15 @@ func ensureFreshData(
 	defer log.SetOutput(origLog)
 
 	if database.NeedsResync() {
-		engine := sync.NewEngine(database, sync.EngineConfig{
+		engine := sync.NewEngine(ctx, database, sync.EngineConfig{
 			AgentDirs:          appCfg.AgentDirs,
 			SourceMachines:     appCfg.SourceMachines,
 			ProviderMetadata:   appCfg.ProviderMetadata,
 			DisabledAgents:     appCfg.DisabledAgents,
 			IncludeCwdPrefixes: appCfg.SyncIncludeCwdPrefixes,
 			ScanProtectedPaths: appCfg.ScanProtectedPaths,
-			Machine:            appCfg.LocalMachineName,
+			Machine:            appCfg.InstallationID,
+			ArchiveContent:     appCfg.ArchiveContent,
 		})
 		defer engine.Close()
 		fmt.Fprintln(os.Stderr,
@@ -372,26 +462,37 @@ func ensureFreshData(
 		return
 	}
 
-	// Skip on-demand sync only when a writable local daemon is
-	// already keeping the SQLite archive fresh. pg serve daemons
-	// (read-only) do not sync the local DB, so we still want to
-	// run our own sync when only one of those is present.
-	if IsLocalDaemonActive(appCfg.DataDir, appCfg.AuthToken) {
+	// A writable daemon owns ingestion even while starting or incompatible.
+	if IsLocalDaemonActive(ctx, appCfg.DataDir, appCfg.AuthToken) {
+		stale := true
+		if rt := FindWritableDaemonRuntime(ctx, appCfg.DataDir, appCfg.AuthToken); rt != nil {
+			api, err := apiclient.NewHTTPClient(transportFromRuntime(rt).URL, appCfg.AuthToken, &http.Client{Timeout: 30 * time.Second})
+			if err == nil {
+				ctx, archiveStale := apiclient.TrackArchiveFreshness(ctx, nil)
+				// Wake idle ingestion through an in-memory status read.
+				response, err := api.GetAPIV1CodexCloudStatusWithResponse(ctx)
+				stale = err != nil || response == nil || response.StatusCode != http.StatusOK || archiveStale()
+			}
+		}
+		if stale {
+			fmt.Fprintln(os.Stderr, apiclient.ArchiveStaleWarning)
+		}
 		return
 	}
 
-	engine := sync.NewEngine(database, sync.EngineConfig{
+	engine := sync.NewEngine(ctx, database, sync.EngineConfig{
 		AgentDirs:          appCfg.AgentDirs,
 		SourceMachines:     appCfg.SourceMachines,
 		ProviderMetadata:   appCfg.ProviderMetadata,
 		DisabledAgents:     appCfg.DisabledAgents,
 		IncludeCwdPrefixes: appCfg.SyncIncludeCwdPrefixes,
 		ScanProtectedPaths: appCfg.ScanProtectedPaths,
-		Machine:            appCfg.LocalMachineName,
+		Machine:            appCfg.InstallationID,
+		ArchiveContent:     appCfg.ArchiveContent,
 	})
 	defer engine.Close()
 
-	since := engine.LastSyncStartedAt()
+	since := engine.LastSyncStartedAt(ctx)
 	if !since.IsZero() {
 		since = since.Add(-quickSyncMargin)
 	}
@@ -403,9 +504,12 @@ func ensureFreshData(
 // stderr so it does not pollute stdout-bound JSON or statusline output.
 func printSyncSummaryStderr(stats sync.SyncStats, t time.Time) {
 	summary := fmt.Sprintf(
-		"\nSync complete: %d sessions synced",
+		"Sync complete: %d sessions synced",
 		stats.Synced,
 	)
+	if isTerminalWriter(os.Stderr) {
+		summary = "\n" + summary
+	}
 	if stats.OrphanedCopied > 0 {
 		summary += fmt.Sprintf(
 			", %d archived sessions preserved",
@@ -436,20 +540,21 @@ func printSyncSummaryStderr(stats sync.SyncStats, t time.Time) {
 // (see internal/pricing/supplemental.go) also reach existing
 // databases without a resync.
 func seedPricing(
+	ctx context.Context,
 	database *db.DB,
-	runner pricingRefreshExclusiveRunner,
+	engine *sync.Engine,
 ) {
-	err := runPricingExclusive(runner, func() error {
-		return pricingrefresh.SeedFallback(database)
+	err := runPricingExclusive(ctx, engine, func() error {
+		return pricingrefresh.SeedFallbackContext(ctx, database)
 	})
 	if err != nil {
 		log.Printf("pricing seed: %v", err)
 	}
 }
 
-func ensurePricing(database *db.DB, offline bool) {
+func ensurePricing(ctx context.Context, database *db.DB, offline bool) {
 	if _, err := pricingrefresh.Ensure(
-		database, offline, pricing.FetchCatalog, time.Now(),
+		ctx, database, offline, pricing.FetchCatalogContext, time.Now(),
 	); err != nil {
 		fmt.Fprintf(os.Stderr,
 			"warning: pricing refresh failed: %v\n", err)
@@ -457,14 +562,14 @@ func ensurePricing(database *db.DB, offline bool) {
 }
 
 func ensureUsagePricing(
-	database *db.DB, offline bool,
+	ctx context.Context, database *db.DB, offline bool,
 	custom map[string]config.CustomModelRate,
 ) {
 	if offline && database.ReadOnly() {
 		applyFallbackPricing(database, custom)
 		return
 	}
-	ensurePricing(database, offline)
+	ensurePricing(ctx, database, offline)
 }
 
 func applyFallbackPricing(
@@ -482,34 +587,15 @@ func applyEmptyCatalogPricing(
 func fallbackPricingRates(
 	custom map[string]config.CustomModelRate,
 ) map[string]export.ModelRates {
-	rates := make(map[string]export.ModelRates)
-	for _, p := range pricing.FallbackPricing() {
-		// These keys are the same concrete model-pattern keys that the
-		// model_pricing table stores. SQLite usage lookups run the merged map
-		// through pricing.Resolve, so normalized/canonical aliases still match
-		// when this read-only path cannot seed model_pricing rows.
-		bands := make([]export.PricingBand, len(p.Bands))
-		for i, band := range p.Bands {
-			bands[i] = export.PricingBand{
-				AboveInputTokens:    band.AboveInputTokens,
-				InputPerMTok:        band.InputPerMTok,
-				OutputPerMTok:       band.OutputPerMTok,
-				CacheWritePerMTok:   band.CacheCreationPerMTok,
-				CacheWrite1hPerMTok: band.CacheCreation1hPerMTok,
-				CacheReadPerMTok:    band.CacheReadPerMTok,
-			}
-		}
-		rates[p.ModelPattern] = export.ModelRates{
-			InputPerMTok:        p.InputPerMTok,
-			OutputPerMTok:       p.OutputPerMTok,
-			CacheWritePerMTok:   p.CacheCreationPerMTok,
-			CacheWrite1hPerMTok: p.CacheCreation1hPerMTok,
-			CacheReadPerMTok:    p.CacheReadPerMTok,
-			Source:              export.PricingRowSourceEmbedded,
-			Bands:               bands,
-		}
-	}
+	// These keys are the same concrete model-pattern keys that the
+	// model_pricing table stores. SQLite usage lookups run the merged map
+	// through pricing.Resolve, so normalized/canonical aliases still match
+	// when this read-only path cannot seed model_pricing rows.
+	rates := db.FallbackRateMap()
 	for model, rate := range custom {
+		if rate.PriceAs != "" {
+			continue
+		}
 		rates[model] = export.ModelRates{
 			InputPerMTok: money.Money{
 				Microdollars: rate.InputMicrodollarsPerMTok,
@@ -537,85 +623,173 @@ func fetchHTTPDailyUsage(
 	tr transport,
 	authToken string,
 	query dailyUsageQuery,
-) (db.DailyUsageResult, error) {
+) (dailyUsageReport, error) {
 	filter := query.Filter
-	q := url.Values{}
-	q.Set("no_default_range", strconv.FormatBool(query.NoDefaultRange))
-	q.Set("breakdowns", strconv.FormatBool(query.Breakdowns))
-	q.Set("session_counts", strconv.FormatBool(query.SessionCounts))
-	setIfNotEmpty := func(k, v string) {
-		if v != "" {
-			q.Set(k, v)
+	q := apiclient.GetAPIV1UsageSummaryStreamQuery{
+		NoDefaultRange: new(query.NoDefaultRange), Breakdowns: new(query.Breakdowns), SessionCounts: new(query.SessionCounts),
+		IncludeOneShot: new(!filter.ExcludeOneShot), IncludeAutomated: new(!filter.ExcludeAutomated),
+	}
+	if filter.Timezone != "" {
+		q.Timezone = new(filter.Timezone)
+	}
+	if filter.Agent != "" {
+		q.Agent = new(filter.Agent)
+	}
+	if filter.Project != "" {
+		q.Project = new(filter.Project)
+	}
+	if filter.Machine != "" {
+		q.Machine = new(filter.Machine)
+	}
+	if filter.ExcludeProject != "" {
+		q.ExcludeProject = new(filter.ExcludeProject)
+	}
+	if filter.ExcludeAgent != "" {
+		q.ExcludeAgent = new(filter.ExcludeAgent)
+	}
+	if filter.ExcludeModel != "" {
+		q.ExcludeModel = new(filter.ExcludeModel)
+	}
+	if filter.Model != "" {
+		q.Model = new(filter.Model)
+	}
+	if filter.Termination != "" {
+		q.Termination = new(filter.Termination)
+	}
+	if filter.From != "" {
+		parsed, err := time.Parse(time.DateOnly, filter.From)
+		if err != nil {
+			return dailyUsageReport{}, err
 		}
+		q.From = &runtime.Date{Time: parsed}
 	}
-	setIfNotEmpty("from", filter.From)
-	setIfNotEmpty("to", filter.To)
-	setIfNotEmpty("timezone", filter.Timezone)
-	setIfNotEmpty("agent", filter.Agent)
-	setIfNotEmpty("project", filter.Project)
-	setIfNotEmpty("machine", filter.Machine)
-	setIfNotEmpty("exclude_project", filter.ExcludeProject)
-	setIfNotEmpty("exclude_agent", filter.ExcludeAgent)
-	setIfNotEmpty("exclude_model", filter.ExcludeModel)
-	setIfNotEmpty("model", filter.Model)
-	setIfNotEmpty("active_since", filter.ActiveSince)
-	setIfNotEmpty("termination", filter.Termination)
+	if filter.To != "" {
+		parsed, err := time.Parse(time.DateOnly, filter.To)
+		if err != nil {
+			return dailyUsageReport{}, err
+		}
+		q.To = &runtime.Date{Time: parsed}
+	}
+	if filter.ActiveSince != "" {
+		parsed, err := time.Parse(time.RFC3339, filter.ActiveSince)
+		if err != nil {
+			return dailyUsageReport{}, err
+		}
+		q.ActiveSince = &parsed
+	}
 	if filter.MinUserMessages > 0 {
-		q.Set("min_user_messages", fmt.Sprint(filter.MinUserMessages))
+		q.MinUserMessages = new(int64(filter.MinUserMessages))
 	}
-	q.Set("include_one_shot", strconv.FormatBool(!filter.ExcludeOneShot))
-	q.Set("include_automated", strconv.FormatBool(!filter.ExcludeAutomated))
-
-	endpoint := strings.TrimSuffix(tr.URL, "/") +
-		"/api/v1/usage/summary?" + q.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	api, err := apiclient.NewHTTPClient(tr.URL, authToken, &http.Client{Timeout: 0})
 	if err != nil {
-		return db.DailyUsageResult{}, err
+		return dailyUsageReport{}, err
 	}
-	if authToken != "" {
-		req.Header.Set("Authorization", "Bearer "+authToken)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return db.DailyUsageResult{}, err
+	var resp *http.Response
+	var payload []byte
+	var out apiclient.UsageSummaryResponse
+	var stream *runtime.Stream[[]byte]
+	if query.Progress != nil {
+		response, requestErr := api.GetAPIV1UsageSummaryStreamStreamWithResponse(ctx, &apiclient.GetAPIV1UsageSummaryStreamRequestOptions{Query: &q})
+		if response == nil {
+			return dailyUsageReport{}, requestErr
+		}
+		resp, payload, stream = response.HTTPResponse, response.Body, response.Stream200
+	} else {
+		bufferedQuery := apiclient.GetAPIV1UsageSummaryQuery(q)
+		response, requestErr := api.GetAPIV1UsageSummaryWithResponse(ctx, &apiclient.GetAPIV1UsageSummaryRequestOptions{Query: &bufferedQuery})
+		if response == nil {
+			return dailyUsageReport{}, requestErr
+		}
+		resp, payload = response.HTTPResponse, response.Body
+		if response.StatusCode == http.StatusOK {
+			if requestErr != nil {
+				return dailyUsageReport{}, requestErr
+			}
+			if len(response.Body) == 0 {
+				return dailyUsageReport{}, io.ErrUnexpectedEOF
+			}
+			out = *response.JSON200
+		}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return db.DailyUsageResult{}, fmt.Errorf(
+		body := payload
+		return dailyUsageReport{}, fmt.Errorf(
 			"usage summary: HTTP %d: %s",
 			resp.StatusCode, strings.TrimSpace(string(body)),
 		)
 	}
-	var out struct {
-		SchemaVersion int                               `json:"schema_version,omitempty"`
-		Pricing       *export.PricingBlock              `json:"pricing,omitempty"`
-		Projects      map[string]export.ProjectMapEntry `json:"projects,omitempty"`
-		Totals        db.UsageTotals                    `json:"totals"`
-		Daily         []db.DailyUsageEntry              `json:"daily"`
-		SessionCounts db.UsageSessionCounts             `json:"sessionCounts"`
-	}
-	if err := json.UnmarshalRead(resp.Body, &out); err != nil {
-		return db.DailyUsageResult{}, err
+	if query.Progress != nil {
+		if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+			return dailyUsageReport{}, fmt.Errorf("usage summary: expected a progress stream, received %q", resp.Header.Get("Content-Type"))
+		}
+		data, err := consumeDaemonPushEvents[apiclient.UsageSummaryResponse](stream, func(p struct {
+			Detail string `json:"detail"`
+		},
+		) {
+			query.Progress(p.Detail)
+		})
+		if err != nil {
+			return dailyUsageReport{}, fmt.Errorf("usage summary: %w", err)
+		}
+		out = data
 	}
 	if out.Projects == nil {
 		out.Projects = map[string]export.ProjectMapEntry{}
 	}
-	return db.DailyUsageResult{
-		SchemaVersion: out.SchemaVersion,
+	schemaVersion := 0
+	if out.SchemaVersion != nil {
+		schemaVersion = int(*out.SchemaVersion)
+	}
+	report := dailyUsageReport{
+		SchemaVersion: schemaVersion,
 		Pricing:       out.Pricing,
 		Projects:      out.Projects,
 		Daily:         out.Daily,
 		Totals:        out.Totals,
 		SessionCounts: out.SessionCounts,
-	}, nil
+	}
+	if out.PlanOnlySessions != nil {
+		report.PlanOnlySessions = int(*out.PlanOnlySessions)
+	}
+	if out.PartlyCapturedSessions != nil {
+		report.PartlyCapturedSessions = int(*out.PartlyCapturedSessions)
+	}
+	return report, nil
+}
+
+func newUsageProgressPrinter(w io.Writer) (func(string), func()) {
+	started := time.Now()
+	var phase atomic.Pointer[string]
+	phase.Store(new("Preparing usage report from the archive"))
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		var lastPhase string
+		var lastPrinted time.Duration
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				current, elapsed := *phase.Load(), time.Since(started)
+				if current != lastPhase || elapsed-lastPrinted >= 5*time.Second {
+					fmt.Fprintf(w, "%s (%s)\n", current, elapsed.Round(time.Second))
+					lastPhase, lastPrinted = current, elapsed
+				}
+			}
+		}
+	}()
+	return func(current string) { phase.Store(&current) }, func() { close(stop); <-done }
 }
 
 func printDailyTable(
-	result db.DailyUsageResult, breakdown bool,
-) {
+	output io.Writer, result db.DailyUsageResult, breakdown bool,
+) error {
 	w := tabwriter.NewWriter(
-		os.Stdout, 0, 4, 2, ' ', 0,
+		output, 0, 4, 2, ' ', 0,
 	)
 
 	fmt.Fprintln(w,
@@ -660,7 +834,7 @@ func printDailyTable(
 		fmtCost(result.Totals.TotalCost),
 	)
 
-	w.Flush()
+	return w.Flush()
 }
 
 // localTimezone returns the IANA name of the system's local timezone.

@@ -4,19 +4,29 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"log"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
+	"strings"
 	"time"
 
+	"go.kenn.io/agentsview/internal/apiclient"
+	"go.kenn.io/agentsview/internal/chromehost"
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/server"
 )
 
 type serveRuntimeOptions struct {
 	Mode           string
+	BasePath       string
 	RequestedPort  int
 	OnCaddyStarted func(int)
+	// Listener holds the serve port from claimServeRuntimeConfig. When it is
+	// nil the server binds cfg.Host and cfg.Port itself.
+	Listener net.Listener
 }
 
 type serveRuntime struct {
@@ -27,18 +37,60 @@ type serveRuntime struct {
 	Caddy      *managedCaddy
 }
 
-func prepareServeRuntimeConfig(
+func prepareRunServeRuntimeConfig(ctx context.Context,
+	cfg config.Config,
+	restartPort int,
+	onCaddyStarted func(int),
+) (config.Config, serveRuntimeOptions, error) {
+	cfg, requestedPort := applyServeRestartPort(cfg, restartPort)
+	opts := serveRuntimeOptions{
+		Mode:           "serve",
+		RequestedPort:  requestedPort,
+		OnCaddyStarted: onCaddyStarted,
+	}
+	prepared, listener, err := claimServeRuntimeConfig(ctx, cfg, opts)
+	opts.Listener = listener
+	return prepared, opts, err
+}
+
+// prepareServeRuntimeConfig applies the port policy without keeping the port,
+// for callers that only check whether serve could start. A server must use
+// claimServeRuntimeConfig so it keeps the port it was given.
+func prepareServeRuntimeConfig(ctx context.Context,
 	cfg config.Config,
 	opts serveRuntimeOptions,
 ) (config.Config, error) {
-	requestedPort := opts.RequestedPort
-	if requestedPort == 0 {
-		requestedPort = cfg.Port
-	}
-
-	port, err := server.FindAvailablePort(cfg.Host, cfg.Port)
+	prepared, listener, err := claimServeRuntimeConfig(ctx, cfg, opts)
 	if err != nil {
-		return cfg, err
+		return prepared, err
+	}
+	if err := listener.Close(); err != nil {
+		return prepared, fmt.Errorf("release port %d on %s: %w", prepared.Port, prepared.Host, err)
+	}
+	return prepared, nil
+}
+
+// claimServeRuntimeConfig picks the serve port and returns the listener that
+// holds it. The caller serves that listener through
+// serveRuntimeOptions.Listener and closes it if serve never starts. Holding
+// the port from the moment it is chosen keeps another process from binding it
+// while startup work runs before the server begins accepting connections.
+func claimServeRuntimeConfig(ctx context.Context,
+	cfg config.Config,
+	opts serveRuntimeOptions,
+) (config.Config, net.Listener, error) {
+	requestedPort := opts.RequestedPort
+
+	listener, err := server.ListenAvailablePort(ctx, cfg.Host, cfg.Port)
+	if err != nil {
+		return cfg, nil, err
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	if cfg.PortExplicit && cfg.Port != 0 && port != cfg.Port {
+		return cfg, nil, errors.Join(fmt.Errorf(
+			"requested port %d on %s is unavailable; choose another --port or use --port 0",
+			cfg.Port, cfg.Host,
+		), listener.Close())
 	}
 	if port != cfg.Port {
 		if cfg.Port == 0 {
@@ -57,7 +109,7 @@ func prepareServeRuntimeConfig(
 			cfg.Port,
 		)
 		if err != nil {
-			return cfg, fmt.Errorf("invalid public url: %w", err)
+			return cfg, nil, errors.Join(fmt.Errorf("invalid public url: %w", err), listener.Close())
 		}
 		if changed {
 			cfg.PublicURL = updatedURL
@@ -65,7 +117,24 @@ func prepareServeRuntimeConfig(
 		}
 	}
 
-	return cfg, nil
+	return cfg, listener, nil
+}
+
+// startChromeHost listens for the Chrome native host only after
+// `agentsview chrome setup` wrote its launcher. Without the launcher Chrome
+// cannot start the relay, so the socket would serve nobody.
+func startChromeHost(ctx context.Context, dataDir string, srv *server.Server) error {
+	if _, err := os.Stat(chromehost.LauncherPath(dataDir)); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	socket, err := chromehost.SocketPath(dataDir)
+	if err != nil {
+		return err
+	}
+	warnStaleChromeLauncher(dataDir, socket)
+	return srv.ServeChromeHost(ctx, socket)
 }
 
 func startServerWithOptionalCaddy(
@@ -74,16 +143,32 @@ func startServerWithOptionalCaddy(
 	srv *server.Server,
 	opts serveRuntimeOptions,
 ) (*serveRuntime, error) {
+	if policyFile := os.Getenv("AGENTSVIEW_MACHINE_SIGNING_POLICY"); policyFile != "" {
+		if _, err := srv.StartRestrictedListener(ctx, policyFile); err != nil {
+			return nil, err
+		}
+	}
+	if opts.Mode == "serve" {
+		if err := startChromeHost(ctx, cfg.DataDir, srv); err != nil {
+			log.Printf("Chrome host unavailable: %v", err)
+		}
+	}
 	serveErrCh := make(chan error, 1)
 	go func() {
+		if opts.Listener != nil {
+			serveErrCh <- srv.Serve(opts.Listener)
+			return
+		}
 		serveErrCh <- srv.ListenAndServe()
 	}()
 
 	if err := waitForBackendReady(
-		ctx, cfg, srv, 5*time.Second, serveErrCh,
+		ctx, cfg, srv, opts.BasePath, 5*time.Second, serveErrCh,
 	); err != nil {
+		// Shutdown runs after ctx may be canceled, so keep its values but not
+		// its cancellation.
 		shutdownCtx, cancel := context.WithTimeout(
-			context.Background(), 5*time.Second,
+			context.WithoutCancel(ctx), 5*time.Second,
 		)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
@@ -100,8 +185,10 @@ func startServerWithOptionalCaddy(
 			ctx, cfg, opts.Mode, opts.OnCaddyStarted,
 		)
 		if err != nil {
+			// Shutdown runs after ctx may be canceled, so keep its values but not
+			// its cancellation.
 			shutdownCtx, cancel := context.WithTimeout(
-				context.Background(), 5*time.Second,
+				context.WithoutCancel(ctx), 5*time.Second,
 			)
 			defer cancel()
 			_ = srv.Shutdown(shutdownCtx)
@@ -110,8 +197,10 @@ func startServerWithOptionalCaddy(
 
 		publicPort, err := publicURLPort(cfg.PublicURL)
 		if err != nil {
+			// Shutdown runs after ctx may be canceled, so keep its values but not
+			// its cancellation.
 			shutdownCtx, cancel := context.WithTimeout(
-				context.Background(), 5*time.Second,
+				context.WithoutCancel(ctx), 5*time.Second,
 			)
 			defer cancel()
 			caddy.Stop()
@@ -125,8 +214,10 @@ func startServerWithOptionalCaddy(
 			5*time.Second,
 			caddy.Err(),
 		); err != nil {
+			// Shutdown runs after ctx may be canceled, so keep its values but not
+			// its cancellation.
 			shutdownCtx, cancel := context.WithTimeout(
-				context.Background(), 5*time.Second,
+				context.WithoutCancel(ctx), 5*time.Second,
 			)
 			defer cancel()
 			caddy.Stop()
@@ -141,7 +232,7 @@ func startServerWithOptionalCaddy(
 	return &serveRuntime{
 		Cfg:        cfg,
 		LocalURL:   fmt.Sprintf("http://%s:%d", cfg.Host, cfg.Port),
-		PublicURL:  browserURL(cfg),
+		PublicURL:  strings.TrimRight(browserURL(cfg), "/") + strings.TrimRight(opts.BasePath, "/"),
 		ServeErrCh: serveErrCh,
 		Caddy:      caddy,
 	}, nil
@@ -155,6 +246,7 @@ func waitForBackendReady(
 	ctx context.Context,
 	cfg config.Config,
 	srv *server.Server,
+	basePath string,
 	timeout time.Duration,
 	errCh <-chan error,
 ) error {
@@ -167,7 +259,6 @@ func waitForBackendReady(
 	address := net.JoinHostPort(
 		probeHostForDial(cfg.Host), strconv.Itoa(cfg.Port),
 	)
-	probeURL := "http://" + address + srv.StartupProbePath()
 	transport := &http.Transport{}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{
@@ -176,6 +267,10 @@ func waitForBackendReady(
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
+	}
+	api, err := apiclient.NewHTTPClient("http://"+address+strings.TrimRight(basePath, "/"), "", client)
+	if err != nil {
+		return err
 	}
 	var lastErr error
 	for time.Now().Before(deadline) {
@@ -202,14 +297,11 @@ func waitForBackendReady(
 		if err != nil {
 			return err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
-		if err != nil {
-			return fmt.Errorf("create startup probe request: %w", err)
-		}
-		server.SetStartupProbeChallenge(req, challenge)
-		resp, err := client.Do(req)
-		if err == nil {
-			_ = resp.Body.Close()
+		response, err := api.GetStartupProbeWithResponse(ctx, &apiclient.GetStartupProbeRequestOptions{
+			Header: &apiclient.GetStartupProbeHeaders{XAgentsViewStartupChallenge: challenge},
+		})
+		if response != nil {
+			resp := response.HTTPResponse
 			if resp.StatusCode != http.StatusNoContent {
 				err = fmt.Errorf(
 					"startup probe on %s returned status %d",
@@ -248,7 +340,7 @@ func waitForServerRuntime(
 
 	select {
 	case err := <-rt.ServeErrCh:
-		if err != nil && err != http.ErrServerClosed {
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			if rt.Caddy != nil {
 				rt.Caddy.Stop()
 			}
@@ -259,14 +351,16 @@ func waitForServerRuntime(
 		}
 		return nil
 	case err := <-caddyErrCh:
+		// Shutdown runs after ctx may be canceled, so keep its values but not
+		// its cancellation.
 		shutdownCtx, cancel := context.WithTimeout(
-			context.Background(), 5*time.Second,
+			context.WithoutCancel(ctx), 5*time.Second,
 		)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 		if ctx.Err() != nil {
 			if serveErr := <-rt.ServeErrCh; serveErr != nil &&
-				serveErr != http.ErrServerClosed {
+				!errors.Is(serveErr, http.ErrServerClosed) {
 				return fmt.Errorf("server error: %w", serveErr)
 			}
 			return nil
@@ -274,21 +368,23 @@ func waitForServerRuntime(
 		if err != nil {
 			return fmt.Errorf("managed caddy error: %w", err)
 		}
-		return fmt.Errorf("managed caddy exited unexpectedly")
+		return errors.New("managed caddy exited unexpectedly")
 	case <-ctx.Done():
+		// Shutdown runs after ctx may be canceled, so keep its values but not
+		// its cancellation.
 		shutdownCtx, cancel := context.WithTimeout(
-			context.Background(), 5*time.Second,
+			context.WithoutCancel(ctx), 5*time.Second,
 		)
 		defer cancel()
 		if rt.Caddy != nil {
 			rt.Caddy.Stop()
 		}
 		if err := srv.Shutdown(shutdownCtx); err != nil &&
-			err != http.ErrServerClosed {
+			!errors.Is(err, http.ErrServerClosed) {
 			return fmt.Errorf("server shutdown error: %w", err)
 		}
 		if err := <-rt.ServeErrCh; err != nil &&
-			err != http.ErrServerClosed {
+			!errors.Is(err, http.ErrServerClosed) {
 			return fmt.Errorf("server error: %w", err)
 		}
 		return nil

@@ -1,7 +1,7 @@
 package parser
 
 import (
-	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -40,13 +40,13 @@ func TestPositAssistantProviderDiscoverAndWatch(t *testing.T) {
 	})
 	require.True(t, ok)
 
-	plan, err := provider.WatchPlan(context.Background())
+	plan, err := provider.WatchPlan(t.Context())
 	require.NoError(t, err)
 	require.Len(t, plan.Roots, 1)
 	assert.Equal(t, root, plan.Roots[0].Path)
 	assert.True(t, plan.Roots[0].Recursive)
 
-	discovered, err := provider.Discover(context.Background())
+	discovered, err := provider.Discover(t.Context())
 	require.NoError(t, err)
 	require.Len(t, discovered, 3)
 
@@ -115,7 +115,7 @@ func TestPositAssistantProviderFindSource(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			source, ok, err := provider.FindSource(context.Background(), tt.req)
+			source, ok, err := provider.FindSource(t.Context(), tt.req)
 			require.NoError(t, err)
 			require.Equal(t, tt.wantOK, ok)
 			if tt.wantOK {
@@ -178,7 +178,7 @@ func TestPositAssistantProviderClassifiesChangedPaths(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sources, err := provider.SourcesForChangedPath(
-				context.Background(),
+				t.Context(),
 				ChangedPathRequest{Path: tt.path, EventKind: "write"},
 			)
 			require.NoError(t, err)
@@ -199,13 +199,13 @@ func TestPositAssistantProviderParseMainConversation(t *testing.T) {
 	})
 	require.True(t, ok)
 
-	source, ok, err := provider.FindSource(context.Background(), FindSourceRequest{
+	source, ok, err := provider.FindSource(t.Context(), FindSourceRequest{
 		RawSessionID: positAssistantTestMainID,
 	})
 	require.NoError(t, err)
 	require.True(t, ok)
 
-	fingerprint, err := provider.Fingerprint(context.Background(), source)
+	fingerprint, err := provider.Fingerprint(t.Context(), source)
 	require.NoError(t, err)
 	convInfo, err := os.Stat(source.DisplayPath)
 	require.NoError(t, err)
@@ -218,11 +218,10 @@ func TestPositAssistantProviderParseMainConversation(t *testing.T) {
 	)
 	require.NoError(t, err)
 	assert.Equal(t, source.DisplayPath, fingerprint.Key)
-	assert.Equal(t,
-		convInfo.Size()+lmInfo.Size()+wsInfo.Size(), fingerprint.Size)
+	assert.Equal(t, convInfo.Size()+lmInfo.Size()+wsInfo.Size(), fingerprint.Size)
 	assert.NotEmpty(t, fingerprint.Hash)
 
-	outcome, err := provider.Parse(context.Background(), ParseRequest{
+	outcome, err := provider.Parse(t.Context(), ParseRequest{
 		Source:      source,
 		Fingerprint: fingerprint,
 	})
@@ -243,10 +242,8 @@ func TestPositAssistantProviderParseMainConversation(t *testing.T) {
 	assert.Equal(t, "How do I load the sales data?", sess.FirstMessage)
 	assert.Equal(t, 6, sess.MessageCount)
 	assert.Equal(t, 2, sess.UserMessageCount)
-	assert.Equal(t,
-		time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC), sess.StartedAt)
-	assert.Equal(t,
-		time.Date(2025, 1, 1, 0, 0, 40, 0, time.UTC), sess.EndedAt)
+	assert.Equal(t, time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC), sess.StartedAt)
+	assert.Equal(t, time.Date(2025, 1, 1, 0, 0, 40, 0, time.UTC), sess.EndedAt)
 	assert.Equal(t, 34+20+5, sess.TotalOutputTokens)
 	assert.True(t, sess.HasTotalOutputTokens)
 	assert.Equal(t, 12+100+100, sess.PeakContextTokens)
@@ -260,8 +257,7 @@ func TestPositAssistantProviderParseMainConversation(t *testing.T) {
 
 	assert.Equal(t, RoleUser, msgs[0].Role)
 	assert.Equal(t, "How do I load the sales data?", msgs[0].Content)
-	assert.Equal(t,
-		time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC), msgs[0].Timestamp)
+	assert.Equal(t, time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC), msgs[0].Timestamp)
 
 	first := msgs[1]
 	assert.Equal(t, RoleAssistant, first.Role)
@@ -274,8 +270,7 @@ func TestPositAssistantProviderParseMainConversation(t *testing.T) {
 	assert.Equal(t, "positai", first.ProviderID)
 	assert.Equal(t, 212, first.ContextTokens)
 	assert.Equal(t, 34, first.OutputTokens)
-	assert.JSONEq(t,
-		`{
+	assert.JSONEq(t, `{
 			"input_tokens": 12,
 			"output_tokens": 34,
 			"cache_creation_input_tokens": 100,
@@ -317,15 +312,15 @@ func TestPositAssistantProviderParseSubagentConversation(t *testing.T) {
 	})
 	require.True(t, ok)
 
-	source, ok, err := provider.FindSource(context.Background(), FindSourceRequest{
+	source, ok, err := provider.FindSource(t.Context(), FindSourceRequest{
 		RawSessionID: positAssistantTestSubID,
 	})
 	require.NoError(t, err)
 	require.True(t, ok)
 
-	fingerprint, err := provider.Fingerprint(context.Background(), source)
+	fingerprint, err := provider.Fingerprint(t.Context(), source)
 	require.NoError(t, err)
-	outcome, err := provider.Parse(context.Background(), ParseRequest{
+	outcome, err := provider.Parse(t.Context(), ParseRequest{
 		Source:      source,
 		Fingerprint: fingerprint,
 	})
@@ -334,12 +329,10 @@ func TestPositAssistantProviderParseSubagentConversation(t *testing.T) {
 
 	sess := outcome.Results[0].Result.Session
 	assert.Equal(t, "posit-assistant:"+positAssistantTestSubID, sess.ID)
-	assert.Equal(t,
-		"posit-assistant:"+positAssistantTestMainID, sess.ParentSessionID)
+	assert.Equal(t, "posit-assistant:"+positAssistantTestMainID, sess.ParentSessionID)
 	assert.Equal(t, RelSubagent, sess.RelationshipType)
 	assert.Equal(t, "sales-dashboard", sess.Project)
-	assert.Equal(t,
-		"Explore the data folder and report its layout", sess.FirstMessage)
+	assert.Equal(t, "Explore the data folder and report its layout", sess.FirstMessage)
 
 	msgs := outcome.Results[0].Result.Messages
 	require.Len(t, msgs, 2)
@@ -353,15 +346,15 @@ func TestPositAssistantProviderParseDefaultWorkspace(t *testing.T) {
 	})
 	require.True(t, ok)
 
-	source, ok, err := provider.FindSource(context.Background(), FindSourceRequest{
+	source, ok, err := provider.FindSource(t.Context(), FindSourceRequest{
 		RawSessionID: "33333333",
 	})
 	require.NoError(t, err)
 	require.True(t, ok)
 
-	fingerprint, err := provider.Fingerprint(context.Background(), source)
+	fingerprint, err := provider.Fingerprint(t.Context(), source)
 	require.NoError(t, err)
-	outcome, err := provider.Parse(context.Background(), ParseRequest{
+	outcome, err := provider.Parse(t.Context(), ParseRequest{
 		Source:      source,
 		Fingerprint: fingerprint,
 	})
@@ -438,11 +431,11 @@ func TestPositAssistantProviderParseEdgeCases(t *testing.T) {
 				Roots: []string{root},
 			})
 			require.True(t, ok)
-			discovered, err := provider.Discover(context.Background())
+			discovered, err := provider.Discover(t.Context())
 			require.NoError(t, err)
 			require.Len(t, discovered, 1)
 
-			outcome, err := provider.Parse(context.Background(), ParseRequest{
+			outcome, err := provider.Parse(t.Context(), ParseRequest{
 				Source: discovered[0],
 			})
 			require.NoError(t, err)
@@ -482,11 +475,11 @@ func TestPositAssistantProviderParseSparseTokenUsage(t *testing.T) {
 		Roots: []string{root},
 	})
 	require.True(t, ok)
-	discovered, err := provider.Discover(context.Background())
+	discovered, err := provider.Discover(t.Context())
 	require.NoError(t, err)
 	require.Len(t, discovered, 1)
 
-	outcome, err := provider.Parse(context.Background(), ParseRequest{
+	outcome, err := provider.Parse(t.Context(), ParseRequest{
 		Source: discovered[0],
 	})
 	require.NoError(t, err)
@@ -589,10 +582,10 @@ func TestPositAssistantProviderNormalizesInferredCacheWrites(t *testing.T) {
 				Roots: []string{root},
 			})
 			require.True(t, ok)
-			discovered, err := provider.Discover(context.Background())
+			discovered, err := provider.Discover(t.Context())
 			require.NoError(t, err)
 			require.Len(t, discovered, 1)
-			outcome, err := provider.Parse(context.Background(), ParseRequest{
+			outcome, err := provider.Parse(t.Context(), ParseRequest{
 				Source: discovered[0],
 			})
 			require.NoError(t, err)
@@ -629,7 +622,7 @@ func TestPositAssistantProviderClassifiesDeletedPaths(t *testing.T) {
 	// source so the session reparses without the deleted messages.
 	require.NoError(t, os.Remove(lmPath))
 	sources, err := provider.SourcesForChangedPath(
-		context.Background(),
+		t.Context(),
 		ChangedPathRequest{Path: lmPath, EventKind: "remove"},
 	)
 	require.NoError(t, err)
@@ -640,7 +633,7 @@ func TestPositAssistantProviderClassifiesDeletedPaths(t *testing.T) {
 	// owns the decision to keep the stored session archived.
 	require.NoError(t, os.RemoveAll(convDir))
 	sources, err = provider.SourcesForChangedPath(
-		context.Background(),
+		t.Context(),
 		ChangedPathRequest{Path: convPath, EventKind: "remove"},
 	)
 	require.NoError(t, err)
@@ -661,11 +654,11 @@ func TestPositAssistantProviderFingerprintTracksTranscriptAppends(t *testing.T) 
 		Roots: []string{root},
 	})
 	require.True(t, ok)
-	discovered, err := provider.Discover(context.Background())
+	discovered, err := provider.Discover(t.Context())
 	require.NoError(t, err)
 	require.Len(t, discovered, 1)
 
-	before, err := provider.Fingerprint(context.Background(), discovered[0])
+	before, err := provider.Fingerprint(t.Context(), discovered[0])
 	require.NoError(t, err)
 
 	f, err := os.OpenFile(lmPath, os.O_APPEND|os.O_WRONLY, 0o644)
@@ -676,7 +669,7 @@ func TestPositAssistantProviderFingerprintTracksTranscriptAppends(t *testing.T) 
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 
-	after, err := provider.Fingerprint(context.Background(), discovered[0])
+	after, err := provider.Fingerprint(t.Context(), discovered[0])
 	require.NoError(t, err)
 	assert.NotEqual(t, before.Hash, after.Hash,
 		"appending to lm-messages.jsonl must change the composite fingerprint")
@@ -696,22 +689,22 @@ func TestPositAssistantProviderFingerprintTracksWorkspaceManifest(t *testing.T) 
 		Roots: []string{root},
 	})
 	require.True(t, ok)
-	discovered, err := provider.Discover(context.Background())
+	discovered, err := provider.Discover(t.Context())
 	require.NoError(t, err)
 	require.Len(t, discovered, 1)
 
 	// Creating the manifest after the fact must invalidate freshness so the
 	// session picks up its project and cwd instead of staying "unknown".
-	before, err := provider.Fingerprint(context.Background(), discovered[0])
+	before, err := provider.Fingerprint(t.Context(), discovered[0])
 	require.NoError(t, err)
 	writeSourceFile(t, wsPath, `{"path":"/home/dev/projects/created-later"}`)
-	created, err := provider.Fingerprint(context.Background(), discovered[0])
+	created, err := provider.Fingerprint(t.Context(), discovered[0])
 	require.NoError(t, err)
 	assert.NotEqual(t, before.Hash, created.Hash,
 		"creating workspace.json must change the composite fingerprint")
 
 	writeSourceFile(t, wsPath, `{"path":"/home/dev/projects/renamed-app"}`)
-	edited, err := provider.Fingerprint(context.Background(), discovered[0])
+	edited, err := provider.Fingerprint(t.Context(), discovered[0])
 	require.NoError(t, err)
 	assert.NotEqual(t, created.Hash, edited.Hash,
 		"editing workspace.json must change the composite fingerprint")
@@ -747,11 +740,11 @@ func TestPositAssistantProviderParseUsageEventsSidecar(t *testing.T) {
 	assert.Equal(t, CapabilitySupported,
 		provider.Capabilities().Content.AggregateUsageEvents)
 
-	discovered, err := provider.Discover(context.Background())
+	discovered, err := provider.Discover(t.Context())
 	require.NoError(t, err)
 	require.Len(t, discovered, 1)
 
-	outcome, err := provider.Parse(context.Background(), ParseRequest{
+	outcome, err := provider.Parse(t.Context(), ParseRequest{
 		Source: discovered[0],
 	})
 	require.NoError(t, err)
@@ -762,8 +755,7 @@ func TestPositAssistantProviderParseUsageEventsSidecar(t *testing.T) {
 	require.Len(t, events, 4)
 
 	keepalive := events[0]
-	assert.Equal(t,
-		"posit-assistant:99999999-9999-4999-8999-999999999999",
+	assert.Equal(t, "posit-assistant:99999999-9999-4999-8999-999999999999",
 		keepalive.SessionID)
 	assert.Equal(t, "posit-assistant-keepalive", keepalive.Source)
 	assert.Equal(t, "claude-sonnet-4-5", keepalive.Model)
@@ -831,11 +823,11 @@ func TestPositAssistantProviderPreservesUsageOnlySession(t *testing.T) {
 		Roots: []string{root},
 	})
 	require.True(t, ok)
-	discovered, err := provider.Discover(context.Background())
+	discovered, err := provider.Discover(t.Context())
 	require.NoError(t, err)
 	require.Len(t, discovered, 1)
 
-	outcome, err := provider.Parse(context.Background(), ParseRequest{
+	outcome, err := provider.Parse(t.Context(), ParseRequest{
 		Source: discovered[0],
 	})
 	require.NoError(t, err)
@@ -868,17 +860,17 @@ func TestPositAssistantProviderFingerprintTracksUsageEventsSidecar(t *testing.T)
 		Roots: []string{root},
 	})
 	require.True(t, ok)
-	discovered, err := provider.Discover(context.Background())
+	discovered, err := provider.Discover(t.Context())
 	require.NoError(t, err)
 	require.Len(t, discovered, 1)
 
 	// Creating the sidecar after the fact must invalidate freshness: idle
 	// sessions receive keepalive appends without any transcript change.
-	before, err := provider.Fingerprint(context.Background(), discovered[0])
+	before, err := provider.Fingerprint(t.Context(), discovered[0])
 	require.NoError(t, err)
 	writeSourceFile(t, uePath,
 		`{"type":"usage","kind":"keepalive","timestamp":1735689900000,"anchorMessageId":"n1","providerId":"anthropic","modelId":"claude-sonnet-4-5","inputTokens":3,"outputTokens":2,"totalTokens":5,"cacheReadTokens":0,"cacheWriteTokens":0}`+"\n")
-	created, err := provider.Fingerprint(context.Background(), discovered[0])
+	created, err := provider.Fingerprint(t.Context(), discovered[0])
 	require.NoError(t, err)
 	assert.NotEqual(t, before.Hash, created.Hash,
 		"creating usage-events.jsonl must change the composite fingerprint")
@@ -892,7 +884,7 @@ func TestPositAssistantProviderFingerprintTracksUsageEventsSidecar(t *testing.T)
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 
-	appended, err := provider.Fingerprint(context.Background(), discovered[0])
+	appended, err := provider.Fingerprint(t.Context(), discovered[0])
 	require.NoError(t, err)
 	assert.NotEqual(t, created.Hash, appended.Hash,
 		"appending to usage-events.jsonl must change the composite fingerprint")
@@ -903,8 +895,108 @@ func TestPositAssistantProviderFingerprintTracksUsageEventsSidecar(t *testing.T)
 	// otherwise fallback polling would never resync a sidecar-only append.
 	future := time.Now().Add(2 * time.Hour)
 	require.NoError(t, os.Chtimes(uePath, future, future))
-	touched, err := provider.Fingerprint(context.Background(), discovered[0])
+	touched, err := provider.Fingerprint(t.Context(), discovered[0])
 	require.NoError(t, err)
 	assert.Equal(t, future.UnixNano(), touched.MTimeNS,
 		"sidecar mtime must drive the composite fingerprint MTimeNS")
+}
+
+func TestPositAssistantProviderReasoningEffort(t *testing.T) {
+	const convID = "99999999-9999-4999-8999-999999999999"
+	assistant := func(id int, extra string) string {
+		return fmt.Sprintf(
+			`{"id":%d,"message":{"role":"assistant","content":[{"type":"text","text":"a%d"}],"providerOptions":{"providerMetadata":{"positai":{"timestamp":%d,"modelId":"claude-sonnet-4-6"%s}}}}}`,
+			id, id, 1735689600000+int64(id)*1000, extra,
+		) + "\n"
+	}
+	user := `{"id":0,"message":{"role":"user","content":"hi","providerOptions":{"providerMetadata":{"positai":{"timestamp":1735689600000,"thinkingEffort":"high"}}}}}` + "\n"
+
+	tests := []struct {
+		name string
+		lm   string
+		want []string // effort of each assistant message, in order
+	}{
+		{
+			name: "inline value",
+			lm:   user + assistant(1, `,"thinkingEffort":"medium"`),
+			want: []string{"medium"},
+		},
+		{
+			name: "stored verbatim without normalization",
+			lm: user +
+				assistant(1, `,"thinkingEffort":"off"`) +
+				assistant(2, `,"thinkingEffort":"xhigh"`) +
+				assistant(3, `,"thinkingEffort":"adaptive"`),
+			want: []string{"off", "xhigh", "adaptive"},
+		},
+		{
+			name: "mid-session change",
+			lm: user +
+				assistant(1, `,"thinkingEffort":"low"`) +
+				assistant(2, `,"thinkingEffort":"max"`) +
+				assistant(3, `,"thinkingEffort":"low"`),
+			want: []string{"low", "max", "low"},
+		},
+		{
+			name: "absent field stays empty",
+			lm:   user + assistant(1, ""),
+			want: []string{""},
+		},
+		{
+			name: "no carry over from earlier message",
+			lm: user +
+				assistant(1, `,"thinkingEffort":"high"`) +
+				assistant(2, ""),
+			want: []string{"high", ""},
+		},
+		{
+			name: "non-string value ignored",
+			lm: user +
+				assistant(1, `,"thinkingEffort":null`) +
+				assistant(2, `,"thinkingEffort":3`),
+			want: []string{"", ""},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			convDir := filepath.Join(root, "ws1", convID)
+			writeSourceFile(t, filepath.Join(convDir, "conversation.json"),
+				fmt.Sprintf(`{
+				"schemaVersion": "3",
+				"root": {"id": %q, "timestamp": 1735689600000,
+					"metadata": {"kind": "main"}},
+				"messages": [
+					{"id": "n1", "parentId": %q, "isActive": true,
+						"lmMessageIds": [0,1,2,3], "timestamp": 1735689600000}
+				],
+				"files": []
+			}`, convID, convID))
+			writeSourceFile(t, filepath.Join(convDir, "lm-messages.jsonl"), tt.lm)
+
+			provider, ok := NewProvider(AgentPositAssistant, ProviderConfig{
+				Roots: []string{root},
+			})
+			require.True(t, ok)
+			discovered, err := provider.Discover(t.Context())
+			require.NoError(t, err)
+			require.Len(t, discovered, 1)
+			outcome, err := provider.Parse(t.Context(), ParseRequest{
+				Source: discovered[0],
+			})
+			require.NoError(t, err)
+			require.Len(t, outcome.Results, 1)
+
+			var got []string
+			for _, m := range outcome.Results[0].Result.Messages {
+				if m.Role == RoleAssistant {
+					got = append(got, m.ReasoningEffort)
+					continue
+				}
+				assert.Empty(t, m.ReasoningEffort,
+					"only assistant messages carry effort")
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }

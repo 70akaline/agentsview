@@ -1,27 +1,14 @@
 import { describe, it, expect } from "vite-plus/test";
-import { isSystemMessage, normalizeMessagePreview, previewMessage } from "./messages.js";
-import type { Message } from "../api/types.js";
-
-function msg(overrides: Partial<Message>): Message {
-  return {
-    id: 1,
-    session_id: "s1",
-    ordinal: 0,
-    role: "user",
-    content: "hello",
-    timestamp: "2025-01-01T00:00:00Z",
-    has_thinking: false,
-    thinking_text: "",
-    has_tool_use: false,
-    content_length: 5,
-    model: "",
-    token_usage: null,
-    context_tokens: 0,
-    output_tokens: 0,
-    is_system: false,
-    ...overrides,
-  };
-}
+import type { DbMessage as Message } from "../api/generated/index.js";
+import {
+  isPromptMessage,
+  isSkillInvocationMessage,
+  isSystemBoundaryMessage,
+  isSystemMessage,
+  normalizeMessagePreview,
+  previewMessage,
+} from "./messages.js";
+import { msg } from "./test-messages.js";
 
 describe("isSystemMessage", () => {
   it("returns true when is_system flag is set", () => {
@@ -101,6 +88,13 @@ describe("isSystemMessage", () => {
     },
   );
 
+  it("keeps attributed reminder classification unchanged", () => {
+    // Preview stripping widened the tag match; classification did not.
+    expect(
+      isSystemMessage(msg({ content: '<system-reminder data-role="x">c</system-reminder>' })),
+    ).toBe(false);
+  });
+
   it("hides system reminders without making them visible cards", () => {
     expect(isSystemMessage(msg({ is_system: true, source_subtype: "system_reminder" }))).toBe(true);
   });
@@ -113,12 +107,16 @@ describe("isSystemMessage", () => {
     expect(isSystemMessage(msg({ content }))).toBe(false);
   });
 
-  it.each(["continuation", "resume", "interrupted", "task_notification", "stop_hook"])(
-    "keeps promoted subtype %s visible even with is_system=true",
-    (subtype) => {
-      expect(isSystemMessage(msg({ is_system: true, source_subtype: subtype }))).toBe(false);
-    },
-  );
+  it.each([
+    "continuation",
+    "resume",
+    "interrupted",
+    "task_notification",
+    "stop_hook",
+    "peer_message",
+  ])("keeps promoted subtype %s visible even with is_system=true", (subtype) => {
+    expect(isSystemMessage(msg({ is_system: true, source_subtype: subtype }))).toBe(false);
+  });
 
   it("hides unknown source_subtype when is_system is true", () => {
     expect(isSystemMessage(msg({ is_system: true, source_subtype: "future_subtype" }))).toBe(true);
@@ -205,15 +203,137 @@ describe("previewMessage", () => {
     ).toEqual({ text: "!echo hi\nhi", isShell: true });
   });
 
-  it("normalizeMessagePreview returns previewMessage(text).text", () => {
-    const cases = [
-      "<bash-input>ls</bash-input>",
-      "<bash-stdout>ok</bash-stdout>",
-      "plain text",
-      "",
-    ];
-    for (const c of cases) {
-      expect(normalizeMessagePreview(c)).toBe(previewMessage(c).text);
-    }
+  it("drops a leading attributed system-reminder envelope", () => {
+    expect(
+      previewMessage(
+        '<system-reminder data-role="user-context">\n<user_info>\nOS Version: darwin\n</user_info>\n</system-reminder>\nrefactor the auth guard',
+      ),
+    ).toEqual({ text: "refactor the auth guard", isShell: false });
+  });
+
+  it("drops a leading bare system-reminder envelope", () => {
+    expect(previewMessage("<system-reminder>ctx</system-reminder>actual question")).toEqual({
+      text: "actual question",
+      isShell: false,
+    });
+  });
+
+  it("drops repeated leading envelopes in either form", () => {
+    expect(
+      previewMessage(
+        '<system-reminder>a</system-reminder>\n<system-reminder data-role="user-context">b</system-reminder>\nthe prompt',
+      ),
+    ).toEqual({ text: "the prompt", isShell: false });
+  });
+
+  it("preserves an unclosed attributed envelope verbatim", () => {
+    // Truncated first_message shape: no close tag survived, so
+    // there is no remainder to promote and the label must not blank.
+    const raw = '<system-reminder data-role="user-context"> <user_info> OS Version: darwin...';
+    expect(previewMessage(raw)).toEqual({ text: raw, isShell: false });
+  });
+
+  it("preserves an envelope-only message verbatim", () => {
+    const raw = '<system-reminder data-role="user-context">ctx</system-reminder>';
+    expect(previewMessage(raw)).toEqual({ text: raw, isShell: false });
+  });
+
+  it("does not match a prefix-adjacent tag name", () => {
+    const raw = "<system-reminderish>hello</system-reminderish>";
+    expect(previewMessage(raw)).toEqual({ text: raw, isShell: false });
+  });
+
+  it("leaves other leading markup untouched", () => {
+    const raw = "<user_instructions> do the thing";
+    expect(previewMessage(raw)).toEqual({ text: raw, isShell: false });
+  });
+
+  it("preserves leading whitespace on ordinary prose", () => {
+    expect(previewMessage("  hello")).toEqual({ text: "  hello", isShell: false });
+  });
+
+  it("still flags a shell shortcut that follows an envelope", () => {
+    expect(
+      previewMessage(
+        '<system-reminder data-role="user-context">ctx</system-reminder>\n<bash-input>ls -la</bash-input>',
+      ),
+    ).toEqual({ text: "!ls -la", isShell: true });
+  });
+
+  it("preserves the original preview when stripped shell output is empty", () => {
+    const raw =
+      '<system-reminder data-role="user-context">ctx</system-reminder><bash-stdout></bash-stdout>';
+    expect(previewMessage(raw)).toEqual({
+      text: '<system-reminder data-role="user-context">ctx</system-reminder>',
+      isShell: true,
+    });
+  });
+
+  it("preserves the original preview when stripped shell output is whitespace", () => {
+    const raw = "<system-reminder>ctx</system-reminder><bash-stderr>   </bash-stderr>";
+    expect(previewMessage(raw)).toEqual({
+      text: "<system-reminder>ctx</system-reminder>",
+      isShell: true,
+    });
+  });
+});
+
+describe("skill invocation rows", () => {
+  const skillRow = msg({
+    role: "user",
+    content: "[Skill: review]\nReferences are relative to /skills/review.\n[/Skill]",
+    is_system: true,
+    source_type: "system",
+    source_subtype: "skill_invocation",
+  });
+
+  it("is visible, not a boundary card, and not a prompt", () => {
+    expect(isSkillInvocationMessage(skillRow)).toBe(true);
+    expect(isSystemMessage(skillRow)).toBe(false);
+    expect(isSystemBoundaryMessage(skillRow)).toBe(false);
+    expect(isPromptMessage(skillRow)).toBe(false);
+  });
+
+  it("does not match the subtype on a message that is not system-flagged", () => {
+    const typed = msg({ content: "typed", source_subtype: "skill_invocation" });
+    expect(isSkillInvocationMessage(typed)).toBe(false);
+  });
+
+  it("still hides an unknown system subtype", () => {
+    const unknown = msg({ is_system: true, source_subtype: "mystery_subtype" });
+    expect(isSystemMessage(unknown)).toBe(true);
+    expect(isSkillInvocationMessage(unknown)).toBe(false);
+  });
+});
+
+describe("isPromptMessage", () => {
+  it("keeps typed prompts, including empty ones and shell commands", () => {
+    expect(isPromptMessage(msg({ content: "fix the bug" }))).toBe(true);
+    expect(isPromptMessage(msg({ content: "" }))).toBe(true);
+    expect(isPromptMessage(msg({ content: "<bash-input>ls</bash-input>" }))).toBe(true);
+    expect(
+      isPromptMessage(msg({ content: "<bash-input>ls</bash-input><bash-stdout>a</bash-stdout>" })),
+    ).toBe(true);
+  });
+
+  it.each([
+    ["an assistant reply", { role: "assistant" }],
+    ["a system-flagged row", { is_system: true }],
+    ["a continuation card", { is_system: true, source_subtype: "continuation" }],
+    ["a compaction boundary", { is_compact_boundary: true }],
+    ["stored tool output", { source_subtype: "tool_result" }],
+    ["injected command output", { content: "<local-command-stdout>ok</local-command-stdout>" }],
+    ["a reminder-only row", { content: "<system-reminder>ctx</system-reminder>" }],
+    ["shell output", { content: "<bash-stdout>hello</bash-stdout>" }],
+    [
+      "shell output that prints a closing tag",
+      { content: "<bash-stdout>a </bash-stdout> b</bash-stdout>" },
+    ],
+    [
+      "shell output after a reminder",
+      { content: "<system-reminder>ctx</system-reminder>\n<bash-stdout>ok</bash-stdout>" },
+    ],
+  ] satisfies [string, Partial<Message>][])("drops %s", (_name, extra) => {
+    expect(isPromptMessage(msg(extra))).toBe(false);
   });
 });

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/v2"
 	"fmt"
 	"io"
@@ -55,7 +56,7 @@ func newAiderProviderFactory(def AgentDef) ProviderFactory {
 				WithWatchRoots(aiderWatchRoots),
 				WithChangedPathClassifier(aiderClassifyPath),
 				WithMemberLookup(
-					func(root, rawID string) (multiSessionMatch, bool) {
+					func(_ context.Context, root, rawID string) (multiSessionMatch, bool) {
 						return aiderFindMember(root, rawID, identity)
 					},
 				),
@@ -313,7 +314,7 @@ func streamAndCacheAiderRuns(
 	}
 	encoded, err := json.Marshal(SourceFingerprint{
 		Size: info.Size(), MTimeNS: info.ModTime().UnixNano(),
-		Hash: fmt.Sprintf("%x", hasher.Sum(nil)),
+		Hash: hex.EncodeToString(hasher.Sum(nil)),
 	})
 	if err != nil {
 		return err
@@ -588,7 +589,7 @@ func aiderRawIDAtWithID(historyPath, idPath string, idx int) (string, bool) {
 	), true
 }
 
-func aiderFingerprintSource(src multiSessionSource) (SourceFingerprint, error) {
+func aiderFingerprintSource(ctx context.Context, src multiSessionSource) (SourceFingerprint, error) {
 	info, err := os.Stat(src.Container)
 	if err != nil {
 		return SourceFingerprint{}, fmt.Errorf("stat %s: %w", src.Container, err)
@@ -598,7 +599,7 @@ func aiderFingerprintSource(src multiSessionSource) (SourceFingerprint, error) {
 			"stat %s: source is a directory", src.Container,
 		)
 	}
-	hash, err := hashJSONLSourceFile(src.Container)
+	hash, err := hashJSONLSourceFileContext(ctx, src.Container)
 	if err != nil {
 		return SourceFingerprint{}, err
 	}
@@ -623,7 +624,7 @@ func aiderFingerprintSourceContext(
 		return SourceFingerprint{}, err
 	}
 	if !found {
-		return aiderFingerprintSource(src)
+		return aiderFingerprintSource(ctx, src)
 	}
 	var fingerprint SourceFingerprint
 	if err := json.Unmarshal([]byte(encoded), &fingerprint); err != nil {

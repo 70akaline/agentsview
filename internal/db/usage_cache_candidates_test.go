@@ -3,9 +3,8 @@
 package db
 
 import (
-	"context"
 	"encoding/json"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 
@@ -21,7 +20,7 @@ func TestCaptureUsageQueryBoundedCandidatesAndMetadata(t *testing.T) {
 	}
 
 	snapshot, err := database.captureUsageQuery(
-		context.Background(), filter, usageQueryKindToken,
+		t.Context(), filter, usageQueryKindToken,
 	)
 	require.NoError(t, err)
 	require.NoError(t, snapshot.Close())
@@ -46,7 +45,7 @@ func TestCaptureUsageQueryBoundedCandidatesAndMetadata(t *testing.T) {
 		Agent: "claude", GitBranch: "main",
 		CreatedAt:   "2026-08-01T00:00:00.000Z",
 		StartedAt:   "2026-08-01T00:00:00Z",
-		DisplayName: "Inside", StartedAtMillis: new(int64(1785542400000)),
+		DisplayName: "Inside", SessionName: "Inside", StartedAtMillis: new(int64(1785542400000)),
 		StartedAtNanos:   new(int64(0)),
 		UserMessageCount: 2, PassesFilter: true,
 	}, byID["inside-message"])
@@ -63,13 +62,12 @@ func TestCaptureUsageQueryBoundedCandidatesAndMetadata(t *testing.T) {
 		assert.NotEmpty(t, version.SyncMarker)
 		assert.NotEmpty(t, version.TranscriptRevision)
 	}
-	assert.Equal(t,
-		"false|0|7:session|7:model-x|0:|1|2|0|0|0|false|0|0:|0:|20:2026-08-10T12:00:00Z|2:e1;",
+	assert.Equal(t, "false|0|7:session|7:model-x|0:|1|2|0|0|0|false|0|0:|0:|20:2026-08-10T12:00:00Z|2:e1;",
 		versionByID["event"].UsageEventFingerprint)
 	assert.Empty(t, versionByID["inside-message"].UsageEventFingerprint)
 
 	// The returned value owns no live archive transaction.
-	require.NoError(t, database.RenameSession("inside-message", new("renamed")))
+	require.NoError(t, database.RenameSession(t.Context(), "inside-message", new("renamed")))
 }
 
 func TestCaptureUsageQueryRelaxedAndAllHistoryCandidates(t *testing.T) {
@@ -79,7 +77,7 @@ func TestCaptureUsageQueryRelaxedAndAllHistoryCandidates(t *testing.T) {
 	}
 
 	relaxed, err := database.captureUsageQuery(
-		context.Background(), filter, usageQueryKindActivity,
+		t.Context(), filter, usageQueryKindActivity,
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []string{
@@ -88,7 +86,7 @@ func TestCaptureUsageQueryRelaxedAndAllHistoryCandidates(t *testing.T) {
 	}, usageQuerySessionIDs(relaxed.Sessions))
 
 	allHistory, err := database.captureUsageQuery(
-		context.Background(), UsageFilter{}, usageQueryKindToken,
+		t.Context(), UsageFilter{}, usageQueryKindToken,
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []string{
@@ -103,17 +101,53 @@ func TestUsageCandidateDiscoveryQueryPlans(t *testing.T) {
 	bounds := usageBoundsForFilter(UsageFilter{
 		From: "2026-08-10", To: "2026-08-10", Timezone: "UTC",
 	})
+	type rangeSearch struct {
+		alias, index, bounds string
+		covering             bool
+	}
 
-	tokenSQL, tokenArgs := usageCandidateDiscoverySQL(bounds, usageQueryKindToken)
-	tokenPlan := explainUsageCandidatePlan(t, database, tokenSQL, tokenArgs)
-	assert.Contains(t, tokenPlan, "idx_messages_usage_timestamp")
-
-	activitySQL, activityArgs := usageCandidateDiscoverySQL(
-		bounds, usageQueryKindActivity,
-	)
-	activityPlan := explainUsageCandidatePlan(t, database, activitySQL, activityArgs)
-	assert.Contains(t, activityPlan,
-		"SEARCH m USING COVERING INDEX idx_messages_activity_timestamp (timestamp>")
+	for _, tc := range []struct {
+		name     string
+		kind     usageQueryKind
+		searches []rangeSearch
+	}{
+		{"token", usageQueryKindToken, []rangeSearch{
+			{"m", "idx_messages_usage_timestamp", "(timestamp>? AND timestamp<?)", false},
+			{"ue", "idx_usage_events_occurred_us", "(occurred_at_us>? AND occurred_at_us<?)", false},
+			{"ue", "idx_usage_events_occurred_unparsed", "(occurred_at>? AND occurred_at<?)", false},
+		}},
+		{"activity", usageQueryKindActivity, []rangeSearch{
+			{"m", "idx_messages_activity_timestamp", "(timestamp>? AND timestamp<?)", true},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query, args := usageCandidateDiscoverySQL(bounds, tc.kind)
+			plan := explainUsageCandidatePlan(t, database, query, args)
+			for _, search := range tc.searches {
+				rangeIndex := slices.IndexFunc(plan, func(row usageCandidatePlanRow) bool {
+					return strings.HasPrefix(row.detail, "SEARCH "+search.alias+" ") &&
+						strings.Contains(row.detail, search.index) && strings.Contains(row.detail, search.bounds)
+				})
+				require.GreaterOrEqual(t, rangeIndex, 0, "missing bounded index seek %q: %+v", search.index, plan)
+				if search.covering {
+					assert.Contains(t, plan[rangeIndex].detail, "USING COVERING INDEX")
+				}
+				rangeParent := slices.IndexFunc(plan, func(row usageCandidatePlanRow) bool {
+					return row.id == plan[rangeIndex].parent
+				})
+				require.GreaterOrEqual(t, rangeParent, 0, "missing range subtree: %+v", plan)
+				distinctIndex := slices.IndexFunc(plan, func(row usageCandidatePlanRow) bool {
+					return row.parent == plan[rangeParent].id && row.detail == "USE TEMP B-TREE FOR DISTINCT"
+				})
+				assert.GreaterOrEqual(t, distinctIndex, 0, "range rows must be deduplicated within the subtree: %+v", plan)
+				sessionIndex := slices.IndexFunc(plan, func(row usageCandidatePlanRow) bool {
+					return row.parent == plan[rangeParent].parent &&
+						strings.HasPrefix(row.detail, "SEARCH s ") && strings.Contains(row.detail, "(id=?)")
+				})
+				require.GreaterOrEqual(t, sessionIndex, 0, "sessions must be reached by id outside the range subtree: %+v", plan)
+			}
+		})
+	}
 }
 
 func TestUsageCandidateDiscoveryCoversOppositeDateLineOffsets(t *testing.T) {
@@ -122,12 +156,12 @@ func TestUsageCandidateDiscoveryCoversOppositeDateLineOffsets(t *testing.T) {
 	insertSession(t, database, "date-line", "project", func(session *Session) {
 		session.StartedAt = &started
 	})
-	require.NoError(t, database.InsertMessages([]Message{{
+	require.NoError(t, database.InsertMessages(t.Context(), []Message{{
 		SessionID: "date-line", Ordinal: 0, Role: "assistant",
 		Timestamp: started, Model: "model",
 		TokenUsage: json.RawMessage(`{"input_tokens":1}`),
 	}}))
-	snapshot, err := database.captureUsageQuery(context.Background(), UsageFilter{
+	snapshot, err := database.captureUsageQuery(t.Context(), UsageFilter{
 		From: "2026-08-10", To: "2026-08-10", Timezone: "Pacific/Kiritimati",
 	}, usageQueryKindToken)
 	require.NoError(t, err)
@@ -136,6 +170,7 @@ func TestUsageCandidateDiscoveryCoversOppositeDateLineOffsets(t *testing.T) {
 
 func usageCandidateFixture(t *testing.T) *DB {
 	t.Helper()
+
 	database := testDB(t)
 	seedSession := func(
 		id, project, started string, userMessages int, name string,
@@ -149,7 +184,7 @@ func usageCandidateFixture(t *testing.T) *DB {
 			session.UserMessageCount = userMessages
 			session.SessionName = &name
 		})
-		_, err := database.getWriter().Exec(
+		_, err := database.getWriter().Exec(t.Context(),
 			`UPDATE sessions SET created_at = '2026-08-01T00:00:00.000Z' WHERE id = ?`, id)
 		require.NoError(t, err)
 	}
@@ -167,7 +202,7 @@ func usageCandidateFixture(t *testing.T) *DB {
 	seedSession("blank-message", "keep", "2026-08-10T09:00:00Z", 2, "Blank")
 	insertMessages(t, database, tokenMessage("blank-message", "", "model-x"))
 	seedSession("event", "keep", "2026-08-01T00:00:00Z", 2, "Event")
-	require.NoError(t, database.ReplaceSessionUsageEvents("event", []UsageEvent{{
+	require.NoError(t, database.ReplaceSessionUsageEvents(t.Context(), "event", []UsageEvent{{
 		Source: "session", Model: "model-x", InputTokens: 1, OutputTokens: 2,
 		OccurredAt: "2026-08-10T12:00:00Z", DedupKey: "e1",
 	}}))
@@ -194,11 +229,11 @@ func usageCandidateFixture(t *testing.T) *DB {
 	seedSession("deleted", "keep", "2026-08-10T06:00:00Z", 2, "Deleted")
 	insertMessages(t, database,
 		tokenMessage("deleted", "2026-08-10T06:00:00Z", "model-x"))
-	_, err := database.getWriter().Exec(
+	_, err := database.getWriter().Exec(t.Context(),
 		`UPDATE sessions SET deleted_at = '2026-08-10T14:00:00Z' WHERE id = 'deleted'`)
 	require.NoError(t, err)
 
-	require.NoError(t, database.InsertCursorUsageEvents([]CursorUsageEvent{{
+	require.NoError(t, database.InsertCursorUsageEvents(t.Context(), []CursorUsageEvent{{
 		OccurredAt: "2026-08-10T15:00:00Z", Model: "cursor-model", DedupKey: "cursor-1",
 	}}))
 	return database
@@ -212,29 +247,26 @@ func usageQuerySessionIDs(sessions []usageQuerySession) []string {
 	return ids
 }
 
-func usageSourceVersionIDs(versions []usageSourceVersion) []string {
-	ids := make([]string, len(versions))
-	for i, version := range versions {
-		ids[i] = version.SessionID
-	}
-	return ids
+type usageCandidatePlanRow struct {
+	id, parent int
+	detail     string
 }
 
 func explainUsageCandidatePlan(
 	t *testing.T, database *DB, query string, args []any,
-) string {
+) []usageCandidatePlanRow {
 	t.Helper()
-	rows, err := database.getReader().Query("EXPLAIN QUERY PLAN "+query, args...)
+
+	rows, err := database.getReader().Query(t.Context(), "EXPLAIN QUERY PLAN "+query, args...)
 	require.NoError(t, err)
 	defer rows.Close()
-	var details []string
+	var plan []usageCandidatePlanRow
 	for rows.Next() {
-		var id, parent, unused int
-		var detail string
-		require.NoError(t, rows.Scan(&id, &parent, &unused, &detail))
-		details = append(details, detail)
+		var row usageCandidatePlanRow
+		var unused int
+		require.NoError(t, rows.Scan(&row.id, &row.parent, &unused, &row.detail))
+		plan = append(plan, row)
 	}
 	require.NoError(t, rows.Err())
-	sort.Strings(details)
-	return strings.Join(details, "\n")
+	return plan
 }

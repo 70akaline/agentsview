@@ -3,7 +3,6 @@
 package postgres
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -11,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.kenn.io/agentsview/internal/db"
+	"go.kenn.io/agentsview/internal/storage"
 )
 
 // TestStoreGetAnalyticsSignals exercises the PG implementation
@@ -19,20 +19,19 @@ import (
 // confirm the aggregated response matches what the SQLite
 // implementation would have produced over the same data.
 func TestStoreGetAnalyticsSignals(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	local := testDB(t)
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"signals-test-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating sync")
 	defer ps.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	require.NoError(t, ps.EnsureSchema(ctx), "ensure schema")
 
 	score := 90
@@ -52,9 +51,9 @@ func TestStoreGetAnalyticsSignals(t *testing.T) {
 			StartedAt:    &started,
 			MessageCount: 4,
 		}
-		require.NoError(t, local.UpsertSession(sess),
+		require.NoError(t, local.UpsertSession(t.Context(), sess),
 			"upsert %s", id)
-		require.NoError(t, local.UpdateSessionSignals(
+		require.NoError(t, local.UpdateSessionSignals(t.Context(),
 			id,
 			db.SessionSignalUpdate{
 				Outcome:                "completed",
@@ -75,7 +74,7 @@ func TestStoreGetAnalyticsSignals(t *testing.T) {
 	_, err = ps.Push(ctx, false, nil)
 	require.NoError(t, err, "push")
 
-	store, err := NewStore(pgURL, "agentsview", true)
+	store, err := NewStore(t.Context(), pgURL, "agentsview", true)
 	require.NoError(t, err, "NewStore")
 	defer store.Close()
 
@@ -105,25 +104,24 @@ func TestStoreGetAnalyticsSignals(t *testing.T) {
 func TestStoreGetAnalyticsSignalSessionsModelFilterUsesMatchingMessages(
 	t *testing.T,
 ) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	local := testDB(t)
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"signals-model-filter-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "creating sync")
 	defer ps.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	require.NoError(t, ps.EnsureSchema(ctx), "ensure schema")
 
 	started := "2024-06-01T09:00:00Z"
 	first := "tool evidence"
-	require.NoError(t, local.UpsertSession(db.Session{
+	require.NoError(t, local.UpsertSession(t.Context(), db.Session{
 		ID:           "signal-mixed",
 		Project:      "proj",
 		Machine:      "local",
@@ -132,7 +130,7 @@ func TestStoreGetAnalyticsSignalSessionsModelFilterUsesMatchingMessages(
 		StartedAt:    &started,
 		MessageCount: 2,
 	}), "upsert session")
-	require.NoError(t, local.InsertMessages([]db.Message{
+	require.NoError(t, local.InsertMessages(t.Context(), []db.Message{
 		{
 			SessionID: "signal-mixed", Ordinal: 0, Role: "assistant",
 			Content: "claude tool evidence", ContentLength: 20,
@@ -148,7 +146,7 @@ func TestStoreGetAnalyticsSignalSessionsModelFilterUsesMatchingMessages(
 			HasToolUse: true,
 		},
 	}), "insert messages")
-	require.NoError(t, local.UpdateSessionSignals(
+	require.NoError(t, local.UpdateSessionSignals(t.Context(),
 		"signal-mixed",
 		db.SessionSignalUpdate{ToolFailureSignalCount: 1},
 	), "update session signals")
@@ -156,7 +154,7 @@ func TestStoreGetAnalyticsSignalSessionsModelFilterUsesMatchingMessages(
 	_, err = ps.Push(ctx, false, nil)
 	require.NoError(t, err, "push")
 
-	store, err := NewStore(pgURL, "agentsview", true)
+	store, err := NewStore(t.Context(), pgURL, "agentsview", true)
 	require.NoError(t, err, "NewStore")
 	defer store.Close()
 

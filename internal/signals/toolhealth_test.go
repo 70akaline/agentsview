@@ -1,9 +1,11 @@
 package signals
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestComputeToolHealth_NoCalls(t *testing.T) {
@@ -301,6 +303,28 @@ func TestRetryCount(t *testing.T) {
 			},
 			5, // 2 + 3
 		},
+		{
+			// archive_content = "transcripts" drops tool inputs, so stored
+			// rows cannot show that calls with the same name repeated input.
+			"missing inputs are not retries",
+			[]ToolCallRow{
+				{ToolName: "Bash"},
+				{ToolName: "Bash"},
+				{ToolName: "Bash"},
+				{ToolName: "Bash"},
+			},
+			0,
+		},
+		{
+			"missing input breaks streak",
+			[]ToolCallRow{
+				{ToolName: "Bash", InputJSON: `{"cmd":"ls"}`},
+				{ToolName: "Bash", InputJSON: `{"cmd":"ls"}`},
+				{ToolName: "Bash"},
+				{ToolName: "Bash", InputJSON: `{"cmd":"ls"}`},
+			},
+			0,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -487,31 +511,32 @@ func TestEditChurn(t *testing.T) {
 	}
 }
 
-func TestExtractFilePath(t *testing.T) {
-	tests := []struct {
-		name  string
-		input string
-		want  string
+func TestEditChurnPathFormats(t *testing.T) {
+	for _, tt := range []struct {
+		name, input, path string
 	}{
-		{
-			"normal json",
-			`{"file_path":"foo/bar.go","old":"x"}`,
-			"foo/bar.go",
-		},
-		{
-			"no file_path",
-			`{"command":"ls"}`,
-			"",
-		},
-		{
-			"empty path",
-			`{"file_path":""}`,
-			"",
-		},
-	}
-	for _, tt := range tests {
+		{"file_path", `{"file_path": "src/main.go"}`, ""},
+		{"path", `{"path":"src/main.go"}`, ""},
+		{"filePath", `{"filePath":"src/main.go"}`, ""},
+		{"file", `{"file":"src/main.go"}`, ""},
+		{"normalized patch path", "*** Begin Patch\n*** Update File: src/main.go\n*** End Patch", "src/main.go"},
+		{"normalized path takes priority", `{"file_path":"different.go"}`, "src/main.go"},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, extractFilePath(tt.input))
+			calls := []ToolCallRow{
+				{Category: "Edit", MessageOrdinal: 0, InputJSON: tt.input, FilePath: tt.path},
+				{Category: "Write", MessageOrdinal: 1, InputJSON: `{"path":"src/main.go"}`},
+				{Category: "Edit", MessageOrdinal: 2, InputJSON: tt.input, FilePath: tt.path},
+			}
+			assert.Equal(t, []EditChurn{{
+				FilePath: "src/main.go", Count: 3,
+				First: CallPos{MessageOrdinal: 0}, Last: CallPos{MessageOrdinal: 2},
+			}}, EditChurnFiles(calls))
+			assert.Equal(t, 1, ComputeToolHealth(calls).EditChurnCount)
+			state := SeedIncrementalState(calls[:2], nil, "", "", nil, nil, 0, 0, 0)
+			_, got, ok := state.FoldToolHealth(calls[2:], nil, ToolHealthRow{})
+			require.True(t, ok)
+			assert.Equal(t, 1, got.EditChurnCount)
 		})
 	}
 }
@@ -570,4 +595,61 @@ func TestComputeToolHealth_Combined(t *testing.T) {
 	assert.Equal(t, 2, got.RetryCount)
 	assert.Equal(t, 1, got.EditChurnCount)
 	assert.Equal(t, 3, got.ConsecutiveFailureMax)
+}
+
+func TestProviderFailureStatuses_FullAndIncremental(t *testing.T) {
+	calls := []ToolCallRow{
+		{MessageOrdinal: 0, ToolName: "Read", Category: "Read", EventStatus: "completed"},
+		{MessageOrdinal: 1, ToolName: "Read", Category: "Read", EventStatus: "error"},
+		{MessageOrdinal: 2, ToolName: "Read", Category: "Read", EventStatus: "denied"},
+	}
+	full := ComputeToolHealth(calls)
+	assert.Equal(t, 2, full.FailureSignalCount)
+	assert.Equal(t, 2, full.ConsecutiveFailureMax)
+	state := SeedIncrementalState(calls[:1], nil, "", "", nil, nil, 0, 0, 0)
+	_, got, ok := state.FoldToolHealth(calls[1:], nil, ToolHealthRow{})
+	require.True(t, ok)
+	assert.Equal(t, 2, got.FailureCount)
+	assert.Equal(t, 2, got.ConsecutiveFailureMax)
+	assert.Equal(t, 2, got.FinalFailureStreak)
+}
+
+func TestIsUnknownResultContent_ImageOnlyAndFastReject(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{"plain text", "build succeeded in 1.2s", false},
+		{"plain text with embedded image marker", "header\n[image]\nfooter", false},
+		{"image markers only", "  [image]\n[image]  ", true},
+		{"binary placeholder", "[binary content]", true},
+		{"single image object", `{"type":"image","source":{"type":"base64"}}`, true},
+		{"single agentsview_image object", `{"type":"agentsview_image","text":"![Image: png](asset://abc.png)"}`, true},
+		{"image array with blank text", `[{"type":"input_image"},{"type":"text","text":"   "}]`, true},
+		{"image array with readable text", `[{"type":"input_image"},{"type":"text","text":"caption"}]`, false},
+		{"empty array", `[]`, false},
+		{"non-image object", `{"status":"ok"}`, false},
+		{"trailing tokens after image object", `{"type":"image"} trailing`, false},
+		{"trailing tokens after image array", `[{"type":"image"}] trailing`, false},
+		{"unclosed bracket text", `[INFO] server listening on :8080`, false},
+		{"offloaded image markdown", `![Image: image/png, 10 bytes](asset://deadbeef.png)`, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, IsUnknownResultContent(tc.content))
+		})
+	}
+
+	largePlain := strings.Repeat("build output line /src/pkg/file.go:42\n", 26000)
+	plainAllocs := testing.AllocsPerRun(5, func() {
+		require.False(t, IsUnknownResultContent(largePlain))
+	})
+	assert.Zero(t, plainAllocs, "plain non-JSON tool output must not allocate in IsUnknownResultContent")
+
+	largeWithMarker := "prefix " + strings.Repeat("log line [image] detail\n", 10000)
+	markerAllocs := testing.AllocsPerRun(5, func() {
+		require.False(t, IsUnknownResultContent(largeWithMarker))
+	})
+	assert.Zero(t, markerAllocs, "plain output containing [image] must not allocate in IsUnknownResultContent")
 }

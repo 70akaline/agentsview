@@ -8,10 +8,13 @@ import (
 
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/timeutil"
+
+	"github.com/danielgtaylor/huma/v2"
 )
 
 func (s *Server) registerAnalyticsRoutes() {
-	group := newRouteGroup(s.api, "/api/v1/analytics", "Analytics")
+	group := huma.NewGroup(s.api, "/api/v1/analytics")
+	configureRouteGroup(group, "Analytics")
 
 	s.get(group, "/summary", "Get analytics summary", s.humaAnalyticsSummary)
 	s.get(group, "/activity", "Get analytics activity", s.humaAnalyticsActivity)
@@ -37,7 +40,7 @@ type AnalyticsFilterInput struct {
 	From             string           `query:"from" format:"date" doc:"Range start date"`
 	To               string           `query:"to" format:"date" doc:"Range end date"`
 	Timezone         string           `query:"timezone" doc:"IANA timezone name"`
-	Machine          string           `query:"machine" doc:"Filter by machine"`
+	Machine          string           `query:"machine" doc:"Exact machine ID or alias, comma-separated IDs or aliases, or a unique whole display label (case-sensitive). Blank means all machines; unknown or ambiguous values return HTTP 400."`
 	Project          string           `query:"project" doc:"Filter by project"`
 	GitBranch        string           `query:"git_branch" doc:"Filter by git branch; opaque (project, branch) tokens from the /branches endpoint"`
 	Agent            string           `query:"agent" doc:"Filter by agent"`
@@ -50,6 +53,16 @@ type AnalyticsFilterInput struct {
 	IncludeOneShot   bool             `query:"include_one_shot" doc:"Include one-shot sessions"`
 	IncludeAutomated bool             `query:"include_automated" doc:"Include automated sessions"`
 	Termination      string           `query:"termination" doc:"Filter by termination reason"`
+}
+
+type analyticsSummaryInput struct {
+	AnalyticsFilterInput
+	GroupModels bool `query:"group_models" doc:"Include model aliases for display grouping"`
+}
+
+type analyticsSummaryResponse struct {
+	db.AnalyticsSummary
+	ModelAliases map[string]string `json:"model_aliases,omitempty"`
 }
 
 type analyticsActivityInput struct {
@@ -73,12 +86,15 @@ type analyticsTopSessionsInput struct {
 }
 
 type analyticsSignalSessionsInput struct {
+	ToolCategory string `query:"tool_category" doc:"Tool category for a tool rate"`
+	ToolName     string `query:"tool_name" doc:"Tool name for a tool rate"`
+	Offset       int    `query:"offset" minimum:"0" default:"0" doc:"Session evidence offset for a tool rate"`
 	AnalyticsFilterInput
 	Signal string `query:"signal" required:"true" doc:"Signal name"`
 	Limit  int    `query:"limit" minimum:"0" maximum:"20" default:"10" doc:"Maximum number of session examples"`
 }
 
-func analyticsFilterFromInput(in AnalyticsFilterInput) (db.AnalyticsFilter, error) {
+func (s *Server) analyticsFilterFromInput(ctx context.Context, in AnalyticsFilterInput) (db.AnalyticsFilter, error) {
 	tz := in.Timezone
 	if tz == "" {
 		tz = "UTC"
@@ -96,14 +112,18 @@ func analyticsFilterFromInput(in AnalyticsFilterInput) (db.AnalyticsFilter, erro
 	if in.ActiveSince != "" && !timeutil.IsValidTimestamp(in.ActiveSince) {
 		return db.AnalyticsFilter{}, apiError(http.StatusBadRequest, "invalid active_since: use RFC3339 timestamp")
 	}
+	machine, err := db.ResolveMachineFilter(ctx, s.db, in.Machine)
+	if err != nil {
+		return db.AnalyticsFilter{}, serverError(err)
+	}
 	return db.AnalyticsFilter{
 		From:             from,
 		To:               to,
-		Machine:          in.Machine,
+		Machine:          machine,
 		Project:          in.Project,
 		GitBranch:        in.GitBranch,
 		Agent:            in.Agent,
-		Model:            in.Model,
+		Model:            s.modelGroups.Expand(in.Model),
 		Timezone:         tz,
 		DayOfWeek:        optionalIntValue(in.DayOfWeek),
 		Hour:             optionalIntValue(in.Hour),
@@ -118,9 +138,9 @@ func analyticsFilterFromInput(in AnalyticsFilterInput) (db.AnalyticsFilter, erro
 
 func (s *Server) humaAnalyticsSummary(
 	ctx context.Context,
-	in *AnalyticsFilterInput,
-) (*jsonOutput[db.AnalyticsSummary], error) {
-	f, err := analyticsFilterFromInput(*in)
+	in *analyticsSummaryInput,
+) (*jsonOutput[analyticsSummaryResponse], error) {
+	f, err := s.analyticsFilterFromInput(ctx, in.AnalyticsFilterInput)
 	if err != nil {
 		return nil, err
 	}
@@ -128,14 +148,18 @@ func (s *Server) humaAnalyticsSummary(
 	if err != nil {
 		return nil, internalError("analytics error", err)
 	}
-	return &jsonOutput[db.AnalyticsSummary]{Body: result}, nil
+	response := analyticsSummaryResponse{AnalyticsSummary: result}
+	if in.GroupModels {
+		response.ModelAliases = s.modelGroups.Aliases()
+	}
+	return &jsonOutput[analyticsSummaryResponse]{Body: response}, nil
 }
 
 func (s *Server) humaAnalyticsActivity(
 	ctx context.Context,
 	in *analyticsActivityInput,
 ) (*jsonOutput[db.ActivityResponse], error) {
-	f, err := analyticsFilterFromInput(in.AnalyticsFilterInput)
+	f, err := s.analyticsFilterFromInput(ctx, in.AnalyticsFilterInput)
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +174,7 @@ func (s *Server) humaAnalyticsHeatmap(
 	ctx context.Context,
 	in *analyticsHeatmapInput,
 ) (*jsonOutput[db.HeatmapResponse], error) {
-	f, err := analyticsFilterFromInput(in.AnalyticsFilterInput)
+	f, err := s.analyticsFilterFromInput(ctx, in.AnalyticsFilterInput)
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +189,7 @@ func (s *Server) humaAnalyticsProjects(
 	ctx context.Context,
 	in *AnalyticsFilterInput,
 ) (*jsonOutput[db.ProjectsAnalyticsResponse], error) {
-	f, err := analyticsFilterFromInput(*in)
+	f, err := s.analyticsFilterFromInput(ctx, *in)
 	if err != nil {
 		return nil, err
 	}
@@ -180,7 +204,7 @@ func (s *Server) humaAnalyticsHourOfWeek(
 	ctx context.Context,
 	in *AnalyticsFilterInput,
 ) (*jsonOutput[db.HourOfWeekResponse], error) {
-	f, err := analyticsFilterFromInput(*in)
+	f, err := s.analyticsFilterFromInput(ctx, *in)
 	if err != nil {
 		return nil, err
 	}
@@ -195,7 +219,7 @@ func (s *Server) humaAnalyticsSessionShape(
 	ctx context.Context,
 	in *AnalyticsFilterInput,
 ) (*jsonOutput[db.SessionShapeResponse], error) {
-	f, err := analyticsFilterFromInput(*in)
+	f, err := s.analyticsFilterFromInput(ctx, *in)
 	if err != nil {
 		return nil, err
 	}
@@ -210,7 +234,7 @@ func (s *Server) humaAnalyticsVelocity(
 	ctx context.Context,
 	in *AnalyticsFilterInput,
 ) (*jsonOutput[db.VelocityResponse], error) {
-	f, err := analyticsFilterFromInput(*in)
+	f, err := s.analyticsFilterFromInput(ctx, *in)
 	if err != nil {
 		return nil, err
 	}
@@ -225,7 +249,7 @@ func (s *Server) humaAnalyticsTools(
 	ctx context.Context,
 	in *AnalyticsFilterInput,
 ) (*jsonOutput[db.ToolsAnalyticsResponse], error) {
-	f, err := analyticsFilterFromInput(*in)
+	f, err := s.analyticsFilterFromInput(ctx, *in)
 	if err != nil {
 		return nil, err
 	}
@@ -240,7 +264,7 @@ func (s *Server) humaAnalyticsSkills(
 	ctx context.Context,
 	in *analyticsSkillsInput,
 ) (*jsonOutput[db.SkillsAnalyticsResponse], error) {
-	f, err := analyticsFilterFromInput(in.AnalyticsFilterInput)
+	f, err := s.analyticsFilterFromInput(ctx, in.AnalyticsFilterInput)
 	if err != nil {
 		return nil, err
 	}
@@ -255,7 +279,7 @@ func (s *Server) humaAnalyticsTopSessions(
 	ctx context.Context,
 	in *analyticsTopSessionsInput,
 ) (*jsonOutput[db.TopSessionsResponse], error) {
-	f, err := analyticsFilterFromInput(in.AnalyticsFilterInput)
+	f, err := s.analyticsFilterFromInput(ctx, in.AnalyticsFilterInput)
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +294,7 @@ func (s *Server) humaAnalyticsSignals(
 	ctx context.Context,
 	in *AnalyticsFilterInput,
 ) (*jsonOutput[db.SignalsAnalyticsResponse], error) {
-	f, err := analyticsFilterFromInput(*in)
+	f, err := s.analyticsFilterFromInput(ctx, *in)
 	if err != nil {
 		return nil, err
 	}
@@ -285,10 +309,14 @@ func (s *Server) humaAnalyticsSignalSessions(
 	ctx context.Context,
 	in *analyticsSignalSessionsInput,
 ) (*jsonOutput[db.SignalSessionsResponse], error) {
-	f, err := analyticsFilterFromInput(in.AnalyticsFilterInput)
+	if !db.IsToolMetric(in.Signal) && (in.Offset > 0 || in.ToolName != "" || in.ToolCategory != "") {
+		return nil, apiError(http.StatusBadRequest, "offset and tool filters require a tool rate signal")
+	}
+	f, err := s.analyticsFilterFromInput(ctx, in.AnalyticsFilterInput)
 	if err != nil {
 		return nil, err
 	}
+	f.ToolName, f.ToolCategory, f.EvidenceOffset = in.ToolName, in.ToolCategory, in.Offset
 	result, err := s.db.GetAnalyticsSignalSessions(
 		ctx, f, in.Signal, in.Limit,
 	)

@@ -1,128 +1,99 @@
-import type { SyncProgress, SyncStats, Insight, GenerateInsightRequest } from "./types.js";
-import type { SessionTiming } from "./types/timing.js";
+import { type LiveAck, type LiveFrame, type LiveRequest } from "./liveHub.js";
+import { LiveBroadcast } from "./liveBroadcast.js";
+import { createParser, type EventSourceMessage } from "eventsource-parser";
+import type {
+  SyncProgress,
+  SyncSyncStats as SyncStats,
+  DbInsight as Insight,
+  GenerateInsightRequest,
+} from "./generated/index.js";
+import {
+  SyncService,
+  SessionsService,
+  InsightsService,
+  ImportService,
+  FrictionService,
+  type DbSessionTiming as SessionTiming,
+  type ImporterImportStats as ImportStats,
+} from "./generated/index.js";
 import {
   ApiError,
-  authHeaders,
+  AUTH_TOKEN_CHANGE_EVENT,
+  type ApiRequestOptions,
   getAuthToken,
-  getBase,
+  getGeneratedBase,
+  getServerUrl,
   isRemoteConnection,
-  responseErrorMessage,
 } from "./runtime.js";
+import { reportTelemetry } from "../utils/telemetry.js";
+import type { BrowserHost } from "./browserHost.js";
 
 export interface SyncHandle {
   abort: () => void;
   done: Promise<SyncStats>;
 }
 
-function streamSyncSSE(path: string, onProgress?: (p: SyncProgress) => void): SyncHandle {
-  const controller = new AbortController();
-
-  const done = (async () => {
-    const res = await fetch(
-      `${getBase()}${path}`,
-      authHeaders({
-        method: "POST",
-        signal: controller.signal,
-      }),
-    );
-
-    if (!res.ok || !res.body) {
-      throw new Error(`Sync request failed: ${res.status}`);
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    let stats: SyncStats | undefined;
-
-    for (;;) {
-      const { done: eof, value } = await reader.read();
-      if (eof) break;
-      buf += decoder.decode(value, { stream: true });
-      buf = buf.replaceAll("\r\n", "\n");
-
-      const result = processFrames(buf, onProgress);
-      if (result) {
-        stats = result;
-        reader.cancel();
+export async function consumeEvents<T>(
+  response: Response,
+  dispatch: (event: EventSourceMessage) => T | undefined,
+  missingResult: string,
+): Promise<T> {
+  if (!response.body) throw new Error(missingResult);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let result: T | undefined;
+  const parser = createParser({
+    onEvent: (event) => {
+      if (result === undefined) result = dispatch(event);
+    },
+  });
+  try {
+    while (result === undefined) {
+      const { done, value } = await reader.read();
+      if (done) {
+        // The daemon may close immediately after its terminal event.
+        parser.feed(decoder.decode() + "\n\n");
         break;
       }
-      const last = buf.lastIndexOf("\n\n");
-      if (last !== -1) buf = buf.slice(last + 2);
+      parser.feed(decoder.decode(value, { stream: true }));
     }
+    if (result === undefined) throw new Error(missingResult);
+    return result;
+  } finally {
+    await reader.cancel();
+    reader.releaseLock();
+  }
+}
 
-    // Flush any remaining multibyte bytes from decoder
-    buf += decoder.decode();
-
-    if (!stats && buf.trim()) {
-      stats = processFrame(buf, onProgress);
-    }
-
-    if (!stats) {
-      throw new Error("Sync stream ended without done event");
-    }
-
-    return stats;
-  })();
-
+function streamSyncSSE(
+  request: (signal: AbortSignal) => Promise<Response>,
+  onProgress?: (p: SyncProgress) => void,
+): SyncHandle {
+  const controller = new AbortController();
+  const done = request(controller.signal).then((response) =>
+    consumeEvents<SyncStats>(
+      response,
+      ({ event, data }) => {
+        if (event === "progress") onProgress?.(JSON.parse(data));
+        if (event === "done") return JSON.parse(data);
+        if (event === "error") {
+          // The stream already returned 200, so the failure carries only its code.
+          const failure = JSON.parse(data);
+          throw Object.assign(new Error(failure.error ?? "Sync failed"), { code: failure.code });
+        }
+      },
+      "Sync stream ended without done event",
+    ),
+  );
   return { abort: () => controller.abort(), done };
 }
 
 export function triggerSync(onProgress?: (p: SyncProgress) => void): SyncHandle {
-  return streamSyncSSE("/sync", onProgress);
+  return streamSyncSSE((signal) => SyncService.postApiV1Sync(undefined, { signal }), onProgress);
 }
 
 export function triggerResync(onProgress?: (p: SyncProgress) => void): SyncHandle {
-  return streamSyncSSE("/resync", onProgress);
-}
-
-/**
- * Parse all complete SSE frames in buf.
- * Returns the SyncStats if a "done" event was received, undefined otherwise.
- */
-function processFrames(buf: string, onProgress?: (p: SyncProgress) => void): SyncStats | undefined {
-  let idx: number;
-  let start = 0;
-  while ((idx = buf.indexOf("\n\n", start)) !== -1) {
-    const frame = buf.slice(start, idx);
-    start = idx + 2;
-    const stats = processFrame(frame, onProgress);
-    if (stats) return stats;
-  }
-  return undefined;
-}
-
-/**
- * Dispatch a single SSE frame.
- * Returns the SyncStats if it was a "done" event, undefined otherwise.
- */
-function processFrame(
-  frame: string,
-  onProgress?: (p: SyncProgress) => void,
-): SyncStats | undefined {
-  let event = "";
-  const dataLines: string[] = [];
-  for (const line of frame.split("\n")) {
-    if (line.startsWith("event: ")) {
-      event = line.slice(7);
-    } else if (line.startsWith("data: ")) {
-      dataLines.push(line.slice(6));
-    } else if (line.startsWith("data:")) {
-      dataLines.push(line.slice(5));
-    }
-  }
-  const data = dataLines.join("\n");
-  if (!data) return undefined;
-
-  if (event === "progress") {
-    onProgress?.(JSON.parse(data) as SyncProgress);
-  } else if (event === "done") {
-    return JSON.parse(data) as SyncStats;
-  } else if (event === "error") {
-    const payload = JSON.parse(data) as { error?: string };
-    throw new Error(payload.error ?? "Sync failed");
-  }
-  return undefined;
+  return streamSyncSSE((signal) => SyncService.postApiV1Resync({ signal }), onProgress);
 }
 
 /** Event payload for /api/v1/events data_changed frames. */
@@ -130,165 +101,128 @@ export interface DataChangedEvent {
   scope: "messages" | "sessions" | "sync";
 }
 
-/** Watch a session for live updates via SSE.
- *
- * SECURITY NOTE: The native EventSource API does not support custom
- * headers, so the auth token is passed as a query parameter for
- * remote connections. This means the token may appear in browser
- * history and proxy/server access logs. This is an accepted
- * limitation of SSE — switching to a fetch-based streaming
- * approach would avoid this but adds significant complexity.
- */
-/** Number of consecutive onerror firings without a successful
- * connection or event delivery before watchSession gives up. Guards
- * against the browser hammering `/watch` forever when the session
- * id is unknown (server returns 404 per the Session API contract)
- * or the server is permanently refusing the stream. */
-export const WATCH_SESSION_MAX_CONSECUTIVE_ERRORS = 5;
+export interface LiveSource extends EventTarget {
+  readyState: number;
+  acknowledge(receipt: string): void;
+  close(): void;
+}
+
+const broadcasts = new Map<string, LiveBroadcast>();
+
+function joinBroadcast(base: string, receive: (frame: LiveFrame) => void) {
+  let broadcast = broadcasts.get(base);
+  if (!broadcast) {
+    broadcast = new LiveBroadcast(base);
+    broadcasts.set(base, broadcast);
+  }
+  return broadcast.connect(receive);
+}
+
+function connectLive(session?: string): LiveSource {
+  const base = new URL(getGeneratedBase() || "/", window.location.origin).href.replace(/\/$/, "");
+  const server = getServerUrl();
+  const request: LiveRequest = {
+    base,
+    token: getAuthToken(server),
+    credentialTime: performance.timeOrigin + performance.now(),
+    session,
+  };
+  const target = new EventTarget() as LiveSource;
+  target.readyState = 0;
+  let disposed = false;
+  let send: (value: LiveRequest | LiveAck | "leave" | "close") => void;
+  const receive = (frame: LiveFrame) => {
+    if (disposed) return;
+    if (frame.type === "events_ready" || frame.type === "session_ready") target.readyState = 1;
+    if (frame.type === "closed" || frame.type === "permanent_failure") target.readyState = 2;
+    target.dispatchEvent(
+      Object.assign(new MessageEvent(frame.type, { data: frame.data, lastEventId: frame.id }), {
+        receipt: frame.receipt,
+      }),
+    );
+  };
+  if (typeof SharedWorker !== "undefined") {
+    const worker = new SharedWorker(new URL("./live.worker.ts", import.meta.url), {
+      type: "module",
+      name: base,
+    });
+    worker.onerror = () => {
+      if (disposed) return;
+      send = joinBroadcast(base, receive);
+      send({ ...request });
+    };
+    worker.port.onmessage = (event: MessageEvent<LiveFrame>) => receive(event.data);
+    send = (value) => worker.port.postMessage(value === "close" ? "leave" : value);
+    worker.port.start();
+  } else send = joinBroadcast(base, receive);
+  const onPageHide = () => send("leave");
+  const refreshCredentials = () => {
+    const token = getAuthToken(server);
+    if (request.token === token) return;
+    request.token = token;
+    request.credentialTime = performance.timeOrigin + performance.now();
+    send({ ...request });
+  };
+  const onPageShow = () => {
+    request.token = getAuthToken(server);
+    request.credentialTime = performance.timeOrigin + performance.now();
+    send({ ...request });
+  };
+  window.addEventListener("storage", refreshCredentials);
+  window.addEventListener(AUTH_TOKEN_CHANGE_EVENT, refreshCredentials);
+  window.addEventListener("pagehide", onPageHide);
+  window.addEventListener("pageshow", onPageShow);
+  target.close = () => {
+    disposed = true;
+    send("close");
+    target.readyState = 2;
+    window.removeEventListener("storage", refreshCredentials);
+    window.removeEventListener(AUTH_TOKEN_CHANGE_EVENT, refreshCredentials);
+    window.removeEventListener("pagehide", onPageHide);
+    window.removeEventListener("pageshow", onPageShow);
+  };
+  target.acknowledge = (receipt) => send({ type: "ack", receipt });
+  send({ ...request });
+  return target;
+}
 
 export function watchSession(
   sessionId: string,
-  onUpdate: () => void,
+  onUpdate: (event: Event) => void,
   onTiming?: (t: SessionTiming) => void,
-): EventSource {
-  const url = `${getBase()}/sessions/${encodeURIComponent(sessionId)}/watch`;
-  const token = getAuthToken();
-  // EventSource does not support custom headers, so pass the
-  // auth token as a query parameter for remote connections.
-  const fullUrl = token ? `${url}?token=${encodeURIComponent(token)}` : url;
-  const es = new EventSource(fullUrl);
-
-  // Circuit breaker: mirrors watchEvents. A 404 (unknown session)
-  // or other permanent failure would otherwise have EventSource
-  // reconnect in a loop. Counter resets on `open` or a delivered
-  // event so a healthy-but-quiet stream isn't tripped.
-  let consecutiveErrors = 0;
-
-  es.addEventListener("open", () => {
-    consecutiveErrors = 0;
-  });
-
-  es.addEventListener("session_updated", () => {
-    consecutiveErrors = 0;
-    onUpdate();
-  });
-
-  if (onTiming) {
-    es.addEventListener("session.timing", (ev: MessageEvent) => {
+): LiveSource {
+  const source = connectLive(sessionId);
+  source.addEventListener("session_updated", onUpdate);
+  if (onTiming)
+    source.addEventListener("session.timing", (event) => {
       try {
-        onTiming(JSON.parse(ev.data) as SessionTiming);
+        onTiming(JSON.parse((event as MessageEvent).data) as SessionTiming);
       } catch (err) {
         console.warn("session.timing parse failed", err);
       }
     });
-  }
-
-  es.onerror = () => {
-    consecutiveErrors += 1;
-    if (consecutiveErrors >= WATCH_SESSION_MAX_CONSECUTIVE_ERRORS) {
-      es.close();
-    }
-  };
-
-  return es;
+  return source;
 }
-
-/** Watch the global sync event stream via SSE.
- *
- * Returns the underlying EventSource so callers can close() it
- * when done. The browser's native EventSource auto-reconnects
- * on transient errors; in PG serve mode the endpoint returns
- * 503 and the browser will retry at its default interval.
- *
- * SECURITY NOTE: Same as watchSession — EventSource cannot set
- * headers, so the auth token is passed as a query parameter
- * for remote connections. This may leak the token into browser
- * history / access logs; accepted per the project threat model.
- */
-/** Number of consecutive onerror firings without any successful
- * event delivery before watchEvents gives up and closes the
- * underlying EventSource. This protects PG serve mode — where
- * /api/v1/events returns 503 permanently — from turning into a
- * forever retry loop in the browser.
- */
-export const WATCH_EVENTS_MAX_CONSECUTIVE_ERRORS = 5;
 
 export interface WatchEventsOptions {
-  /** Called once when the circuit breaker trips WITHOUT the
-   * EventSource ever having reached the OPEN state. That pattern
-   * indicates the endpoint is permanently unreachable for this
-   * client (PG serve mode returning 503, incompatible server
-   * build, wrong URL, etc.), so callers should stop retrying.
-   * Transient failures — where `open` fired at least once before
-   * the breaker tripped — do not call this, letting callers
-   * recover on their own.
-   */
   onPermanentFailure?: () => void;
 }
-
 export function watchEvents(
   onEvent: (e: DataChangedEvent) => void,
   opts: WatchEventsOptions = {},
-): EventSource {
-  const url = `${getBase()}/events`;
-  const token = getAuthToken();
-  const fullUrl = token ? `${url}?token=${encodeURIComponent(token)}` : url;
-  const es = new EventSource(fullUrl);
-
-  // Circuit breaker: on N consecutive onerror firings without any
-  // successful connection or event delivery, close the stream.
-  // The counter resets on both `open` (a successful (re)connect)
-  // and a delivered `data_changed` event, so a quiet but healthy
-  // stream isn't tripped by transient network blips.
-  //
-  // `hasOpened` distinguishes "never worked" (permanent failure,
-  // e.g. PG serve 503) from "worked once, then failed" (transient
-  // outage). Permanent failures invoke onPermanentFailure so the
-  // caller can stop retrying.
-  let consecutiveErrors = 0;
-  let hasOpened = false;
-
-  es.addEventListener("open", () => {
-    hasOpened = true;
-    consecutiveErrors = 0;
-  });
-
-  es.addEventListener("data_changed", (msg) => {
-    // Successful delivery also resets the circuit breaker.
-    consecutiveErrors = 0;
-    hasOpened = true;
-    // Parse and shape-check the payload. Anything that isn't an
-    // object with a known scope collapses to a safe refresh signal
-    // so subscribers never observe scope === undefined.
-    let parsed: unknown;
+): LiveSource {
+  const source = connectLive();
+  source.addEventListener("data_changed", (event) => {
+    let scope: unknown;
     try {
-      parsed = JSON.parse((msg as MessageEvent).data);
+      scope = (JSON.parse((event as MessageEvent).data) as { scope?: unknown }).scope;
     } catch {
-      onEvent({ scope: "sync" });
-      return;
+      /* refresh all */
     }
-    const scope =
-      typeof parsed === "object" && parsed !== null
-        ? (parsed as { scope?: unknown }).scope
-        : undefined;
-    if (scope === "messages" || scope === "sessions" || scope === "sync") {
-      onEvent({ scope });
-    } else {
-      onEvent({ scope: "sync" });
-    }
+    onEvent({ scope: scope === "messages" || scope === "sessions" ? scope : "sync" });
   });
-
-  es.onerror = () => {
-    consecutiveErrors += 1;
-    if (consecutiveErrors >= WATCH_EVENTS_MAX_CONSECUTIVE_ERRORS) {
-      es.close();
-      if (!hasOpened && opts.onPermanentFailure) {
-        opts.onPermanentFailure();
-      }
-    }
-  };
-
-  return es;
+  source.addEventListener("permanent_failure", () => opts.onPermanentFailure?.());
+  return source;
 }
 
 /** Get the export URL for a session.
@@ -298,52 +232,67 @@ export function watchEvents(
  * token in the URL query string.
  */
 export function getExportUrl(sessionId: string): string {
-  return `${getBase()}/sessions/${encodeURIComponent(sessionId)}/export`;
-}
-
-function getInsightExportUrl(insightId: number): string {
-  return `${getBase()}/insights/${insightId}/export`;
+  return `${getGeneratedBase()}${SessionsService.getGetApiV1SessionsByIdExportUrl({ id: sessionId })}`;
 }
 
 /** Get markdown export URL for a session, with optional child depth. */
 export function getMarkdownExportUrl(sessionId: string, depth?: 1 | "all"): string {
   const url = new URL(
-    `${getBase()}/sessions/${encodeURIComponent(sessionId)}/md`,
+    `${getGeneratedBase()}${SessionsService.getGetApiV1SessionsByIdMdUrl({ id: sessionId }, { depth: depth === 1 ? "1" : depth })}`,
     window.location.origin,
   );
-  if (depth !== undefined) {
-    url.searchParams.set("depth", String(depth));
-  }
   if (isRemoteConnection()) {
     return url.toString();
   }
   return `${url.pathname}${url.search}`;
 }
 
-export function getInsightMarkdownExportUrl(insightId: number): string {
-  return `${getBase()}/insights/${insightId}/md`;
-}
-
 /** Download a session export using fetch with auth headers,
  *  avoiding token leakage in the URL for remote connections. */
 export async function downloadExport(sessionId: string): Promise<void> {
-  await downloadAuthenticatedExport(getExportUrl(sessionId), `session-${sessionId}.html`);
+  await downloadAuthenticatedExport(
+    SessionsService.getGetApiV1SessionsByIdExportUrl({ id: sessionId }),
+    () => SessionsService.getApiV1SessionsByIdExport({ id: sessionId }),
+    `session-${sessionId}.html`,
+    "html",
+  );
 }
 
 export async function downloadInsightExport(insightId: number): Promise<void> {
-  await downloadAuthenticatedExport(getInsightExportUrl(insightId), `insight-${insightId}.html`);
+  await downloadAuthenticatedExport(
+    InsightsService.getGetApiV1InsightsByIdExportUrl({ id: insightId }),
+    () => InsightsService.getApiV1InsightsByIdExport({ id: insightId }),
+    `insight-${insightId}.html`,
+    "insight_html",
+  );
 }
 
-async function downloadAuthenticatedExport(url: string, fallbackFilename: string): Promise<void> {
+/** Download a stored Friction Log digest as Markdown with remote auth headers. */
+export async function downloadFrictionDigestMarkdown(date: string): Promise<void> {
+  await downloadAuthenticatedExport(
+    FrictionService.getGetApiV1FrictionDigestsByDateMdUrl({ date }),
+    () => FrictionService.getApiV1FrictionDigestsByDateMd({ date }),
+    `friction-log-${date}.md`,
+    "friction_markdown",
+  );
+}
+
+async function downloadAuthenticatedExport(
+  url: string,
+  request: () => Promise<Response>,
+  fallbackFilename: string,
+  format: "html" | "insight_html" | "friction_markdown",
+): Promise<void> {
+  reportTelemetry("export_run", { format });
   const token = getAuthToken();
   if (!token) {
     // Local connection — simple navigation is fine.
-    window.open(url, "_blank");
+    window.open(`${getGeneratedBase()}${url}`, "_blank");
     return;
   }
   // Remote connection — use fetch with Authorization header
   // to avoid putting the token in the URL.
-  const res = await fetch(url, authHeaders());
+  const res = await request();
   if (!res.ok) {
     throw new ApiError(res.status, `Export failed: ${res.status}`);
   }
@@ -378,203 +327,178 @@ export function generateInsight(
 ): GenerateInsightHandle {
   const controller = new AbortController();
 
-  const done = (async () => {
-    const res = await fetch(
-      `${getBase()}/insights/generate`,
-      authHeaders({
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(req),
-        signal: controller.signal,
-      }),
-    );
-
-    if (!res.ok) {
-      throw new ApiError(res.status, await responseErrorMessage(res));
-    }
-    if (!res.body) {
-      throw new Error("Generate request failed: empty response");
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    let result: Insight | undefined;
-
-    for (;;) {
-      const { done: eof, value } = await reader.read();
-      if (eof) break;
-      buf += decoder.decode(value, { stream: true });
-      buf = buf.replaceAll("\r\n", "\n");
-
-      const parsed = processInsightFrames(buf, onStatus, onLog);
-      buf = parsed.remaining;
-      if (parsed.result) {
-        result = parsed.result;
-        reader.cancel();
-        break;
-      }
-    }
-
-    // Flush any remaining multibyte bytes from decoder
-    buf += decoder.decode();
-
-    if (!result && buf.trim()) {
-      result = processInsightFrame(buf, onStatus, onLog);
-    }
-
-    if (!result) {
-      throw new Error("Generate stream ended without done event");
-    }
-
-    return result;
-  })();
-
+  const done = InsightsService.postApiV1InsightsGenerate(req, { signal: controller.signal }).then(
+    (response) =>
+      consumeEvents<Insight>(
+        response,
+        ({ event, data }) => {
+          if (event === "status") onStatus?.(JSON.parse(data).phase);
+          if (event === "log") onLog?.(JSON.parse(data));
+          if (event === "done") {
+            const insight: Insight = JSON.parse(data);
+            // A cache hit returns a stored insight without running the generator.
+            if (insight.cache_status !== "hit") {
+              reportTelemetry("insight_generated", {
+                kind: req.type === "llm_canned" ? (req.kind ?? req.type) : req.type,
+              });
+            }
+            return insight;
+          }
+          if (event === "error") throw new Error(JSON.parse(data).message);
+        },
+        "Generate stream ended without done event",
+      ),
+  );
   return { abort: () => controller.abort(), done };
 }
 
-function processInsightFrames(
-  buf: string,
-  onStatus?: (phase: string) => void,
-  onLog?: (event: InsightLogEvent) => void,
-): { result?: Insight; remaining: string } {
-  let idx: number;
-  let start = 0;
-  while ((idx = buf.indexOf("\n\n", start)) !== -1) {
-    const frame = buf.slice(start, idx);
-    start = idx + 2;
-    const result = processInsightFrame(frame, onStatus, onLog);
-    if (result) {
-      return { result, remaining: buf.slice(start) };
-    }
-  }
-  return { remaining: buf.slice(start) };
-}
-
-function processInsightFrame(
-  frame: string,
-  onStatus?: (phase: string) => void,
-  onLog?: (event: InsightLogEvent) => void,
-): Insight | undefined {
-  let event = "";
-  const dataLines: string[] = [];
-  for (const line of frame.split("\n")) {
-    if (line.startsWith("event: ")) {
-      event = line.slice(7);
-    } else if (line.startsWith("data: ")) {
-      dataLines.push(line.slice(6));
-    } else if (line.startsWith("data:")) {
-      dataLines.push(line.slice(5));
-    }
-  }
-  const data = dataLines.join("\n");
-  if (!data) return undefined;
-
-  if (event === "status") {
-    const parsed = JSON.parse(data) as { phase: string };
-    onStatus?.(parsed.phase);
-  } else if (event === "log") {
-    const parsed = JSON.parse(data) as InsightLogEvent;
-    onLog?.(parsed);
-  } else if (event === "done") {
-    return JSON.parse(data) as Insight;
-  } else if (event === "error") {
-    const parsed = JSON.parse(data) as { message: string };
-    throw new Error(parsed.message);
-  }
-  return undefined;
-}
-
 /* Import */
-
-export interface ImportStats {
-  imported: number;
-  updated: number;
-  skipped: number;
-  errors: number;
-}
 
 export interface ImportCallbacks {
   onProgress?: (stats: ImportStats) => void;
   onIndexing?: () => void;
 }
 
-async function readImportSSE(res: Response, cb?: ImportCallbacks): Promise<ImportStats> {
-  const reader = res.body!.getReader();
-  const decoder = new TextDecoder();
-  let buf = "";
-  let result: ImportStats | null = null;
-
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-
-    // Process complete SSE frames (double newline delimited).
-    let idx: number;
-    while ((idx = buf.indexOf("\n\n")) !== -1) {
-      const frame = buf.slice(0, idx);
-      buf = buf.slice(idx + 2);
-
-      let event = "";
-      let data = "";
-      for (const line of frame.split("\n")) {
-        if (line.startsWith("event: ")) event = line.slice(7);
-        else if (line.startsWith("data: ")) data = line.slice(6);
+async function readImportResponse(
+  response: Response,
+  cb?: ImportCallbacks,
+  onFetch?: (id: string, path: string) => void,
+): Promise<ImportStats> {
+  if (!response.headers.get("content-type")?.includes("text/event-stream")) return response.json();
+  return consumeEvents<ImportStats>(
+    response,
+    ({ event, data }) => {
+      if (event === "fetch") {
+        const request = JSON.parse(data);
+        onFetch?.(request.id, request.path);
       }
-      if (!event || !data) continue;
-
-      const parsed = JSON.parse(data);
-      switch (event) {
-        case "progress":
-          cb?.onProgress?.(parsed as ImportStats);
-          break;
-        case "indexing":
-          cb?.onIndexing?.();
-          break;
-        case "done":
-          result = parsed as ImportStats;
-          break;
-        case "error":
-          throw new Error((parsed as { error?: string }).error ?? "Import failed");
+      if (event === "progress") cb?.onProgress?.(JSON.parse(data));
+      if (event === "indexing") cb?.onIndexing?.();
+      if (event === "done") return JSON.parse(data);
+      if (event === "error") {
+        const failure = JSON.parse(data);
+        throw new ApiError(response.status, failure.error ?? "Import failed", failure.code);
       }
-    }
+    },
+    "Import stream ended without result",
+  );
+}
+
+// Platforms the Import dialog can Sync through the browser. Each name is the
+// platform segment of the Sync route.
+export type BrowserSyncPlatform = "claude-ai" | "chatgpt";
+
+// The desktop app relays only Claude.ai requests through its own browser
+// window. Every other platform syncs through Chrome, even in the desktop app.
+export function relayHost(
+  platform: BrowserSyncPlatform,
+  host: BrowserHost | undefined,
+): BrowserHost | undefined {
+  return platform === "claude-ai" ? host : undefined;
+}
+
+// The browser window is shared, so Sign in and a new Sync wait until the
+// previous run has closed it. A run takes its turn before awaiting anything,
+// so a stopped run still finishes closing before a retry starts.
+let browserSyncOwner: Promise<void> = Promise.resolve();
+
+export async function connectClaudeAI(host: BrowserHost): Promise<void> {
+  await browserSyncOwner;
+  await host.connect();
+}
+
+export async function syncBrowser(
+  platform: BrowserSyncPlatform,
+  desktopHost: BrowserHost | undefined,
+  cb?: ImportCallbacks,
+  signal?: AbortSignal,
+): Promise<ImportStats> {
+  const host = relayHost(platform, desktopHost);
+  // Sync outlives the import dialog, so the selected server can change
+  // mid-run. Pin every request to the server the run started on, so a late
+  // browser response never relays chat contents to the new server.
+  const token = getAuthToken();
+  const server: ApiRequestOptions = {
+    baseUrl: getGeneratedBase(),
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  };
+  const previous = browserSyncOwner;
+  let release!: () => void;
+  browserSyncOwner = new Promise((resolve) => {
+    release = resolve;
+  });
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal?.addEventListener("abort", abort, { once: true });
+  if (signal?.aborted) abort();
+  try {
+    await previous;
+    const response = await ImportService.postApiV1ImportByPlatformSync(
+      { platform },
+      host ? undefined : { browser: "chrome" },
+      { ...server, signal: controller.signal },
+    );
+    let fail: (error: unknown) => void = () => {};
+    const failed = new Promise<never>((_, reject) => {
+      fail = reject;
+    });
+    const result = readImportResponse(
+      response,
+      cb,
+      host
+        ? (id, path) => {
+            void (async () => {
+              let fetched;
+              try {
+                fetched = await host.fetch(path);
+              } catch (error) {
+                fetched = { status: 0, body: "", error: String(error) };
+              }
+              await ImportService.postApiV1ImportClaudeAiSyncResultsById(
+                { id },
+                {
+                  status: fetched.status,
+                  body: fetched.body,
+                  retry_after: fetched.retryAfter,
+                  error: fetched.error,
+                },
+                { ...server, signal: controller.signal },
+              );
+            })().catch((error) => {
+              fail(error);
+              abort();
+            });
+          }
+        : undefined,
+    );
+    return await Promise.race([result, failed]);
+  } finally {
+    signal?.removeEventListener("abort", abort);
+    abort();
+    // Cleanup failure must preserve the sync outcome.
+    if (host)
+      void host
+        .close()
+        .catch(() => {})
+        .finally(release);
+    else release();
   }
-
-  if (!result) throw new Error("Import stream ended without result");
-  return result;
 }
 
 export async function importClaudeAI(file: File, cb?: ImportCallbacks): Promise<ImportStats> {
-  const form = new FormData();
-  form.append("file", file);
-  const init = authHeaders({ method: "POST", body: form });
-  const headers = new Headers(init.headers);
-  headers.set("Accept", "text/event-stream");
-  const res = await fetch(`${getBase()}/import/claude-ai`, { ...init, headers });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error((err as { error?: string }).error ?? `Import failed (${res.status})`);
-  }
-  if (res.headers.get("content-type")?.includes("text/event-stream")) {
-    return readImportSSE(res, cb);
-  }
-  return res.json();
+  return readImportResponse(
+    await ImportService.postApiV1ImportClaudeAi({ file }, undefined, {
+      headers: { Accept: "text/event-stream" },
+    }),
+    cb,
+  );
 }
 
 export async function importChatGPT(file: File, cb?: ImportCallbacks): Promise<ImportStats> {
-  const form = new FormData();
-  form.append("file", file);
-  const init = authHeaders({ method: "POST", body: form });
-  const headers = new Headers(init.headers);
-  headers.set("Accept", "text/event-stream");
-  const res = await fetch(`${getBase()}/import/chatgpt`, { ...init, headers });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error((err as { error?: string }).error ?? `Import failed (${res.status})`);
-  }
-  if (res.headers.get("content-type")?.includes("text/event-stream")) {
-    return readImportSSE(res, cb);
-  }
-  return res.json();
+  return readImportResponse(
+    await ImportService.postApiV1ImportChatgpt({ file }, undefined, {
+      headers: { Accept: "text/event-stream" },
+    }),
+    cb,
+  );
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,7 +15,9 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/doordash-oss/oapi-codegen-dd/v3/pkg/runtime"
 	"go.kenn.io/agentsview/internal/activity"
+	"go.kenn.io/agentsview/internal/apiclient"
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/export"
@@ -35,6 +38,8 @@ type ActivityReportConfig struct {
 	NoSync              bool
 	Offline             bool
 	ProgressWriter      io.Writer
+	OutputWriter        io.Writer
+	ErrorWriter         io.Writer
 	SessionsLimit       int
 	SessionsReportID    string
 	SessionsCursor      string
@@ -47,9 +52,23 @@ type ActivityReportConfig struct {
 var activityReportNow = time.Now
 
 // runActivityReport syncs, resolves the range, runs the report, and prints it.
-func runActivityReport(cfg ActivityReportConfig) {
-	cfg.ProgressWriter = os.Stderr
-	ctx := context.Background()
+func runActivityReport(ctx context.Context, cfg ActivityReportConfig) error {
+	if cfg.ProgressWriter == nil {
+		cfg.ProgressWriter = cfg.ErrorWriter
+		if cfg.ProgressWriter == nil {
+			cfg.ProgressWriter = os.Stderr
+		}
+	}
+	if _, err := activitySessionPageOptions(cfg, nil); err != nil {
+		return cliValidationError(err,
+			"Set --sessions-bucket-start and --sessions-bucket-end together; check --sessions-limit, --sessions-sort, and --sessions-direction with `agentsview activity report --help`.")
+	}
+	if cfg.SessionsCursor == "" && cfg.SessionsReportID == "" {
+		if _, _, err := resolveCLIActivitySelection(cfg); err != nil {
+			return cliValidationError(err,
+				"Use --date YYYY-MM-DD, or --preset custom with --from/--to RFC3339; use an IANA --timezone and --bucket 5m, 15m, 1h, 1d, or 1w. Run `agentsview activity report --help` for details.")
+		}
+	}
 	backend, cleanup, err := resolveArchiveQueryBackend(ctx, archiveQueryPolicy{
 		Offline:              cfg.Offline,
 		NoSync:               cfg.NoSync,
@@ -57,31 +76,31 @@ func runActivityReport(cfg ActivityReportConfig) {
 		DirectReadOnlyAction: "query activity directly",
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		return err
 	}
-	defer closeArchiveQueryBackend(cleanup)
-
 	r, err := backend.ActivityReport(ctx, cfg)
+	closeArchiveQueryBackend(cleanup)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 
-	writeActivityReport(r, cfg.JSON)
+	output := cfg.OutputWriter
+	if output == nil {
+		output = os.Stdout
+	}
+	return writeActivityReport(output, r, cfg.JSON)
 }
 
-func writeActivityReport(r activity.Report, jsonOutput bool) {
+func writeActivityReport(w io.Writer, r activity.Report, jsonOutput bool) error {
 	if jsonOutput {
-		enc := jsontext.NewEncoder(os.Stdout, jsontext.WithIndent("  "))
-		if err := json.MarshalEncode(enc, r); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
-		}
-		return
+		enc := jsontext.NewEncoder(w, jsontext.WithIndent("  "))
+		return json.MarshalEncode(enc, r)
 	}
 
-	printActivityReport(r)
+	var report strings.Builder
+	printActivityReportTo(&report, r)
+	_, err := io.WriteString(w, report.String())
+	return err
 }
 
 func fetchHTTPActivityReport(
@@ -92,39 +111,50 @@ func fetchHTTPActivityReport(
 			ctx, tr, authToken, cfg, activity.Report{},
 		)
 	}
-	q := url.Values{}
-	setIfNotEmpty := func(k, v string) {
-		if v != "" {
-			q.Set(k, v)
+	q := &apiclient.GetAPIV1ActivityReportQuery{}
+	if cfg.Preset != "" {
+		q.Preset = new(apiclient.GetAPIV1ActivityReportQueryPreset(cfg.Preset))
+	}
+	if cfg.Bucket != "" {
+		q.Bucket = new(apiclient.GetAPIV1ActivityReportQueryBucket(cfg.Bucket))
+	}
+	if cfg.From != "" {
+		q.From = new(cfg.From)
+	}
+	if cfg.To != "" {
+		q.To = new(cfg.To)
+	}
+	if cfg.Timezone != "" {
+		q.Timezone = new(cfg.Timezone)
+	}
+	if cfg.Project != "" {
+		q.Project = new(cfg.Project)
+	}
+	if cfg.Agent != "" {
+		q.Agent = new(cfg.Agent)
+	}
+	if cfg.Machine != "" {
+		q.Machine = new(cfg.Machine)
+	}
+	if cfg.Date != "" {
+		date, err := time.Parse(time.DateOnly, cfg.Date)
+		if err != nil {
+			return activity.Report{}, err
 		}
+		q.Date = &runtime.Date{Time: date}
 	}
-	setIfNotEmpty("preset", cfg.Preset)
-	setIfNotEmpty("date", cfg.Date)
-	setIfNotEmpty("from", cfg.From)
-	setIfNotEmpty("to", cfg.To)
-	setIfNotEmpty("timezone", cfg.Timezone)
-	setIfNotEmpty("bucket", cfg.Bucket)
-	setIfNotEmpty("project", cfg.Project)
-	setIfNotEmpty("agent", cfg.Agent)
-	setIfNotEmpty("machine", cfg.Machine)
-
-	endpoint := strings.TrimSuffix(tr.URL, "/") +
-		"/api/v1/activity/report?" + q.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	api, err := apiclient.NewHTTPClient(tr.URL, authToken, &http.Client{Timeout: 0})
 	if err != nil {
 		return activity.Report{}, err
 	}
-	if authToken != "" {
-		req.Header.Set("Authorization", "Bearer "+authToken)
-	}
-	req.Header.Set("Accept", "text/event-stream, application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
+	response, err := api.GetAPIV1ActivityReportStreamWithResponse(ctx, &apiclient.GetAPIV1ActivityReportRequestOptions{Query: q})
+	if response == nil {
 		return activity.Report{}, err
 	}
+	resp := response.HTTPResponse
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body := response.Body
 		return activity.Report{}, fmt.Errorf(
 			"activity report: HTTP %d: %s",
 			resp.StatusCode, strings.TrimSpace(string(body)),
@@ -136,11 +166,11 @@ func fetchHTTPActivityReport(
 		if cfg.ProgressWriter != nil {
 			onProgress = newActivityProgressPrinter(cfg.ProgressWriter)
 		}
-		r, err = parseDaemonPushSSE[activity.Report, activity.Progress](resp.Body, onProgress)
+		r, err = consumeDaemonPushEvents[activity.Report, activity.Progress](response.Stream200, onProgress)
 		if err != nil {
 			return activity.Report{}, err
 		}
-	} else if err := json.UnmarshalRead(resp.Body, &r); err != nil {
+	} else if err := json.Unmarshal(response.Body, &r); err != nil {
 		return activity.Report{}, err
 	}
 	if r.Projects == nil {
@@ -175,78 +205,66 @@ func fetchHTTPActivitySessionPage(
 		reportID = cfg.SessionsReportID
 	}
 	if reportID == "" {
-		return activity.Report{}, fmt.Errorf(
-			"daemon does not support Activity session paging",
-		)
+		return activity.Report{}, errors.New("daemon does not support Activity session paging")
 	}
 	options, err := activitySessionPageOptions(cfg, nil)
 	if err != nil {
 		return activity.Report{}, err
 	}
-	query := url.Values{}
-	query.Set("limit", strconv.Itoa(options.Limit))
+	query := &apiclient.GetAPIV1ActivityReportReportIDSessionsQuery{Limit: new(int64(options.Limit))}
 	if cfg.SessionsCursor != "" {
-		query.Set("cursor", cfg.SessionsCursor)
-		if cfg.SessionsSort != "" {
-			query.Set("sort", string(options.Sort))
-		}
-		if cfg.SessionsDirection != "" {
-			query.Set("direction", options.Direction)
-		}
-	} else {
-		query.Set("sort", string(options.Sort))
-		query.Set("direction", options.Direction)
+		query.Cursor = new(cfg.SessionsCursor)
+	}
+	if cfg.SessionsCursor == "" || cfg.SessionsSort != "" {
+		query.Sort = new(apiclient.GetAPIV1ActivityReportReportIDSessionsQuerySort(options.Sort))
+	}
+	if cfg.SessionsCursor == "" || cfg.SessionsDirection != "" {
+		query.Direction = new(apiclient.GetAPIV1ActivityReportReportIDSessionsQueryDirection(options.Direction))
 	}
 	if options.BucketRange != nil {
-		query.Set("bucket_start", strconv.Itoa(options.BucketRange.Start))
-		query.Set("bucket_end", strconv.Itoa(options.BucketRange.End))
+		query.BucketStart = new(int64(options.BucketRange.Start))
+		query.BucketEnd = new(int64(options.BucketRange.End))
 	}
 	if cfg.SessionsReportID != "" {
-		query.Set("include_report", "true")
+		query.IncludeReport = new(true)
 	}
-	endpoint := strings.TrimSuffix(tr.URL, "/") + "/api/v1/activity/report/" +
-		url.PathEscape(reportID) + "/sessions?" + query.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	api, err := apiclient.NewHTTPClient(tr.URL, authToken, &http.Client{Timeout: 0})
 	if err != nil {
 		return activity.Report{}, err
 	}
-	if authToken != "" {
-		req.Header.Set("Authorization", "Bearer "+authToken)
-	}
-	response, err := http.DefaultClient.Do(req)
-	if err != nil {
+	result, err := api.GetAPIV1ActivityReportReportIDSessionsWithResponse(ctx, &apiclient.GetAPIV1ActivityReportReportIDSessionsRequestOptions{
+		PathParams: &apiclient.GetAPIV1ActivityReportReportIDSessionsPath{ReportID: url.PathEscape(reportID)}, Query: query,
+	})
+	if result == nil {
 		return activity.Report{}, err
 	}
-	defer response.Body.Close()
+	response := result.HTTPResponse
 	if response.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(response.Body)
+		body := result.Body
 		return activity.Report{}, fmt.Errorf(
 			"activity sessions: HTTP %d: %s",
 			response.StatusCode, strings.TrimSpace(string(body)),
 		)
 	}
-	var page struct {
-		ReportID        string                `json:"report_id"`
-		Sessions        []activity.SessionRow `json:"sessions"`
-		NextCursor      string                `json:"next_cursor"`
-		Total           int                   `json:"total"`
-		RefreshRequired bool                  `json:"refresh_required"`
-		Report          *activity.Report      `json:"report"`
-	}
-	if err := json.UnmarshalRead(response.Body, &page); err != nil {
+	if err != nil {
 		return activity.Report{}, err
 	}
+	if len(result.Body) == 0 {
+		return activity.Report{}, io.ErrUnexpectedEOF
+	}
+	page := result.JSON200
 	if page.Report != nil {
 		return *page.Report, nil
 	}
 	if cfg.SessionsReportID != "" {
-		return activity.Report{}, fmt.Errorf(
-			"daemon did not return the requested Activity report generation",
-		)
+		return activity.Report{}, errors.New("daemon did not return the requested Activity report generation")
 	}
 	report.BySession = page.Sessions
-	report.SessionsNextCursor = page.NextCursor
-	report.SessionsTotal = page.Total
+	report.SessionsNextCursor = ""
+	if page.NextCursor != nil {
+		report.SessionsNextCursor = *page.NextCursor
+	}
+	report.SessionsTotal = int(page.Total)
 	return report, nil
 }
 
@@ -312,9 +330,7 @@ func activitySessionPageOptions(
 		Direction: cfg.SessionsDirection,
 	}
 	if (cfg.SessionsBucketStart == "") != (cfg.SessionsBucketEnd == "") {
-		return activity.SessionPageOptions{}, fmt.Errorf(
-			"sessions bucket range requires both start and end",
-		)
+		return activity.SessionPageOptions{}, errors.New("sessions bucket range requires both start and end")
 	}
 	if cfg.SessionsBucketStart != "" {
 		start, startErr := strconv.Atoi(cfg.SessionsBucketStart)
@@ -341,7 +357,7 @@ func activitySessionPageOptions(
 		},
 	)
 	if err != nil && cursor != nil {
-		return activity.SessionPageOptions{}, fmt.Errorf("invalid sessions cursor")
+		return activity.SessionPageOptions{}, errors.New("invalid sessions cursor")
 	}
 	return resolved, err
 }
@@ -350,11 +366,11 @@ func activitySessionPageOptions(
 // costed, then resolves the report. runActivityReport and the pricing test
 // share this seam so the test exercises the same seeding the command performs.
 func resolveActivityReportPriced(
-	cfg ActivityReportConfig, database *db.DB,
+	ctx context.Context, cfg ActivityReportConfig, database *db.DB,
 	customPricing map[string]config.CustomModelRate,
 ) (activity.Report, error) {
-	ensureUsagePricing(database, cfg.Offline, customPricing)
-	return resolveActivityReport(cfg, database)
+	ensureUsagePricing(ctx, database, cfg.Offline, customPricing)
+	return resolveActivityReport(ctx, cfg, database)
 }
 
 // resolveActivityReport defaults the timezone and date, resolves the range
@@ -362,7 +378,7 @@ func resolveActivityReportPriced(
 // all validation (timezone, bounds, bucket allow-list, range limits) happens
 // inside activity.ResolveQuery before any database query.
 func resolveActivityReport(
-	cfg ActivityReportConfig, database *db.DB,
+	ctx context.Context, cfg ActivityReportConfig, database *db.DB,
 ) (activity.Report, error) {
 	var q activity.Query
 	var f db.AnalyticsFilter
@@ -381,11 +397,15 @@ func resolveActivityReport(
 	if cursor != nil {
 		q, f, err = cursor.selection()
 		if err != nil {
-			return activity.Report{}, fmt.Errorf("invalid sessions cursor")
+			return activity.Report{}, errors.New("invalid sessions cursor")
 		}
 		options.Offset = cursor.Offset
 	} else {
 		q, f, err = resolveCLIActivitySelection(cfg)
+		if err != nil {
+			return activity.Report{}, err
+		}
+		f.Machine, err = db.ResolveMachineFilter(ctx, database, f.Machine)
 		if err != nil {
 			return activity.Report{}, err
 		}
@@ -396,7 +416,7 @@ func resolveActivityReport(
 		onProgress = newActivityProgressPrinter(cfg.ProgressWriter)
 	}
 	artifacts, err := database.BuildActivityReportArtifacts(
-		context.Background(), f, q, onProgress,
+		ctx, f, q, onProgress,
 	)
 	if err != nil {
 		return activity.Report{}, err
@@ -404,16 +424,16 @@ func resolveActivityReport(
 	if options.BucketRange != nil &&
 		options.BucketRange.End > artifacts.Report.BucketCount {
 		if cursor != nil {
-			return activity.Report{}, fmt.Errorf("invalid sessions cursor")
+			return activity.Report{}, errors.New("invalid sessions cursor")
 		}
-		return activity.Report{}, fmt.Errorf("invalid activity report bucket")
+		return activity.Report{}, errors.New("invalid activity report bucket")
 	}
 	digest, err := activity.ArtifactDigest(artifacts)
 	if err != nil {
 		return activity.Report{}, err
 	}
 	if cursor != nil && cursor.Digest != digest {
-		return activity.Report{}, fmt.Errorf("invalid sessions cursor")
+		return activity.Report{}, errors.New("invalid sessions cursor")
 	}
 	page, err := activity.PageSessions(artifacts.Sessions, artifacts.Membership, options)
 	if err != nil {
@@ -421,6 +441,7 @@ func resolveActivityReport(
 	}
 	report := artifacts.Report
 	report.BySession = page.Sessions
+	report.SessionsNextCursor = ""
 	report.SessionsTotal = page.Total
 	if page.HasNext {
 		payload, marshalErr := json.Marshal(newCLIActivitySessionCursor(
@@ -486,7 +507,7 @@ func decodeCLIActivitySessionCursor(
 	if err := json.Unmarshal(payload, &cursor); err != nil ||
 		cursor.Version != 3 || cursor.Schema != export.ActivityReportSchemaVersion ||
 		cursor.Offset < 0 || cursor.Digest == "" {
-		return cliActivitySessionCursor{}, fmt.Errorf("invalid sessions cursor")
+		return cliActivitySessionCursor{}, errors.New("invalid sessions cursor")
 	}
 	return cursor, nil
 }
@@ -496,7 +517,7 @@ func (cursor cliActivitySessionCursor) selection() (
 ) {
 	loc, err := time.LoadLocation(cursor.Query.Timezone)
 	if err != nil || cursor.Query.Timezone != cursor.Filter.Timezone {
-		return activity.Query{}, db.AnalyticsFilter{}, fmt.Errorf("invalid timezone")
+		return activity.Query{}, db.AnalyticsFilter{}, errors.New("invalid timezone")
 	}
 	q := activity.Query{
 		Timezone: cursor.Query.Timezone, Loc: loc,
@@ -545,7 +566,7 @@ func newCLIActivitySessionCursor(
 func todayIn(tz string) string {
 	loc, err := time.LoadLocation(tz)
 	if err != nil {
-		loc = time.Local
+		loc = time.Local //nolint:forbidigo // Format the CLI report date in the local zone when no valid zone is supplied.
 	}
 	return activityReportNow().In(loc).Format("2006-01-02")
 }
@@ -554,33 +575,37 @@ func todayIn(tz string) string {
 // peak concurrency, top breakdowns, and top sessions. It deliberately omits
 // the dense per-bucket timeline, which only the --json output exposes.
 func printActivityReport(r activity.Report) {
+	printActivityReportTo(os.Stdout, r)
+}
+
+func printActivityReportTo(w io.Writer, r activity.Report) {
 	loc, err := time.LoadLocation(r.Timezone)
 	if err != nil {
 		loc = time.UTC
 	}
-	fmt.Printf(
+	fmt.Fprintf(w,
 		"Activity %s to %s (%s, %s buckets)\n",
 		fmtRangeBound(r.RangeStart, loc), fmtRangeBound(r.RangeEnd, loc),
 		r.Timezone, r.BucketUnit,
 	)
 	if r.Partial {
-		fmt.Printf("Partial range, data as of %s\n", fmtInstant(r.AsOf, loc))
+		fmt.Fprintf(w, "Partial range, data as of %s\n", fmtInstant(r.AsOf, loc))
 	}
-	fmt.Println()
+	fmt.Fprintln(w)
 
-	printActivityTotals(r.Totals)
-	fmt.Println()
-	printActivityPeak(r.Peak, loc)
-	fmt.Println()
-	printKeyMinutes("By project", r.ByProject)
-	printKeyMinutes("By model", r.ByModel)
-	printKeyMinutes("By agent", r.ByAgent)
-	printActivitySessions(r.BySession)
+	printActivityTotals(w, r.Totals)
+	fmt.Fprintln(w)
+	printActivityPeak(w, r.Peak, loc)
+	fmt.Fprintln(w)
+	printKeyMinutes(w, "By project", r.ByProject)
+	printKeyMinutes(w, "By model", r.ByModel)
+	printKeyMinutes(w, "By agent", r.ByAgent)
+	printActivitySessions(w, r.BySession)
 }
 
 // printActivityTotals prints the totals block via a tabwriter.
-func printActivityTotals(t activity.Totals) {
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+func printActivityTotals(writer io.Writer, t activity.Totals) {
+	w := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
 	fmt.Fprintf(w, "Active minutes\t%.1f\n", t.ActiveMinutes)
 	fmt.Fprintf(w, "Idle minutes\t%.1f\n", t.IdleMinutes)
 	fmt.Fprintf(w, "Agent minutes\t%.1f\n", t.AgentMinutes)
@@ -593,36 +618,36 @@ func printActivityTotals(t activity.Totals) {
 }
 
 // printActivityPeak prints peak concurrency and when it occurred, in loc.
-func printActivityPeak(p activity.Peak, loc *time.Location) {
-	fmt.Printf("Peak concurrency: %d agents at %s\n",
+func printActivityPeak(w io.Writer, p activity.Peak, loc *time.Location) {
+	fmt.Fprintf(w, "Peak concurrency: %d agents at %s\n",
 		p.Agents, fmtInstant(p.At, loc))
 }
 
 // printKeyMinutes prints the top 5 rows of a key/agent-minutes breakdown.
-func printKeyMinutes(label string, rows []activity.KeyMinutes) {
-	fmt.Printf("%s (top 5):\n", label)
+func printKeyMinutes(writer io.Writer, label string, rows []activity.KeyMinutes) {
+	fmt.Fprintf(writer, "%s (top 5):\n", label)
 	if len(rows) == 0 {
-		fmt.Println("  (none)")
-		fmt.Println()
+		fmt.Fprintln(writer, "  (none)")
+		fmt.Fprintln(writer)
 		return
 	}
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	w := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
 	for _, row := range topKeyMinutes(rows, 5) {
 		fmt.Fprintf(w, "  %s\t%.1f min\n",
 			sanitizeTerminal(row.Key), row.AgentMinutes)
 	}
 	w.Flush()
-	fmt.Println()
+	fmt.Fprintln(writer)
 }
 
 // printActivitySessions prints the top 5 sessions by appearance order.
-func printActivitySessions(rows []activity.SessionRow) {
-	fmt.Println("Top sessions (top 5):")
+func printActivitySessions(writer io.Writer, rows []activity.SessionRow) {
+	fmt.Fprintln(writer, "Top sessions (top 5):")
 	if len(rows) == 0 {
-		fmt.Println("  (none)")
+		fmt.Fprintln(writer, "  (none)")
 		return
 	}
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	w := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "  TITLE\tPROJECT\tAGENT\tMINUTES\tCOST")
 	limit := min(len(rows), 5)
 	for _, s := range rows[:limit] {

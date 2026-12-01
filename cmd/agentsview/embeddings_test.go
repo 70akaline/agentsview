@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -23,12 +24,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kit/daemon"
+	"go.kenn.io/kit/embedclient"
+	"go.kenn.io/kit/embedconfig"
+	"go.kenn.io/kit/safefileio"
 	kitvec "go.kenn.io/kit/vector"
 	"go.kenn.io/kit/vector/sqlitevec"
 
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/dbtest"
+	"go.kenn.io/agentsview/internal/testutil"
 	"go.kenn.io/agentsview/internal/vector"
 )
 
@@ -60,24 +65,31 @@ max_retries = 1
 // uses.
 func newEmbeddingsStubServer(t *testing.T, dimension int) *httptest.Server {
 	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Model string   `json:"model"`
 			Input []string `json:"input"`
 		}
-		require.NoError(t, json.UnmarshalRead(r.Body, &req))
+		assert.NoError(t, json.UnmarshalRead(r.Body, &req))
 
-		data := make([]map[string]any, len(req.Input))
-		for i := range req.Input {
-			vec := make([]float32, dimension)
-			for j := range vec {
-				vec[j] = float32(i + 1)
-			}
-			data[i] = map[string]any{"index": i, "embedding": vec}
-		}
-		w.Header().Set("Content-Type", "application/json")
-		require.NoError(t, json.MarshalWrite(w, map[string]any{"data": data}))
+		writeEmbeddingsResponse(t, w, len(req.Input), dimension)
 	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func writeEmbeddingsResponse(t *testing.T, w http.ResponseWriter, count, dimension int) {
+	t.Helper()
+	data := make([]map[string]any, count)
+	for i := range data {
+		values := make([]float32, dimension)
+		for j := range values {
+			values[j] = float32(i + 1)
+		}
+		data[i] = map[string]any{"index": i, "embedding": values}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	assert.NoError(t, json.MarshalWrite(w, map[string]any{"data": data}))
 }
 
 // seedEmbeddableArchive creates sessions.db at cfg's default path with one
@@ -201,7 +213,7 @@ func TestNewVectorEncoderWiresOllamaCPUFallback(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/v1/embeddings":
-			require.NoError(t, json.MarshalWrite(w, map[string]any{
+			assert.NoError(t, json.MarshalWrite(w, map[string]any{
 				"data": []map[string]any{{
 					"index": 0, "embedding": []float32{0, 0, 0},
 				}},
@@ -211,23 +223,24 @@ func TestNewVectorEncoderWiresOllamaCPUFallback(t *testing.T) {
 			var request struct {
 				Options map[string]any `json:"options"`
 			}
-			require.NoError(t, json.UnmarshalRead(r.Body, &request))
+			assert.NoError(t, json.UnmarshalRead(r.Body, &request))
 			if request.Options == nil {
-				require.NoError(t, json.MarshalWrite(w, map[string]any{
+				assert.NoError(t, json.MarshalWrite(w, map[string]any{
 					"model":      "test-model",
 					"embeddings": [][]float32{{0, 0, 0}},
 				}))
 				return
 			}
 			cpuCalls.Add(1)
-			require.NoError(t, json.MarshalWrite(w, map[string]any{
+			assert.NoError(t, json.MarshalWrite(w, map[string]any{
 				"model":      "test-model",
 				"embeddings": [][]float32{{1, 2, 3}},
 			}))
 		case "/api/ps":
-			require.NoError(t, json.MarshalWrite(w, map[string]any{"models": []any{}}))
+			assert.NoError(t, json.MarshalWrite(w, map[string]any{"models": []any{}}))
 		default:
-			require.FailNow(t, "unexpected request path", r.URL.Path)
+			assert.Fail(t, "unexpected request path", r.URL.Path)
+			return
 		}
 	}))
 	defer srv.Close()
@@ -243,10 +256,10 @@ func TestNewVectorEncoderWiresOllamaCPUFallback(t *testing.T) {
 				OllamaCPUFallback: true,
 			},
 		},
-	}, "local", "", false)
+	}, "local", embedconfig.RoleDocument, false)
 	require.NoError(t, err)
 
-	out, err := enc(context.Background(), []string{"alpha"})
+	out, err := enc(t.Context(), []string{"alpha"})
 	require.NoError(t, err)
 	assert.Equal(t, [][]float32{{1, 2, 3}}, out)
 	assert.Equal(t, int32(3), nativeCalls.Load())
@@ -301,16 +314,14 @@ func TestVectorStoreSpecIncludesRecall(t *testing.T) {
 	assert.Equal(t, vector.RecallIndexSpec(), spec)
 }
 
-// TestEmbeddingsDisabledReturnsError asserts every subcommand refuses with
-// the exact "vector search is not enabled" message when [vector] is off
-// (the default), before attempting any daemon detection or I/O.
+// TestEmbeddingsDisabledReturnsError checks the management commands when
+// vector search is disabled.
 func TestEmbeddingsDisabledReturnsError(t *testing.T) {
 	tests := []struct {
 		name   string
 		newCmd func() *cobra.Command
 		args   []string
 	}{
-		{"build", newEmbeddingsBuildCommand, nil},
 		{"list", newEmbeddingsListCommand, nil},
 		{"activate", newEmbeddingsActivateCommand, []string{"1"}},
 		{"retire", newEmbeddingsRetireCommand, []string{"1"}},
@@ -327,7 +338,7 @@ func TestEmbeddingsDisabledReturnsError(t *testing.T) {
 			err := cmd.Execute()
 			require.Error(t, err)
 			assert.Equal(t,
-				"vector search is not enabled: set [vector] enabled = true in config.toml",
+				"vector search is not enabled: run 'agentsview index embeddings build' or turn it on in Settings → Embeddings → Turn on",
 				err.Error())
 		})
 	}
@@ -344,7 +355,7 @@ func TestEmbeddingsListRendersTable(t *testing.T) {
 	cfg, err := config.LoadMinimal()
 	require.NoError(t, err)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	ix, err := vector.Open(ctx, cfg.Vector.ResolvedDBPath(cfg.DataDir), false,
 		cfg.Vector.Embeddings.MaxInputChars)
 	require.NoError(t, err)
@@ -383,7 +394,7 @@ func TestEmbeddingsUnknownStoreFails(t *testing.T) {
 	dataDir := testDataDir(t)
 	writeEmbeddingsTestConfig(t, dataDir, "http://127.0.0.1:1")
 
-	err := runEmbeddingsList(context.Background(), io.Discard, false, "bogus")
+	err := runEmbeddingsList(t.Context(), io.Discard, false, "bogus")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `unknown embedding store "bogus"`)
 	assert.Contains(t, err.Error(), "messages")
@@ -397,7 +408,7 @@ func TestEmbeddingsListShowsStoreColumn(t *testing.T) {
 
 	cfg, err := config.LoadMinimal()
 	require.NoError(t, err)
-	ctx := context.Background()
+	ctx := t.Context()
 	ix, err := vector.Open(ctx, cfg.Vector.ResolvedDBPath(cfg.DataDir), false,
 		cfg.Vector.Embeddings.MaxInputChars)
 	require.NoError(t, err)
@@ -406,7 +417,7 @@ func TestEmbeddingsListShowsStoreColumn(t *testing.T) {
 	require.NoError(t, ix.Close())
 
 	var buf bytes.Buffer
-	require.NoError(t, runEmbeddingsList(context.Background(), &buf, false, "messages"))
+	require.NoError(t, runEmbeddingsList(t.Context(), &buf, false, "messages"))
 	assert.Contains(t, buf.String(), "STORE")
 	assert.Contains(t, buf.String(), "messages")
 }
@@ -420,7 +431,7 @@ func TestEmbeddingsListJSONFormat(t *testing.T) {
 
 	cfg, err := config.LoadMinimal()
 	require.NoError(t, err)
-	ctx := context.Background()
+	ctx := t.Context()
 	ix, err := vector.Open(ctx, cfg.Vector.ResolvedDBPath(cfg.DataDir), false,
 		cfg.Vector.Embeddings.MaxInputChars)
 	require.NoError(t, err)
@@ -516,10 +527,10 @@ func TestImportedOnlyRecallEmbeddingsBuildAndVectorQueryEndToEnd(t *testing.T) {
 	writeEmbeddingsTestConfig(t, dataDir, stub.URL+"/v1")
 
 	archivePath := filepath.Join(dataDir, "sessions.db")
-	database, err := db.Open(archivePath)
+	database, err := db.Open(t.Context(), archivePath)
 	require.NoError(t, err)
 	dbtest.SeedSession(t, database, "s1", "agentsview")
-	_, err = database.InsertRecallEntry(db.RecallEntry{
+	_, err = database.InsertRecallEntry(t.Context(), db.RecallEntry{
 		ID: "recall-entry", Type: "fact", Scope: "project", Status: "accepted",
 		Title: "Database pool", Body: "Reuse idle connections.",
 		Project: "agentsview", SourceSessionID: "s1",
@@ -535,16 +546,16 @@ func TestImportedOnlyRecallEmbeddingsBuildAndVectorQueryEndToEnd(t *testing.T) {
 	require.NoError(t, cmd.Execute())
 	assert.Contains(t, out.String(), "Embedded 1 documents (1 chunks)")
 
-	database, err = db.Open(archivePath)
+	database, err = db.Open(cmd.Context(), archivePath)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, database.Close()) })
 	cfg, err := config.LoadMinimal()
 	require.NoError(t, err)
-	closeVector := installDirectVectorSearcher(cfg, database)
+	closeVector := installDirectVectorSearcher(t.Context(), cfg, database)
 	require.NotNil(t, closeVector)
 	t.Cleanup(func() { require.NoError(t, closeVector()) })
 
-	page, err := database.QueryRecallEntries(context.Background(), db.RecallQuery{
+	page, err := database.QueryRecallEntries(t.Context(), db.RecallQuery{
 		Text: "connection reuse", Mode: db.RecallQueryModeVector, Limit: 5,
 	})
 	require.NoError(t, err)
@@ -555,7 +566,9 @@ func TestImportedOnlyRecallEmbeddingsBuildAndVectorQueryEndToEnd(t *testing.T) {
 // TestRoleAwarePrefixesReachBuildAndSearch exercises the user-visible role
 // split through a real direct build, vectors.db, and SQLite semantic search.
 // The embeddings server observes document-prefixed build inputs and a
-// query-prefixed search input, with the shared suffix applied last.
+// query-prefixed search input, with the shared suffix applied last. Changing
+// any part of the input recipe makes search refuse the old generation
+// without sending the query to the endpoint.
 func TestRoleAwarePrefixesReachBuildAndSearch(t *testing.T) {
 	dataDir := t.TempDir()
 	seedEmbeddableArchive(t, dataDir)
@@ -566,7 +579,7 @@ func TestRoleAwarePrefixesReachBuildAndSearch(t *testing.T) {
 		var req struct {
 			Input []string `json:"input"`
 		}
-		require.NoError(t, json.UnmarshalRead(r.Body, &req))
+		assert.NoError(t, json.UnmarshalRead(r.Body, &req))
 		mu.Lock()
 		captured = append(captured, req.Input...)
 		mu.Unlock()
@@ -578,7 +591,7 @@ func TestRoleAwarePrefixesReachBuildAndSearch(t *testing.T) {
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		require.NoError(t, json.MarshalWrite(w, map[string]any{"data": data}))
+		assert.NoError(t, json.MarshalWrite(w, map[string]any{"data": data}))
 	}))
 	defer stub.Close()
 
@@ -592,23 +605,29 @@ func TestRoleAwarePrefixesReachBuildAndSearch(t *testing.T) {
 
 	var buildOut bytes.Buffer
 	require.NoError(t, runEmbeddingsBuildDirect(
-		context.Background(), &buildOut, cfg, vector.BuildRequest{}))
+		t.Context(), &buildOut, cfg, vector.BuildRequest{}))
 
 	database := dbtest.OpenTestDBAt(t, filepath.Join(dataDir, "sessions.db"))
-	closeVector := installDirectVectorSearcher(cfg, database)
+	closeVector := installDirectVectorSearcher(t.Context(), cfg, database)
 	require.NotNil(t, closeVector)
 	t.Cleanup(func() { require.NoError(t, closeVector()) })
 
-	result, err := database.SearchContent(context.Background(), db.ContentSearchFilter{
+	filter := db.ContentSearchFilter{
 		Pattern:        "find greeting",
 		Mode:           "semantic",
 		Limit:          5,
 		IncludeOneShot: true,
-	})
+	}
+	result, err := database.SearchContent(t.Context(), filter)
 	require.NoError(t, err)
 	require.NotEmpty(t, result.Matches,
 		"semantic search should return the indexed session")
 
+	capturedCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(captured)
+	}
 	mu.Lock()
 	got := append([]string(nil), captured...)
 	mu.Unlock()
@@ -616,10 +635,35 @@ func TestRoleAwarePrefixesReachBuildAndSearch(t *testing.T) {
 	assert.Contains(t, got, "document: hello there<eos>")
 	assert.Contains(t, got, "document: hi back\n\nand a follow-up thought<eos>")
 	assert.Contains(t, got, "query: find greeting<eos>")
+
+	for _, change := range []struct {
+		name  string
+		apply func(*config.VectorEmbeddingsConfig)
+	}{
+		{"query prefix", func(c *config.VectorEmbeddingsConfig) { c.QueryPrefix = "q: " }},
+		{"document prefix", func(c *config.VectorEmbeddingsConfig) { c.DocumentPrefix = "d: " }},
+		{"suffix", func(c *config.VectorEmbeddingsConfig) { c.InputSuffix = "" }},
+		{"requested dimensions", func(c *config.VectorEmbeddingsConfig) { c.RequestDimensions = true }},
+	} {
+		t.Run("stale "+change.name, func(t *testing.T) {
+			changed := cfg
+			change.apply(&changed.Vector.Embeddings)
+			closeChanged := installDirectVectorSearcher(t.Context(), changed, database)
+			require.NotNil(t, closeChanged)
+			t.Cleanup(func() { require.NoError(t, closeChanged()) })
+			before := capturedCount()
+
+			result, err := database.SearchContent(t.Context(), filter)
+			require.ErrorIs(t, err, db.ErrSemanticUnavailable)
+			assert.Empty(t, result.Matches)
+			assert.Equal(t, before, capturedCount(),
+				"a stale generation must be refused before the query is encoded")
+		})
+	}
 }
 
 func TestRunDirectBuildPrintsFailedAttemptResult(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "vectors.db")
 	ix, err := vector.Open(ctx, path, false, 8192)
 	require.NoError(t, err)
@@ -632,19 +676,16 @@ func TestRunDirectBuildPrintsFailedAttemptResult(t *testing.T) {
 	raw, err := sql.Open(vectorTestDriverName, path)
 	require.NoError(t, err)
 	var ordinal int64
-	require.NoError(t, raw.QueryRow(
+	require.NoError(t, raw.QueryRowContext(ctx,
 		`SELECT ordinal FROM message_vectors_generations WHERE gen_key = ?`,
 		gen.Fingerprint()).Scan(&ordinal))
-	_, err = raw.Exec(`UPDATE message_vectors_v`+strconv.FormatInt(ordinal, 10)+` SET embedding = ?`,
+	_, err = raw.ExecContext(ctx, `UPDATE message_vectors_v`+strconv.FormatInt(ordinal, 10)+` SET embedding = ?`,
 		make([]byte, 4*4))
 	require.NoError(t, err)
 	require.NoError(t, raw.Close())
 
 	failingEncoder := func(context.Context, []string) ([][]float32, error) {
-		return nil, &vector.HTTPStatusError{
-			Status: http.StatusBadRequest,
-			Body:   "input exceeds token limit",
-		}
+		return nil, &embedclient.APIError{StatusCode: http.StatusBadRequest, Reason: embedclient.ReasonInputTooLong}
 	}
 	m := vector.NewManager(ix, src, vector.EncoderSet{
 		Default: "default",
@@ -668,11 +709,11 @@ func TestRunDirectBuildPrintsFailedAttemptResult(t *testing.T) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/embeddings/build", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
+		w.WriteHeader(http.StatusAccepted)
 	})
 	mux.HandleFunc("/api/v1/embeddings/status", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		require.NoError(t, json.MarshalWrite(w, status))
+		assert.NoError(t, json.MarshalWrite(w, status))
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -685,7 +726,7 @@ func TestRunDirectBuildPrintsFailedAttemptResult(t *testing.T) {
 }
 
 func TestRunDirectBuildPrintsCommittedTargetsAfterScanFailure(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "vectors.db")
 	ix, err := vector.Open(ctx, path, false, 8192)
 	require.NoError(t, err)
@@ -706,13 +747,13 @@ func TestRunDirectBuildPrintsCommittedTargetsAfterScanFailure(t *testing.T) {
 	raw, err := sql.Open(vectorTestDriverName, path)
 	require.NoError(t, err)
 	var ordinal int64
-	require.NoError(t, raw.QueryRow(
+	require.NoError(t, raw.QueryRowContext(ctx,
 		`SELECT ordinal FROM message_vectors_generations WHERE gen_key = ?`,
 		gen.Fingerprint()).Scan(&ordinal))
-	_, err = raw.Exec(`UPDATE message_vectors_v`+strconv.FormatInt(ordinal, 10)+` SET embedding = ?`,
+	_, err = raw.ExecContext(ctx, `UPDATE message_vectors_v`+strconv.FormatInt(ordinal, 10)+` SET embedding = ?`,
 		make([]byte, 4*4))
 	require.NoError(t, err)
-	_, err = raw.Exec(`
+	_, err = raw.ExecContext(ctx, `
 CREATE TRIGGER fail_second_repair_batch
 BEFORE INSERT ON message_vectors_repair_queue
 WHEN NEW.doc_key = 'u:session-1:doc-128'
@@ -726,8 +767,7 @@ END`)
 		Default: "default",
 		ByName: map[string]vector.ManagedEncoder{
 			"default": {Encode: func(context.Context, []string) ([][]float32, error) {
-				t.Fatal("scan failure must stop before refill")
-				return nil, nil
+				return nil, errors.New("scan failure must stop before refill")
 			}},
 		},
 	}, gen)
@@ -747,11 +787,11 @@ END`)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/embeddings/build", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
+		w.WriteHeader(http.StatusAccepted)
 	})
 	mux.HandleFunc("/api/v1/embeddings/status", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		require.NoError(t, json.MarshalWrite(w, status))
+		assert.NoError(t, json.MarshalWrite(w, status))
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -765,28 +805,34 @@ END`)
 }
 
 // TestEmbeddingsBuildDirectPrintsProgress shrinks the direct path's
-// progress ticker and slows the embeddings stub down so the build is still
-// running when the ticker fires, asserting at least one progress line in
+// progress ticker and releases the embeddings stub after observing progress,
+// asserting at least one progress line in
 // the documented format is printed before the final summary.
 func TestEmbeddingsBuildDirectPrintsProgress(t *testing.T) {
 	orig := directBuildProgressInterval
 	directBuildProgressInterval = 5 * time.Millisecond
 	t.Cleanup(func() { directBuildProgressInterval = orig })
 
+	progress := make(chan struct{})
+	var observed sync.Once
 	dataDir := testDataDir(t)
 	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Input []string `json:"input"`
 		}
-		require.NoError(t, json.UnmarshalRead(r.Body, &req))
-		time.Sleep(150 * time.Millisecond)
+		assert.NoError(t, json.UnmarshalRead(r.Body, &req))
+		select {
+		case <-progress:
+		case <-r.Context().Done():
+			return
+		}
 
 		data := make([]map[string]any, len(req.Input))
 		for i := range req.Input {
 			data[i] = map[string]any{"index": i, "embedding": []float32{1, 2, 3}}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		require.NoError(t, json.MarshalWrite(w, map[string]any{"data": data}))
+		assert.NoError(t, json.MarshalWrite(w, map[string]any{"data": data}))
 	}))
 	defer stub.Close()
 	writeEmbeddingsTestConfig(t, dataDir, stub.URL+"/v1")
@@ -794,14 +840,18 @@ func TestEmbeddingsBuildDirectPrintsProgress(t *testing.T) {
 
 	cmd := newEmbeddingsBuildCommand()
 	var out bytes.Buffer
-	cmd.SetOut(&out)
+	cmd.SetOut(observedOutput{Writer: &out, observe: func(p []byte) {
+		if bytes.Contains(p, []byte("progress: scanning archive")) {
+			observed.Do(func() { close(progress) })
+		}
+	}})
 	cmd.SetArgs(nil)
-	require.NoError(t, cmd.Execute())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, cmd.ExecuteContext(ctx))
 
 	// The scan-phase line is the deterministic progress signal here: the
-	// build reports "scanning" until the stub's first (deliberately slow)
-	// encode call reports chunk counters, and the poll ticker fires many
-	// times inside that window. A chunk-counter line may or may not appear
+	// build reports "scanning" until the stub's first encode call is released by observing that line. A chunk-counter line may or may not appear
 	// depending on how quickly the build finishes after that first report.
 	assert.Contains(t, out.String(),
 		"progress: scanning archive for changed documents...",
@@ -1063,7 +1113,7 @@ func TestEmbeddingsBuildIncludeAutomatedFlagThreadsToDaemonRequest(t *testing.T)
 	startEmbeddingsTestDaemon(t, dataDir, map[string]http.HandlerFunc{
 		"POST /api/v1/embeddings/build": func(w http.ResponseWriter, r *http.Request) {
 			var req vector.BuildRequest
-			require.NoError(t, json.UnmarshalRead(r.Body, &req))
+			assert.NoError(t, json.UnmarshalRead(r.Body, &req))
 			gotIncludeAutomated.Store(req.IncludeAutomated)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusAccepted)
@@ -1092,7 +1142,7 @@ func TestRecallEmbeddingsBuildNormalizesIncludeAutomatedForDaemon(t *testing.T) 
 	startEmbeddingsTestDaemon(t, dataDir, map[string]http.HandlerFunc{
 		"POST /api/v1/embeddings/build": func(w http.ResponseWriter, r *http.Request) {
 			var req vector.BuildRequest
-			require.NoError(t, json.UnmarshalRead(r.Body, &req))
+			assert.NoError(t, json.UnmarshalRead(r.Body, &req))
 			gotIncludeAutomated.Store(req.IncludeAutomated)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusAccepted)
@@ -1141,7 +1191,7 @@ max_retries = 1
 	startEmbeddingsTestDaemon(t, dataDir, map[string]http.HandlerFunc{
 		"POST /api/v1/embeddings/build": func(w http.ResponseWriter, r *http.Request) {
 			var req vector.BuildRequest
-			require.NoError(t, json.UnmarshalRead(r.Body, &req))
+			assert.NoError(t, json.UnmarshalRead(r.Body, &req))
 			gotIncludeAutomated.Store(req.IncludeAutomated)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusAccepted)
@@ -1173,7 +1223,7 @@ func TestEmbeddingsRetireDirectRoundTrip(t *testing.T) {
 
 	cfg, err := config.LoadMinimal()
 	require.NoError(t, err)
-	ctx := context.Background()
+	ctx := t.Context()
 	ix, err := vector.Open(ctx, cfg.Vector.ResolvedDBPath(cfg.DataDir), false,
 		cfg.Vector.Embeddings.MaxInputChars)
 	require.NoError(t, err)
@@ -1218,7 +1268,7 @@ func TestEmbeddingsActivateDirectRefusalThenForce(t *testing.T) {
 
 	cfg, err := config.LoadMinimal()
 	require.NoError(t, err)
-	ctx := context.Background()
+	ctx := t.Context()
 	ix, err := vector.Open(ctx, cfg.Vector.ResolvedDBPath(cfg.DataDir), false,
 		cfg.Vector.Embeddings.MaxInputChars)
 	require.NoError(t, err)
@@ -1233,8 +1283,7 @@ func TestEmbeddingsActivateDirectRefusalThenForce(t *testing.T) {
 	activateCmd.SetArgs([]string{"2"})
 	err = activateCmd.Execute()
 	require.Error(t, err)
-	assert.Equal(t,
-		"generation 2 still has 2 documents needing embedding; use --force",
+	assert.Equal(t, "generation 2 still has 2 documents needing embedding; use --force",
 		err.Error(), "the manager's refusal message must surface verbatim")
 
 	forceCmd := newEmbeddingsActivateCommand()
@@ -1262,10 +1311,10 @@ func TestResolveEmbeddingsDaemonClientReportsIncompatibleDaemon(t *testing.T) {
 		withRuntimeVersion("old"),
 		withRuntimeAPIVersion(daemonAPIVersion-1),
 	)
-	require.True(t, IsLocalDaemonActive(dataDir))
-	require.Nil(t, FindDaemonRuntime(dataDir))
+	require.True(t, IsLocalDaemonActive(t.Context(), dataDir))
+	require.Nil(t, FindDaemonRuntime(t.Context(), dataDir))
 
-	_, err := resolveEmbeddingsDaemonClient(config.Config{DataDir: dataDir})
+	_, err := resolveEmbeddingsDaemonClient(t.Context(), config.Config{DataDir: dataDir})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "daemon API version")
 	assert.Contains(t, err.Error(), "restart the daemon after upgrading AgentsView")
@@ -1288,12 +1337,12 @@ func TestResolveEmbeddingsDaemonClientPrefersIncompatibleWritableDaemonError(
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.Remove(writablePath) })
 
-	compatible := FindDaemonRuntime(dataDir)
+	compatible := FindDaemonRuntime(t.Context(), dataDir)
 	require.NotNil(t, compatible)
 	require.True(t, compatible.ReadOnly)
 	assert.Equal(t, readOnlyEndpoint.Port, compatible.Port)
 
-	_, err = resolveEmbeddingsDaemonClient(config.Config{DataDir: dataDir})
+	_, err = resolveEmbeddingsDaemonClient(t.Context(), config.Config{DataDir: dataDir})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "daemon API version")
 	assert.Contains(t, err.Error(), "restart the daemon after upgrading AgentsView")
@@ -1313,6 +1362,14 @@ func startEmbeddingsTestDaemon(
 		Service: daemonService,
 		Version: "test",
 	}))
+	if _, ok := handlers["POST /api/v1/embeddings/switch-drain"]; !ok {
+		mux.HandleFunc("POST /api/v1/embeddings/switch-drain", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: ready\ndata: true\n\n")
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		})
+	}
 	for pattern, h := range handlers {
 		mux.HandleFunc(pattern, h)
 	}
@@ -1342,7 +1399,6 @@ func TestEmbeddingsListDispatchesToDaemon(t *testing.T) {
 					Fingerprint: "abcdef0123456789", Embedded: 7,
 				}},
 			})
-
 		},
 	})
 
@@ -1372,7 +1428,7 @@ func TestEmbeddingsBuildDispatchesToDaemon(t *testing.T) {
 		"POST /api/v1/embeddings/build": func(w http.ResponseWriter, r *http.Request) {
 			buildCalled.Store(true)
 			var req vector.BuildRequest
-			require.NoError(t, json.UnmarshalRead(r.Body, &req))
+			assert.NoError(t, json.UnmarshalRead(r.Body, &req))
 			assert.False(t, req.Backstop)
 			assert.True(t, req.RepairInvalid,
 				"--repair-invalid must pass through to the daemon")
@@ -1394,7 +1450,6 @@ func TestEmbeddingsBuildDispatchesToDaemon(t *testing.T) {
 					Fill: kitvec.FillStats{Documents: 5, Chunks: 6},
 				},
 			})
-
 		},
 	})
 
@@ -1413,6 +1468,599 @@ func TestEmbeddingsBuildDispatchesToDaemon(t *testing.T) {
 		"daemon-dispatched build must not open vectors.db directly")
 }
 
+func TestEmbeddingsSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		name, conflictStore, failedStore                       string
+		recall, running, setupBusy, failedBefore, manualRecall bool
+		wantEvents                                             []string
+	}{
+		{name: "waits and rebuilds recall", recall: true, running: true, wantEvents: []string{"status:messages", "status:messages", "status:messages", "status:recall", "restart", "build:messages", "build:recall", "status:messages", "status:recall"}},
+		{name: "waits for setup", setupBusy: true, wantEvents: []string{"status:messages", "status:messages", "status:messages", "status:recall", "restart", "build:messages", "status:messages"}},
+		{name: "waits for manual recall", manualRecall: true, wantEvents: []string{"status:messages", "status:recall", "status:recall", "status:recall", "restart", "build:messages", "status:messages"}},
+		{name: "ignores previous errors", failedBefore: true, wantEvents: []string{"status:messages", "status:recall", "restart", "build:messages", "status:messages"}},
+		{name: "starts recall before retrying messages", recall: true, conflictStore: "messages", wantEvents: []string{"status:messages", "status:recall", "restart", "build:messages", "build:recall", "status:messages", "build:messages", "status:recall", "status:messages"}},
+		{name: "retries a recall build", recall: true, conflictStore: "recall", wantEvents: []string{"status:messages", "status:recall", "restart", "build:messages", "build:recall", "status:recall", "build:recall", "status:messages", "status:recall"}},
+		{name: "observes recall after messages fail", recall: true, failedStore: "messages", wantEvents: []string{"status:messages", "status:recall", "restart", "build:messages", "build:recall", "status:messages", "status:recall"}},
+		{name: "reports recall failure", recall: true, failedStore: "recall", wantEvents: []string{"status:messages", "status:recall", "restart", "build:messages", "build:recall", "status:messages", "status:recall"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setTestHome(t, t.TempDir())
+			dataDir := testDataDir(t)
+			writeTestConfig(t, dataDir, fmt.Sprintf(`
+[vector]
+enabled = true
+include_automated = true
+
+[vector.embeddings]
+model = "old-model"
+dimension = 3
+max_input_chars = 1000
+default_server = "old"
+
+[vector.embeddings.servers.old]
+endpoint = "http://127.0.0.1:1/v1"
+
+[vector.embeddings.servers.removed]
+endpoint = "http://127.0.0.1:2/v1"
+api_key_file = "/missing-old-key"
+
+[vector.embed]
+recall = %t
+`, tc.recall))
+			endpoint := newEmbeddingsStubServer(t, 3).URL + "/v1"
+
+			oldPollInterval, oldRestart := embeddingsPollInterval, restartEmbeddingsDaemon
+			embeddingsPollInterval = time.Millisecond
+			t.Cleanup(func() {
+				embeddingsPollInterval = oldPollInterval
+				restartEmbeddingsDaemon = oldRestart
+			})
+
+			var events []string
+			statusReads := map[string]int{}
+			var requests []vector.BuildRequest
+			conflicted := false
+			startEmbeddingsTestDaemon(t, dataDir, map[string]http.HandlerFunc{
+				"GET /api/v1/embeddings/status": func(w http.ResponseWriter, r *http.Request) {
+					store := r.URL.Query().Get("store")
+					if store == "" {
+						store = "messages"
+					}
+					statusReads[store]++
+					events = append(events, "status:"+store)
+					running := tc.running && len(requests) == 0 &&
+						store == "messages" && statusReads[store] <= 2
+					running = running || (tc.manualRecall && len(requests) == 0 && store == "recall" && statusReads[store] <= 2)
+					w.Header().Set("Content-Type", "application/json")
+					status := vector.BuildStatus{Running: running, Phase: "embed", Done: 1, Total: 2}
+					if tc.setupBusy && len(requests) == 0 && store == "messages" && statusReads[store] <= 2 {
+						status.Setup = &vector.SetupStatus{Busy: true}
+					}
+					if tc.failedBefore && len(requests) == 0 {
+						status.LastError = "previous build failed"
+						status.Setup = &vector.SetupStatus{Action: "turn-on", Error: "previous setup failed"}
+					}
+					if len(requests) > 0 && store == tc.failedStore {
+						status.LastError = "build failed"
+					}
+					_ = json.MarshalWrite(w, status)
+				},
+				"POST /api/v1/embeddings/build": func(w http.ResponseWriter, r *http.Request) {
+					var req vector.BuildRequest
+					if !assert.NoError(t, json.UnmarshalRead(r.Body, &req)) {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					requests = append(requests, req)
+					events = append(events, "build:"+req.Store)
+					w.Header().Set("Content-Type", "application/json")
+					if req.Store == tc.conflictStore && !conflicted {
+						conflicted = true
+						w.WriteHeader(http.StatusConflict)
+						io.WriteString(w, `{"message":"a build is already running"}`)
+						return
+					}
+					w.WriteHeader(http.StatusAccepted)
+					io.WriteString(w, `{"started":true}`)
+				},
+			})
+
+			restartEmbeddingsDaemon = func(context.Context, io.Writer) error {
+				events = append(events, "restart")
+				cfg, err := config.LoadReadOnly()
+				require.NoError(t, err)
+				assert.True(t, cfg.Vector.Enabled)
+				assert.Equal(t, "new-model", cfg.Vector.Embeddings.Model)
+				assert.Equal(t, endpoint, cfg.Vector.Embeddings.Servers["default"].Endpoint)
+				return nil
+			}
+
+			cmd := newRootCommand()
+			cmd.SetContext(t.Context())
+			cmd.SetIn(strings.NewReader(""))
+			var out strings.Builder
+			cmd.SetOut(&out)
+			cmd.SetArgs([]string{
+				"index", "embeddings", "switch", endpoint,
+				"--model", "new-model", "--dimension", "3",
+			})
+			err := cmd.Execute()
+			if tc.failedStore != "" {
+				require.ErrorContains(t, err, "building "+tc.failedStore+" embeddings: build failed")
+			} else {
+				require.NoError(t, err)
+			}
+
+			assert.Equal(t, tc.wantEvents, events)
+			require.NotEmpty(t, requests)
+			assert.Equal(t, "messages", requests[0].Store)
+			assert.True(t, requests[0].IncludeAutomated)
+			count := strings.Count(out.String(), "Waiting for the current embedding build or setup to finish")
+			if tc.running || tc.setupBusy || tc.manualRecall {
+				assert.Equal(t, 1, count)
+			} else {
+				assert.Zero(t, count)
+			}
+		})
+	}
+}
+
+func TestEmbeddingsSwitchKitResetRecipe(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	dataDir := testDataDir(t)
+	writeTestConfig(t, dataDir, "[vector]\nenabled = true\n[vector.embeddings]\nmodel = 'gemini-embedding-2'\ndimension = 3\nquery_prefix = 'stale: '\ninput_suffix = 'suffix'\n[vector.embeddings.servers.old]\nendpoint = 'http://127.0.0.1:1/v1'\n")
+	var inputs []embedclient.Input
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/embed", r.URL.Path)
+		var request struct {
+			Inputs []embedclient.Input `json:"inputs"`
+		}
+		if !assert.NoError(t, json.UnmarshalRead(r.Body, &request)) {
+			return
+		}
+		inputs = append(inputs, request.Inputs...)
+		writeEmbeddingsResponse(t, w, len(request.Inputs), 3)
+	}))
+	t.Cleanup(server.Close)
+	oldRestart := restartEmbeddingsDaemon
+	t.Cleanup(func() { restartEmbeddingsDaemon = oldRestart })
+	restartEmbeddingsDaemon = func(context.Context, io.Writer) error { return errors.New("stop after save") }
+	cmd := newRootCommand()
+	cmd.SetContext(t.Context())
+	cmd.SetArgs([]string{"index", "embeddings", "switch", server.URL, "--model", "gemini-embedding-2", "--dimension", "3", "--api", "kit", "--reset-recipe"})
+	require.ErrorContains(t, cmd.Execute(), "stop after save")
+	cfg, err := config.LoadReadOnly()
+	require.NoError(t, err)
+	assert.Equal(t, "kit", cfg.Vector.Embeddings.Servers["default"].API)
+	assert.NotEqual(t, "stale: ", cfg.Vector.Embeddings.QueryPrefix)
+	assert.Empty(t, cfg.Vector.Embeddings.InputSuffix)
+	document, err := newVectorEncoder(cfg.Vector.Embeddings, "", embedconfig.RoleDocument, false)
+	require.NoError(t, err)
+	_, err = document(t.Context(), []string{"hello"})
+	require.NoError(t, err)
+	require.Len(t, inputs, 2)
+	assert.Equal(t, embedconfig.RoleQuery, inputs[0].Role)
+	assert.True(t, strings.HasPrefix(inputs[0].Text, "task: search result | query: "))
+	assert.Equal(t, embedclient.Input{Role: embedconfig.RoleDocument, Text: "title: none | text: hello"}, inputs[1])
+}
+
+func TestEmbeddingsSwitchRestartFailurePreservesConfig(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	dataDir := testDataDir(t)
+	writeEmbeddingsTestConfig(t, dataDir, "http://127.0.0.1:1/v1")
+	endpoint := newEmbeddingsStubServer(t, 3).URL + "/v1"
+	oldRestart := restartEmbeddingsDaemon
+	t.Cleanup(func() { restartEmbeddingsDaemon = oldRestart })
+	restartErr := errors.New("restart unavailable")
+	restartEmbeddingsDaemon = func(context.Context, io.Writer) error { return restartErr }
+	err := runEmbeddingsSwitch(t.Context(), io.Discard, endpoint, "new-model", 3, "", "", false)
+	require.ErrorIs(t, err, restartErr)
+	require.ErrorContains(t, err, "embedding server saved")
+	require.ErrorContains(t, err, "rerun 'agentsview index embeddings switch'")
+	cfg, err := config.LoadReadOnly()
+	require.NoError(t, err)
+	assert.Equal(t, "new-model", cfg.Vector.Embeddings.Model)
+	assert.Equal(t, endpoint, cfg.Vector.Embeddings.Servers["default"].Endpoint)
+}
+
+func TestEmbeddingsSwitchMigratesLegacyConfigBeforeSaving(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	dataDir := testDataDir(t)
+	legacy := fmt.Sprintf(`{
+	"codex_sessions_dirs": ["/legacy/codex"],
+	"vector": {
+		"enabled": true,
+		"embeddings": {
+			"model": "test-model",
+			"dimension": 3,
+			"max_input_chars": 1000,
+			"servers": {
+				"local": {
+					"endpoint": %q,
+					"batch_size": 10,
+					"timeout": "5s",
+					"max_retries": 1
+				}
+			}
+		}
+	}
+}`, "http://127.0.0.1:1/v1")
+	jsonPath := filepath.Join(dataDir, "config.json")
+	require.NoError(t, os.WriteFile(jsonPath, []byte(legacy), 0o600))
+	endpoint := newEmbeddingsStubServer(t, 3).URL + "/v1"
+	oldRestart := restartEmbeddingsDaemon
+	t.Cleanup(func() { restartEmbeddingsDaemon = oldRestart })
+	restartErr := errors.New("restart unavailable")
+	restartEmbeddingsDaemon = func(context.Context, io.Writer) error { return restartErr }
+
+	err := runEmbeddingsSwitch(t.Context(), io.Discard, endpoint, "new-model", 3, "", "", false)
+	require.ErrorIs(t, err, restartErr)
+	require.FileExists(t, filepath.Join(dataDir, "config.toml"))
+	require.FileExists(t, jsonPath+".bak")
+
+	cfg, err := config.LoadReadOnly()
+	require.NoError(t, err)
+	legacyDir, err := filepath.Abs("/legacy/codex")
+	require.NoError(t, err)
+	assert.Equal(t, []string{legacyDir}, cfg.AgentDirs["codex"])
+	assert.Equal(t, "new-model", cfg.Vector.Embeddings.Model)
+	assert.Equal(t, endpoint, cfg.Vector.Embeddings.Servers["default"].Endpoint)
+}
+
+func TestEmbeddingsSwitchLegacyRequestedDimensions(t *testing.T) {
+	for _, reject := range []bool{false, true} {
+		t.Run(strconv.FormatBool(reject), func(t *testing.T) {
+			setTestHome(t, t.TempDir())
+			dataDir := testDataDir(t)
+			legacy := `{"vector":{"enabled":true,"embeddings":{"model":"test-model","dimension":3,"request_dimensions":true,"input_suffix":"suffix","servers":{"local":{"endpoint":"http://127.0.0.1:1/v1","timeout":"5s"}}}}}`
+			path := filepath.Join(dataDir, "config.json")
+			require.NoError(t, os.WriteFile(path, []byte(legacy), 0o600))
+			var dimensions int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Dimensions int `json:"dimensions"`
+				}
+				assert.NoError(t, json.UnmarshalRead(r.Body, &req))
+				dimensions = req.Dimensions
+				if reject {
+					http.Error(w, "unavailable", http.StatusBadRequest)
+					return
+				}
+				if req.Dimensions == 3 {
+					writeEmbeddingsResponse(t, w, 1, 3)
+				} else {
+					writeEmbeddingsResponse(t, w, 1, 5)
+				}
+			}))
+			t.Cleanup(server.Close)
+			oldRestart := restartEmbeddingsDaemon
+			t.Cleanup(func() { restartEmbeddingsDaemon = oldRestart })
+			restartErr := errors.New("restart unavailable")
+			restartEmbeddingsDaemon = func(context.Context, io.Writer) error { return restartErr }
+			err := runEmbeddingsSwitch(t.Context(), io.Discard, server.URL+"/v1", "test-model", 3, "", "", false)
+			assert.Equal(t, 3, dimensions)
+			if reject {
+				require.ErrorContains(t, err, "testing embedding server")
+				data, readErr := os.ReadFile(path)
+				require.NoError(t, readErr)
+				assert.Equal(t, legacy, string(data))
+				assert.NoFileExists(t, filepath.Join(dataDir, "config.toml"))
+				return
+			}
+			require.ErrorIs(t, err, restartErr)
+			cfg, loadErr := config.LoadReadOnly()
+			require.NoError(t, loadErr)
+			assert.True(t, cfg.Vector.Embeddings.RequestDimensions)
+			assert.Equal(t, "suffix", cfg.Vector.Embeddings.InputSuffix)
+			assert.Equal(t, "5s", cfg.Vector.Embeddings.Servers["default"].Timeout)
+		})
+	}
+}
+
+func TestEmbeddingsSwitchFindsDaemonWhileWaitingForLock(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	dataDir := testDataDir(t)
+	writeEmbeddingsTestConfig(t, dataDir, "http://127.0.0.1:1/v1")
+	endpoint := newEmbeddingsStubServer(t, 3).URL + "/v1"
+	held, err := tryAcquireNamedLock(dataDir, vectorsWriteLockFile)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = held.Close() })
+
+	restartErr := errors.New("restart stopped by test")
+	oldRestart := restartEmbeddingsDaemon
+	restartEmbeddingsDaemon = func(context.Context, io.Writer) error { return restartErr }
+	t.Cleanup(func() { restartEmbeddingsDaemon = oldRestart })
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	waiting := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		result <- runEmbeddingsSwitch(ctx, &embeddingsSwitchSignalWriter{firstWrite: waiting}, endpoint, "new-model", 3, "", "", false)
+	}()
+	select {
+	case <-waiting:
+	case <-time.After(5 * time.Second):
+		cancel()
+		<-result
+		require.FailNow(t, "switch did not wait for the lock")
+	}
+
+	draining := make(chan struct{})
+	drained := make(chan struct{})
+	startEmbeddingsTestDaemon(t, dataDir, map[string]http.HandlerFunc{
+		"POST /api/v1/embeddings/switch-drain": func(w http.ResponseWriter, r *http.Request) {
+			close(draining)
+			lock, err := waitForEmbeddingsWriteLock(r.Context(), io.Discard, dataDir, nil)
+			if err != nil {
+				return
+			}
+			defer lock.Close()
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: ready\ndata: true\n\n")
+			w.(http.Flusher).Flush()
+			close(drained)
+			<-r.Context().Done()
+		},
+	})
+	select {
+	case <-draining:
+	case <-time.After(5 * time.Second):
+		cancel()
+		<-result
+		require.FailNow(t, "switch did not find the daemon while it held the lock")
+	}
+	select {
+	case <-result:
+		require.FailNow(t, "switch finished before the direct build released its lock")
+	default:
+	}
+	cfg, err := config.LoadReadOnly()
+	require.NoError(t, err)
+	assert.Equal(t, "test-model", cfg.Vector.Embeddings.Model)
+	require.NoError(t, held.Close())
+	select {
+	case <-drained:
+	case <-time.After(5 * time.Second):
+		cancel()
+		<-result
+		require.FailNow(t, "daemon drain did not acquire the lock after the direct build finished")
+	}
+	require.ErrorIs(t, <-result, restartErr)
+	cfg, err = config.LoadReadOnly()
+	require.NoError(t, err)
+	assert.Equal(t, "new-model", cfg.Vector.Embeddings.Model)
+}
+
+func TestEmbeddingsSwitchWaitsForDirectBuildBeforeSaving(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	dataDir := testDataDir(t)
+	writeEmbeddingsTestConfig(t, dataDir, "http://127.0.0.1:1/v1")
+	endpoint := newEmbeddingsStubServer(t, 3).URL + "/v1"
+	held, err := tryAcquireNamedLock(dataDir, vectorsWriteLockFile)
+	require.NoError(t, err)
+	defer func() { _ = held.Close() }()
+
+	restartErr := errors.New("restart stopped by test")
+	restartLockAvailable := make(chan bool, 1)
+	oldRestart := restartEmbeddingsDaemon
+	restartEmbeddingsDaemon = func(context.Context, io.Writer) error {
+		lock, err := tryAcquireNamedLock(dataDir, vectorsWriteLockFile)
+		if err == nil {
+			_ = lock.Close()
+		}
+		restartLockAvailable <- err == nil
+		return restartErr
+	}
+	t.Cleanup(func() { restartEmbeddingsDaemon = oldRestart })
+
+	waiting := make(chan struct{})
+	out := &embeddingsSwitchSignalWriter{firstWrite: waiting}
+	result := make(chan error, 1)
+	go func() {
+		result <- runEmbeddingsSwitch(t.Context(), out, endpoint, "new-model", 3, "", "", false)
+	}()
+	select {
+	case <-waiting:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "switch did not report waiting for the direct build")
+	}
+
+	cfg, err := config.LoadReadOnly()
+	require.NoError(t, err)
+	assert.Equal(t, "test-model", cfg.Vector.Embeddings.Model)
+	assert.Equal(t, "http://127.0.0.1:1/v1", cfg.Vector.Embeddings.Servers["local"].Endpoint)
+
+	select {
+	case <-restartLockAvailable:
+		require.FailNow(t, "switch restarted the daemon while the direct build held the lock")
+	default:
+	}
+	require.NoError(t, held.Close())
+	require.ErrorIs(t, <-result, restartErr)
+	select {
+	case available := <-restartLockAvailable:
+		assert.True(t, available, "switch must release the lock before daemon startup")
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "switch did not restart the daemon")
+	}
+	cfg, err = config.LoadReadOnly()
+	require.NoError(t, err)
+	assert.Equal(t, "new-model", cfg.Vector.Embeddings.Model)
+}
+
+type embeddingsSwitchSignalWriter struct {
+	once       sync.Once
+	firstWrite chan struct{}
+}
+
+func (w *embeddingsSwitchSignalWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.firstWrite) })
+	return len(p), nil
+}
+
+func TestWaitForEmbeddingsWriteLockHonorsCancellation(t *testing.T) {
+	dataDir := t.TempDir()
+	held, err := tryAcquireNamedLock(dataDir, vectorsWriteLockFile)
+	require.NoError(t, err)
+	defer func() { _ = held.Close() }()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	waiting := make(chan struct{})
+	result := make(chan error, 1)
+	reported := false
+	go func() {
+		_, err := waitForEmbeddingsWriteLock(
+			ctx, &embeddingsSwitchSignalWriter{firstWrite: waiting}, dataDir, &reported,
+		)
+		result <- err
+	}()
+	select {
+	case <-waiting:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "lock wait did not report the active build")
+	}
+	cancel()
+	require.ErrorIs(t, <-result, context.Canceled)
+}
+
+func TestEmbeddingsSwitchFailureBeforeSavePreservesConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		dimension           int
+		statusError, cancel bool
+	}{
+		{name: "wrong vector dimension", dimension: 2},
+		{name: "status error", dimension: 3, statusError: true},
+		{name: "canceled wait", dimension: 3, cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setTestHome(t, t.TempDir())
+			dataDir := testDataDir(t)
+			writeEmbeddingsTestConfig(t, dataDir, "http://127.0.0.1:1/v1")
+			path := filepath.Join(dataDir, "config.toml")
+			before, err := os.ReadFile(path)
+			require.NoError(t, err)
+			endpoint := newEmbeddingsStubServer(t, tc.dimension).URL + "/v1"
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			if tc.statusError || tc.cancel {
+				startEmbeddingsTestDaemon(t, dataDir, map[string]http.HandlerFunc{
+					"GET /api/v1/embeddings/status": func(w http.ResponseWriter, _ *http.Request) {
+						if tc.cancel {
+							stop()
+							w.Header().Set("Content-Type", "application/json")
+							_, _ = io.WriteString(w, `{"running":true}`)
+						} else {
+							http.Error(w, "status failed", http.StatusInternalServerError)
+						}
+					},
+				})
+			}
+			oldRestart := restartEmbeddingsDaemon
+			restarted := false
+			restartEmbeddingsDaemon = func(context.Context, io.Writer) error {
+				restarted = true
+				return nil
+			}
+			t.Cleanup(func() { restartEmbeddingsDaemon = oldRestart })
+			err = runEmbeddingsSwitch(ctx, io.Discard, endpoint, "test-model", 3, "", "", false)
+			require.Error(t, err)
+			if tc.cancel {
+				require.ErrorIs(t, err, context.Canceled)
+				assert.NotContains(t, err.Error(), "testing embedding server")
+			}
+			assert.False(t, restarted)
+			after, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.Equal(t, before, after)
+		})
+	}
+}
+
+func TestEmbeddingsSwitchStartsStoppedDaemon(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	dataDir := testDataDir(t)
+	writeTestConfig(t, dataDir, "[vector]\nenabled = false\n[vector.embed]\nrecall = true\n")
+	endpoint := newEmbeddingsStubServer(t, 3).URL + "/v1"
+	var stores []string
+	oldRestart := restartEmbeddingsDaemon
+	restartEmbeddingsDaemon = func(context.Context, io.Writer) error {
+		startEmbeddingsTestDaemon(t, dataDir, map[string]http.HandlerFunc{
+			"GET /api/v1/embeddings/status": func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"running":false}`)
+			},
+			"POST /api/v1/embeddings/build": func(w http.ResponseWriter, r *http.Request) {
+				var req vector.BuildRequest
+				if !assert.NoError(t, json.UnmarshalRead(r.Body, &req)) {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				stores = append(stores, req.Store)
+				w.WriteHeader(http.StatusAccepted)
+			},
+		})
+		return nil
+	}
+	t.Cleanup(func() { restartEmbeddingsDaemon = oldRestart })
+	require.NoError(t, runEmbeddingsSwitch(t.Context(), io.Discard, endpoint, "new-model", 3, "", "", false))
+	assert.Equal(t, []string{"messages", "recall"}, stores)
+}
+
+func TestEmbeddingsSwitchRelativeKey(t *testing.T) {
+	home := testutil.PrivateTempDir(t)
+	require.NoError(t, os.Chmod(home, 0o700))
+	setTestHome(t, home)
+	dataDir := testDataDir(t)
+	writeEmbeddingsTestConfig(t, dataDir, "http://127.0.0.1:1/v1")
+	var requests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		assert.Equal(t, "Bearer test-key", r.Header.Get("Authorization"))
+		writeEmbeddingsResponse(t, w, 1, 3)
+	}))
+	t.Cleanup(server.Close)
+	endpoint := server.URL + "/v1"
+	dir := testutil.PrivateTempDir(t)
+	require.NoError(t, os.Chmod(dir, 0o700))
+	dir, err := filepath.EvalSymlinks(dir)
+	require.NoError(t, err)
+	key := filepath.Join(dir, "key")
+	file, err := safefileio.CreatePrivateFile(key)
+	require.NoError(t, err)
+	_, err = file.WriteString("test-key")
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+	t.Chdir(dir)
+	startEmbeddingsTestDaemon(t, dataDir, map[string]http.HandlerFunc{
+		"GET /api/v1/embeddings/status": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"running":false}`)
+		},
+		"POST /api/v1/embeddings/build": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusAccepted)
+		},
+	})
+	oldRestart := restartEmbeddingsDaemon
+	restartEmbeddingsDaemon = func(context.Context, io.Writer) error { return nil }
+	t.Cleanup(func() { restartEmbeddingsDaemon = oldRestart })
+	require.NoError(t, runEmbeddingsSwitch(t.Context(), io.Discard, endpoint, "new-model", 3, "key", "", false))
+	cfg, err := config.LoadReadOnly()
+	require.NoError(t, err)
+	assert.Equal(t, key, cfg.Vector.Embeddings.Servers["default"].APIKeyFile)
+
+	file, err = safefileio.CreatePrivateFile(filepath.Join(home, "key"))
+	require.NoError(t, err)
+	_, err = file.WriteString("test-key")
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+	require.NoError(t, runEmbeddingsSwitch(t.Context(), io.Discard, endpoint, "new-model", 3, "~/key", "", false))
+	cfg, err = config.LoadReadOnly()
+	require.NoError(t, err)
+	assert.Equal(t, "~/key", cfg.Vector.Embeddings.Servers["default"].APIKeyFile)
+	assert.Equal(t, 2, requests)
+}
+
 func TestEmbeddingsBuildRejectsBackstopWithRepair(t *testing.T) {
 	cmd := newEmbeddingsBuildCommand()
 	require.NoError(t, cmd.Flags().Set("backstop", "true"))
@@ -1421,6 +2069,27 @@ func TestEmbeddingsBuildRejectsBackstopWithRepair(t *testing.T) {
 	err := cmd.ValidateFlagGroups()
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "if any flags in the group")
+}
+
+func TestEmbeddingsDaemonClientOriginOmitsBasePath(t *testing.T) {
+	var gotPath, gotOrigin string
+	ts := httptest.NewServer(http.HandlerFunc(func(
+		w http.ResponseWriter, r *http.Request,
+	) {
+		gotPath = r.URL.Path
+		gotOrigin = r.Header.Get("Origin")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(ts.Close)
+
+	client := embeddingsDaemonClient{baseURL: ts.URL + "/viewer"}
+	err := client.startBuild(t.Context(), vector.BuildRequest{})
+
+	require.NoError(t, err)
+	assert.Equal(t, "/viewer/api/v1/embeddings/build", gotPath)
+	assert.Equal(t, ts.URL, gotOrigin)
 }
 
 func TestEmbeddingsBuildRejectsRepairWithFullRebuild(t *testing.T) {
@@ -1470,7 +2139,7 @@ func TestEmbeddingsActivateDispatchesToDaemon(t *testing.T) {
 			var body struct {
 				Force bool `json:"force"`
 			}
-			require.NoError(t, json.UnmarshalRead(r.Body, &body))
+			assert.NoError(t, json.UnmarshalRead(r.Body, &body))
 			gotForce.Store(body.Force)
 			w.WriteHeader(http.StatusNoContent)
 		},
@@ -1504,7 +2173,6 @@ func TestBuildViaDaemonConflictThenPolls(t *testing.T) {
 		_ = json.MarshalWrite(w, map[string]string{
 			"error": "an embeddings build is already running",
 		})
-
 	})
 	mux.HandleFunc("/api/v1/embeddings/status", func(w http.ResponseWriter, r *http.Request) {
 		n := statusCalls.Add(1)
@@ -1523,7 +2191,7 @@ func TestBuildViaDaemonConflictThenPolls(t *testing.T) {
 
 	client := embeddingsDaemonClient{baseURL: srv.URL}
 	var out bytes.Buffer
-	err := buildViaDaemon(context.Background(), &out, client, vector.BuildRequest{})
+	err := buildViaDaemon(t.Context(), &out, client, vector.BuildRequest{})
 	require.NoError(t, err)
 
 	assert.Contains(t, out.String(), "a build is already running (daemon)")
@@ -1544,8 +2212,9 @@ func TestBuildViaDaemonAlwaysSendsIncludeAutomated(t *testing.T) {
 			var body map[string]jsontext.Value
 			mux := http.NewServeMux()
 			mux.HandleFunc("/api/v1/embeddings/build", func(w http.ResponseWriter, r *http.Request) {
-				require.NoError(t, json.UnmarshalRead(r.Body, &body))
+				assert.NoError(t, json.UnmarshalRead(r.Body, &body))
 				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusAccepted)
 				_ = json.MarshalWrite(w, map[string]bool{"started": true})
 			})
 			mux.HandleFunc("/api/v1/embeddings/status", func(w http.ResponseWriter, r *http.Request) {
@@ -1557,14 +2226,14 @@ func TestBuildViaDaemonAlwaysSendsIncludeAutomated(t *testing.T) {
 
 			client := embeddingsDaemonClient{baseURL: srv.URL}
 			var out bytes.Buffer
-			err := buildViaDaemon(context.Background(), &out, client,
+			err := buildViaDaemon(t.Context(), &out, client,
 				vector.BuildRequest{IncludeAutomated: includeAutomated})
 			require.NoError(t, err)
 
 			raw, present := body["include_automated"]
 			require.True(t, present,
 				"include_automated must always be sent; omitted means daemon-config scope")
-			assert.Equal(t, fmt.Sprintf("%t", includeAutomated), string(raw))
+			assert.Equal(t, strconv.FormatBool(includeAutomated), string(raw))
 		})
 	}
 }
@@ -1576,6 +2245,7 @@ func TestBuildViaDaemonLastErrorReturnsNonZero(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/embeddings/build", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
 		_ = json.MarshalWrite(w, map[string]bool{"started": true})
 	})
 	mux.HandleFunc("/api/v1/embeddings/status", func(w http.ResponseWriter, r *http.Request) {
@@ -1591,14 +2261,13 @@ func TestBuildViaDaemonLastErrorReturnsNonZero(t *testing.T) {
 				Fill: kitvec.FillStats{Documents: 1, Chunks: 1},
 			},
 		})
-
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
 	client := embeddingsDaemonClient{baseURL: srv.URL}
 	var out bytes.Buffer
-	err := buildViaDaemon(context.Background(), &out, client, vector.BuildRequest{})
+	err := buildViaDaemon(t.Context(), &out, client, vector.BuildRequest{})
 	require.Error(t, err)
 	assert.Equal(t, "encoder rejected input", err.Error())
 	assert.Contains(t, out.String(), "Repair targets: 2 documents (3 chunks invalidated).")
@@ -1615,19 +2284,39 @@ func TestDirectListGenerationsVersionMismatchSurfacesRebuildRequired(t *testing.
 	cfg := vectorTestConfig(dataDir)
 	path := cfg.Vector.ResolvedDBPath(dataDir)
 
-	seed, err := vector.Open(context.Background(), path, false, cfg.Vector.Embeddings.MaxInputChars)
+	seed, err := vector.Open(t.Context(), path, false, cfg.Vector.Embeddings.MaxInputChars)
 	require.NoError(t, err)
 	require.NoError(t, seed.Close())
 	raw, err := sql.Open("sqlite3", path)
 	require.NoError(t, err)
-	_, err = raw.Exec(`UPDATE vector_meta SET value = '2' WHERE key = 'mirror_schema_version'`)
+	_, err = raw.ExecContext(t.Context(), `UPDATE vector_meta SET value = '2' WHERE key = 'mirror_schema_version'`)
 	require.NoError(t, err)
 	require.NoError(t, raw.Close())
 
-	_, err = directListGenerations(context.Background(), cfg, vector.MessageIndexSpec())
+	_, err = directListGenerations(t.Context(), cfg, vector.MessageIndexSpec())
 	require.Error(t, err)
-	assert.ErrorIs(t, err, vector.ErrMirrorVersionMismatch,
+	require.ErrorIs(t, err, vector.ErrMirrorVersionMismatch,
 		"a stale-shape vectors.db must not be listed as if it were current")
 	assert.Contains(t, err.Error(), "embeddings build",
 		"the error must carry the rebuild remediation")
+}
+
+func TestCountEmbeddingStoreUnitsRoles(t *testing.T) {
+	dataDir := t.TempDir()
+	database := dbtest.OpenTestDBAt(t, filepath.Join(dataDir, "sessions.db"))
+	dbtest.SeedSessionWithMessages(t, database, "s", "project", []db.Message{dbtest.UserMsg("s", 0, "question"), dbtest.AsstMsg("s", 1, "answer")})
+	require.NoError(t, database.Update(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO recall_extract_generations (fingerprint, state, model, segmenter, params_json) VALUES ('extract-active', 'active', 'extract-model', 'turns-v1', '{}')`)
+		return err
+	}))
+	_, err := database.InsertRecallEntry(t.Context(), db.RecallEntry{ID: "entry", Type: "fact", Scope: "project", Status: "accepted", Title: "Fact", Body: "A fact", SourceSessionID: "s", SourceRunID: "extract-active"})
+	require.NoError(t, err)
+	cfg := vectorTestConfig(dataDir)
+	cfg.Vector.Roles = []string{"assistant"}
+	count, err := countEmbeddingStoreUnits(t.Context(), cfg, false, vector.MessageIndexSpec().Name)
+	require.NoError(t, err)
+	assert.Equal(t, 1, count)
+	count, err = countEmbeddingStoreUnits(t.Context(), cfg, false, vector.RecallIndexSpec().Name)
+	require.NoError(t, err)
+	assert.Equal(t, 1, count)
 }

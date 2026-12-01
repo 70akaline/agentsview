@@ -1,7 +1,6 @@
 package sync_test
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -34,6 +33,7 @@ func seedOpenCodeContainerSessions(
 func TestReconcileProviderRootsOpenCodeContainerSyncsAndTombstonesMembers(
 	t *testing.T,
 ) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentOpenCode)
 	oc := createOpenCodeDB(t, env.opencodeDir)
 	base := int64(1704067200000)
@@ -61,13 +61,13 @@ func TestReconcileProviderRootsOpenCodeContainerSyncsAndTombstonesMembers(
 	assertMessageContent(t, env.db, "opencode:oc-container-kept",
 		"updated question", "updated answer")
 	removed, err := env.db.GetSession(
-		context.Background(), "opencode:oc-container-removed",
+		t.Context(), "opencode:oc-container-removed",
 	)
 	require.NoError(t, err)
 	assert.NotNil(t, removed,
 		"a container-scoped pass leaves a removed member browsable")
 	archived, err := env.db.GetSessionFull(
-		context.Background(), "opencode:oc-container-removed",
+		t.Context(), "opencode:oc-container-removed",
 	)
 	require.NoError(t, err)
 	assertSourceMissingState(t, archived)
@@ -83,6 +83,7 @@ func TestReconcileProviderRootsOpenCodeContainerSyncsAndTombstonesMembers(
 func TestReconcileProviderRootsOpenCodeMemberPassCannotTrustPartialMembership(
 	t *testing.T,
 ) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentOpenCode)
 	oc := createOpenCodeDB(t, env.opencodeDir)
 	base := int64(1704067200000)

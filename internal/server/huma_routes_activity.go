@@ -15,6 +15,7 @@ import (
 	"go.kenn.io/agentsview/internal/activity"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/export"
+	"go.kenn.io/agentsview/internal/kept"
 )
 
 const (
@@ -24,7 +25,8 @@ const (
 )
 
 func (s *Server) registerActivityRoutes() {
-	group := newRouteGroup(s.api, "/api/v1/activity", "Activity")
+	group := huma.NewGroup(s.api, "/api/v1/activity")
+	configureRouteGroup(group, "Activity")
 	s.stream(group, http.MethodGet, "/report", "Get activity report",
 		s.humaActivityReport, streamJSONResponseSchema("ActivityReport"))
 	s.getLong(group, "/report/{report_id}/sessions",
@@ -41,7 +43,7 @@ type activityReportInput struct {
 	Project   string `query:"project" doc:"Filter by project"`
 	GitBranch string `query:"git_branch" doc:"Filter by git branch; opaque (project, branch) tokens from the /branches endpoint"`
 	Agent     string `query:"agent" doc:"Filter by agent"`
-	Machine   string `query:"machine" doc:"Filter by machine"`
+	Machine   string `query:"machine" doc:"Exact machine ID or alias, comma-separated IDs or aliases, or a unique whole display label (case-sensitive). Blank means all machines; unknown or ambiguous values return HTTP 400."`
 	// Automation classes the report: "all" (default) keeps both, "interactive"
 	// drops automated sessions, "automated" drops interactive ones. Empty is
 	// treated as "all"; any other value is rejected.
@@ -68,19 +70,28 @@ type activityReportBuildInputs struct {
 func (s *Server) humaActivityReport(
 	ctx context.Context, in *activityReportInput,
 ) (*huma.StreamResponse, error) {
-	selection, err := resolveActivitySelection(activitySelectionInput{
+	input := activitySelectionInput{
 		Preset: in.Preset, Date: in.Date, From: in.From, To: in.To,
 		Timezone: in.Timezone, Bucket: in.Bucket, Project: in.Project,
 		GitBranch: in.GitBranch, Agent: in.Agent, Machine: in.Machine,
 		Automation: in.Automation,
-	}, time.Now())
+	}
+	if err := validateActivitySelectionSize(input); err != nil {
+		return nil, apiError(http.StatusBadRequest, err.Error())
+	}
+	machine, err := db.ResolveMachineFilter(ctx, s.db, input.Machine)
+	if err != nil {
+		return nil, serverError(err)
+	}
+	input.Machine = machine
+	selection, err := resolveActivitySelection(input, time.Now())
 	if err != nil {
 		return nil, err
 	}
 	buildInputs, err := s.resolveActivityReportBuildInputs(ctx, selection)
 	if err != nil {
-		var responseErr *apiErrorResponse
-		if errors.As(err, &responseErr) && responseErr.Status >= 400 &&
+		responseErr, hasResponseErr := errors.AsType[*apiResponseError](err)
+		if hasResponseErr && responseErr.Status >= 400 &&
 			responseErr.Status < 500 {
 			return nil, err
 		}
@@ -94,7 +105,7 @@ func (s *Server) humaActivityReport(
 			sse, ok = newHumaSSEStream(hctx)
 			if !ok {
 				writeHumaJSON(hctx, http.StatusInternalServerError,
-					apiErrorResponse{Message: "streaming not supported"})
+					apiResponseError{Message: "streaming not supported"})
 				return
 			}
 		}
@@ -118,11 +129,11 @@ func (s *Server) humaActivityReport(
 				return
 			}
 			status := http.StatusInternalServerError
-			if responseErr, ok := errors.AsType[*apiErrorResponse](publicErr); ok {
+			if responseErr, ok := errors.AsType[*apiResponseError](publicErr); ok {
 				status = responseErr.Status
 			}
 			writeHumaJSON(hctx, status,
-				apiErrorResponse{Message: publicErr.Error()})
+				apiResponseError{Message: publicErr.Error()})
 			return
 		}
 		if streaming {
@@ -150,6 +161,7 @@ func (s *Server) buildActivityReport(
 	}
 	return s.prepareActivityReport(
 		selection, inputs.tokenStore, artifacts, inputs.probe,
+		activity.SessionPageOptions{},
 	)
 }
 
@@ -221,17 +233,24 @@ func (s *Server) buildActivityArtifacts(
 		return activity.CandidateArtifacts{}, err
 	}
 	if s.activityReportFlights == nil {
-		s.activityReportFlights = newActivityReportBuildGroup()
+		s.activityReportFlights = &kept.Flights[activity.CandidateArtifacts]{}
 	}
-	return s.activityReportFlights.do(ctx, string(keyPayload), build)
+	return s.activityReportFlights.Do(ctx, string(keyPayload), build)
 }
 
+// prepareActivityReport signs a report over artifacts and fills its first
+// session page in the order sessionPage asks for.
 func (s *Server) prepareActivityReport(
 	selection resolvedActivitySelection,
 	tokenStore db.ActivityReportTokenStore,
 	artifacts activity.CandidateArtifacts,
 	probe activity.SourceProbe,
+	sessionPage activity.SessionPageOptions,
 ) (activity.Report, error) {
+	sessionPage, err := activity.NormalizeSessionPageOptions(sessionPage)
+	if err != nil {
+		return activity.Report{}, err
+	}
 	digest, err := activity.ArtifactDigest(artifacts)
 	if err != nil {
 		return activity.Report{}, err
@@ -243,7 +262,7 @@ func (s *Server) prepareActivityReport(
 		return activity.Report{}, err
 	}
 	page, err := activity.PageSessions(
-		artifacts.Sessions, artifacts.Membership, activity.SessionPageOptions{},
+		artifacts.Sessions, artifacts.Membership, sessionPage,
 	)
 	if err != nil {
 		return activity.Report{}, err
@@ -253,7 +272,8 @@ func (s *Server) prepareActivityReport(
 			Version: activitySessionCursorVersion,
 			Schema:  export.ActivityReportSchemaVersion,
 			Digest:  digest, Offset: page.Next,
-			Sort: activity.SessionSortAgentMinutes, Direction: "desc",
+			Sort: sessionPage.Sort, Direction: sessionPage.Direction,
+			BucketRange: sessionPage.BucketRange,
 		})
 		if err != nil {
 			return activity.Report{}, err

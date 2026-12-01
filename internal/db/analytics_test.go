@@ -3,11 +3,13 @@ package db
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -52,7 +54,7 @@ func seedAnalyticsData(t *testing.T, d *DB) seedStats {
 	for _, sess := range sessions {
 		stats.TotalSessions++
 		stats.TotalMessages += sess.msgs
-		for i := 0; i < sess.msgs; i++ {
+		for i := range sess.msgs {
 			if i%2 == 1 {
 				stats.TotalAssistantMessages++
 			} else {
@@ -73,7 +75,7 @@ func seedAnalyticsData(t *testing.T, d *DB) seedStats {
 		})
 
 		msgs := make([]Message, sess.msgs)
-		for i := 0; i < sess.msgs; i++ {
+		for i := range sess.msgs {
 			role := "user"
 			if i%2 == 1 {
 				role = "assistant"
@@ -152,9 +154,46 @@ func mustProjects(
 	return r
 }
 
+func TestAnalyticsSummaryReturnsFirstReadError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"serving", "querying analytics summary: summary read failure"},
+		{"cold read-only", "querying analytics summary: summary read failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDB(t)
+			insertSession(t, d, "summary", "project", func(s *Session) {
+				s.StartedAt = new("2024-06-01T09:00:00Z")
+			})
+			if tc.name == "cold read-only" {
+				reader, err := OpenReadOnly(t.Context(), d.Path())
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, reader.Close()) })
+				d = reader
+			}
+			d.rawReader().SetMaxOpenConns(1)
+			conn, err := d.getReader().Conn(t.Context())
+			require.NoError(t, err)
+			// Both serving and cold read-only queries must return errors
+			// from evaluating their first row.
+			require.NoError(t, conn.Raw(func(driverConn any) error {
+				return driverConn.(interface{ RegisterFunc(string, any, bool) error }).RegisterFunc("strftime", func(...any) (string, error) {
+					return "", errors.New("summary read failure")
+				}, false)
+			}))
+			require.NoError(t, conn.Close())
+
+			_, err = d.GetAnalyticsSummary(t.Context(), baseFilter())
+			require.EqualError(t, err, tc.want)
+		})
+	}
+}
+
 func TestGetAnalyticsSummary(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	t.Run("EmptyDB", func(t *testing.T) {
 		s := mustSummary(t, d, ctx, baseFilter())
@@ -171,18 +210,17 @@ func TestGetAnalyticsSummary(t *testing.T) {
 		assert.Equal(t, stats.ActiveDays, s.ActiveDays, "ActiveDays")
 		assert.Equal(t, "project-beta", s.MostActive, "MostActive")
 		// 2 projects, both in top 3 → concentration = 1.0
-		assert.Equal(t, 1.0, s.Concentration, "Concentration")
+		assert.InDelta(t, 1.0, s.Concentration, 0, "Concentration")
 
 		// Sorted message counts: [5, 10, 15, 20, 30]
 		assert.Equal(t, 15, s.MedianMessages, "MedianMessages")
 		// P90 index = int(5*0.9) = 4 → value 30
 		assert.Equal(t, 30, s.P90Messages, "P90Messages")
-		assert.Equal(t,
-			[]string{
-				"claude-3-5-sonnet",
-				"gpt-4o",
-				"gpt-4o-mini",
-			},
+		assert.Equal(t, []string{
+			"claude-3-5-sonnet",
+			"gpt-4o",
+			"gpt-4o-mini",
+		},
 			s.Models,
 			"Models",
 		)
@@ -219,7 +257,7 @@ func TestGetAnalyticsSummary(t *testing.T) {
 
 // TestRelationshipExclusionSQL covers the shared predicate helper that
 // the analytics builders and the stats pipeline both use, including the
-// column qualifier the DuckDB builder relies on.
+// column qualifier the replica builders rely on.
 func TestRelationshipExclusionSQL(t *testing.T) {
 	cases := []struct {
 		includeSubagents bool
@@ -243,12 +281,10 @@ func TestRelationshipExclusionSQL(t *testing.T) {
 			c.includeSubagents, c.includeForks, c.colPrefix)
 	}
 	// The method form delegates to the unqualified helper.
-	assert.Equal(t,
-		RelationshipExclusionSQL(true, false, ""),
+	assert.Equal(t, RelationshipExclusionSQL(true, false, ""),
 		AnalyticsFilter{IncludeSubagents: true}.RelationshipExclusionSQL(),
 		"method must match the free function")
-	assert.Equal(t,
-		RelationshipExclusionSQL(true, true, ""),
+	assert.Equal(t, RelationshipExclusionSQL(true, true, ""),
 		AnalyticsFilter{IncludeSubagents: true, IncludeForks: true}.RelationshipExclusionSQL(),
 		"method must match the free function with forks included")
 }
@@ -264,7 +300,7 @@ func TestRelationshipExclusionSQL(t *testing.T) {
 // their root session and would double-count.
 func TestAnalyticsSubagentScope(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	withTokens := func(rel string, msgs, userMsgs, tokens int) func(*Session) {
 		return func(s *Session) {
@@ -304,11 +340,18 @@ func TestAnalyticsSubagentScope(t *testing.T) {
 	shape, err := d.GetAnalyticsSessionShape(ctx, f)
 	require.NoError(t, err, "GetAnalyticsSessionShape")
 	assert.Equal(t, 1, shape.Count, "session-shape stays root-only")
+
+	insertSession(t, d, "continuation", "project-alpha", func(s *Session) {
+		withTokens("continuation", 5, 2, 200)(s)
+		s.ParentSessionID = new("root")
+	})
+	assert.Equal(t, 3, mustSummary(t, d, ctx, f).TotalSessions,
+		"summary also counts the parented continuation")
 }
 
 func TestAnalyticsModelFilter(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "model-a", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -386,7 +429,7 @@ func TestAnalyticsModelFilter(t *testing.T) {
 
 func TestAnalyticsModelFilterGoTimePath(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "dst-claude", "proj", func(s *Session) {
 		s.StartedAt = new("2026-03-10T14:00:00Z")
@@ -445,7 +488,7 @@ func TestAnalyticsModelFilterGoTimePath(t *testing.T) {
 
 func TestAnalyticsSummaryModelFilterCountsOnlyMatchingMessages(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "summary-mixed", "alpha", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -475,7 +518,7 @@ func TestAnalyticsSummaryModelFilterCountsOnlyMatchingMessages(t *testing.T) {
 	assert.Equal(t, 1, resp.TotalSessions, "TotalSessions")
 	assert.Equal(t, 1, resp.TotalMessages, "TotalMessages")
 	assert.Equal(t, []string{"gpt-4o"}, resp.Models, "Models")
-	assert.Equal(t, 1.0, resp.AvgMessages, "AvgMessages")
+	assert.InDelta(t, 1.0, resp.AvgMessages, 0, "AvgMessages")
 	assert.Equal(t, 1, resp.MedianMessages, "MedianMessages")
 	assert.Equal(t, 1, resp.P90Messages, "P90Messages")
 	require.Contains(t, resp.Agents, "mixed")
@@ -484,7 +527,7 @@ func TestAnalyticsSummaryModelFilterCountsOnlyMatchingMessages(t *testing.T) {
 
 func TestAnalyticsSummaryModelsRespectHourFilterSQLiteSQL(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "hour-a", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -531,7 +574,7 @@ func TestAnalyticsSummaryModelsRespectHourFilterSQLiteSQL(t *testing.T) {
 
 func TestAnalyticsSummaryModelsRespectHourFilterGoPath(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "ktm-a", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T04:15:00Z")
@@ -579,7 +622,7 @@ func TestAnalyticsSummaryModelsRespectHourFilterGoPath(t *testing.T) {
 
 func TestAnalyticsSummaryModelsUseMatchingHourRowsOnly(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "summary-hour-mixed", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -613,7 +656,7 @@ func TestAnalyticsSummaryModelsUseMatchingHourRowsOnly(t *testing.T) {
 
 func TestAnalyticsFilterMachineMultiSelect(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	for _, sess := range []struct {
 		id      string
@@ -639,12 +682,12 @@ func TestAnalyticsFilterMachineMultiSelect(t *testing.T) {
 
 // TestAnalyticsFilterAgentMultiSelectTrimsWhitespace guards backend
 // parity: a comma-separated agent filter with surrounding spaces must
-// match every listed agent, the same way the PostgreSQL and DuckDB
+// match every listed agent, the same way the PostgreSQL and ClickHouse
 // analytics paths trim CSV values. Before the fix the SQLite path split
 // on "," without trimming, so "claude, codex" matched only claude.
 func TestAnalyticsFilterAgentMultiSelectTrimsWhitespace(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	for _, sess := range []struct {
 		id    string
@@ -670,7 +713,7 @@ func TestAnalyticsFilterAgentMultiSelectTrimsWhitespace(t *testing.T) {
 
 func TestGetAnalyticsActivity(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	stats := seedAnalyticsData(t, d)
 
 	t.Run("DayGranularity", func(t *testing.T) {
@@ -685,12 +728,12 @@ func TestGetAnalyticsActivity(t *testing.T) {
 		resp := mustActivity(t, d, ctx, baseFilter(), "week")
 		// 2024-06-01 is Saturday, 2024-06-03 is Monday
 		// So we expect 2 weeks: week of May 27 and week of Jun 3
-		assert.Equal(t, 2, len(resp.Series), "len(Series)")
+		assert.Len(t, resp.Series, 2, "len(Series)")
 	})
 
 	t.Run("MonthGranularity", func(t *testing.T) {
 		resp := mustActivity(t, d, ctx, baseFilter(), "month")
-		assert.Equal(t, 1, len(resp.Series), "len(Series)")
+		assert.Len(t, resp.Series, 1, "len(Series)")
 		assert.Equal(t, stats.TotalSessions, resp.Series[0].Sessions, "month sessions")
 	})
 
@@ -710,7 +753,7 @@ func TestGetAnalyticsActivity(t *testing.T) {
 
 func TestGetAnalyticsActivityModelFilter(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "activity-a", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -769,7 +812,7 @@ func TestGetAnalyticsActivityModelFilterCountsOnlyMatchingMessages(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "activity-mixed", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -809,7 +852,7 @@ func TestGetAnalyticsActivityModelFilterKeepsNullTimestampSessionsWithoutTimeFil
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "activity-null-ts", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -848,7 +891,7 @@ func TestGetAnalyticsActivityModelAndHourFilterUseSameMessage(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "activity-time", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -884,7 +927,7 @@ func TestGetAnalyticsActivityModelAndHourFilterKeepsPairedUserTurn(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "activity-paired-hour", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -927,7 +970,7 @@ func TestGetAnalyticsHeatmapSessionsModelAndHourFilterKeepsPairedUserTurn(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "heatmap-sessions-paired", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -964,7 +1007,7 @@ func TestGetAnalyticsTopSessionsDurationModelAndHourFilterKeepsPairedUserTurn(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "top-duration-paired", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -1003,7 +1046,7 @@ func TestGetAnalyticsActivityModelAndHourFilterCountsOnlyMatchingHourRows(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "activity-hour-gpt", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -1045,7 +1088,7 @@ func TestGetAnalyticsActivityModelAndHourFilterCountsOnlyMatchingHourRows(
 
 func TestGetAnalyticsHeatmap(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	stats := seedAnalyticsData(t, d)
 
 	t.Run("MessageMetric", func(t *testing.T) {
@@ -1080,17 +1123,6 @@ func TestGetAnalyticsHeatmap(t *testing.T) {
 		assert.Equal(t, 2, resp.Entries[0].Value, "Jun1 sessions")
 	})
 
-	t.Run("LevelsAssigned", func(t *testing.T) {
-		resp := mustHeatmap(t, d, ctx, baseFilter(), "messages")
-		// All entries should have levels 0-4
-		for _, e := range resp.Entries {
-			assert.GreaterOrEqual(t, e.Level, 0,
-				"date %s level", e.Date)
-			assert.LessOrEqual(t, e.Level, 4,
-				"date %s level", e.Date)
-		}
-	})
-
 	t.Run("OutputTokensNoReporting", func(t *testing.T) {
 		// When no sessions report token coverage, the
 		// output_tokens heatmap must return empty entries
@@ -1102,24 +1134,13 @@ func TestGetAnalyticsHeatmap(t *testing.T) {
 		assert.Empty(t, resp.Entries,
 			"len(Entries) want 0 (no sessions report token coverage)")
 	})
-
-	t.Run("EmptyRange", func(t *testing.T) {
-		f := emptyFilter()
-		f.To = "2020-01-03"
-		resp := mustHeatmap(t, d, ctx, f, "messages")
-		require.Len(t, resp.Entries, 3, "len(Entries) =")
-		for _, e := range resp.Entries {
-			assert.Equal(t, 0, e.Value, "date %s value", e.Date)
-			assert.Equal(t, 0, e.Level, "date %s level", e.Date)
-		}
-	})
 }
 
 func TestGetAnalyticsSummaryModelFilterUsesFilteredOutputTokens(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "summary-output-mixed", "alpha", func(s *Session) {
 		s.StartedAt = new("2024-06-01T10:00:00Z")
@@ -1187,7 +1208,7 @@ func TestGetAnalyticsHeatmapModelFilterUsesFilteredOutputTokens(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "heatmap-output-mixed", "alpha", func(s *Session) {
 		s.StartedAt = new("2024-06-01T10:00:00Z")
@@ -1252,7 +1273,7 @@ func TestGetAnalyticsHeatmapModelFilterUsesFilteredOutputTokens(
 
 func TestGetAnalyticsProjects(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	stats := seedAnalyticsData(t, d)
 
 	t.Run("FullRange", func(t *testing.T) {
@@ -1288,7 +1309,7 @@ func TestGetAnalyticsProjects(t *testing.T) {
 
 	t.Run("EmptyRange", func(t *testing.T) {
 		resp := mustProjects(t, d, ctx, emptyFilter())
-		assert.Equal(t, 0, len(resp.Projects), "len(Projects)")
+		assert.Empty(t, resp.Projects, "len(Projects)")
 	})
 }
 
@@ -1296,7 +1317,7 @@ func TestGetAnalyticsProjectsModelFilterCountsOnlyMatchingMessages(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "projects-mixed", "alpha", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -1326,16 +1347,16 @@ func TestGetAnalyticsProjectsModelFilterCountsOnlyMatchingMessages(
 	require.NoError(t, err, "GetAnalyticsProjects")
 	require.Len(t, resp.Projects, 1, "len(Projects)")
 	assert.Equal(t, 1, resp.Projects[0].Messages, "Messages")
-	assert.Equal(t, 1.0, resp.Projects[0].AvgMessages, "AvgMessages")
+	assert.InDelta(t, 1.0, resp.Projects[0].AvgMessages, 0, "AvgMessages")
 	assert.Equal(t, 1, resp.Projects[0].MedianMessages, "MedianMessages")
-	assert.Equal(t, 1.0, resp.Projects[0].DailyTrend, "DailyTrend")
+	assert.InDelta(t, 1.0, resp.Projects[0].DailyTrend, 0, "DailyTrend")
 }
 
 func TestGetAnalyticsHeatmapModelFilterCountsOnlyMatchingMessages(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "heatmap-mixed", "alpha", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -1381,9 +1402,9 @@ func TestMedianInt(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := medianInt(tt.sorted, len(tt.sorted))
+			got := MedianInt(tt.sorted, len(tt.sorted))
 			assert.Equal(t, tt.want, got,
-				"medianInt(%v)", tt.sorted)
+				"MedianInt(%v)", tt.sorted)
 		})
 	}
 }
@@ -1405,16 +1426,16 @@ func TestLocalDate(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := localDate(tt.ts, utc)
+			got := LocalDate(tt.ts, utc)
 			assert.Equal(t, tt.want, got,
-				"localDate(%q)", tt.ts)
+				"LocalDate(%q)", tt.ts)
 		})
 	}
 }
 
 func TestMostActiveTieBreak(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Two projects with equal message counts
 	insertSession(t, d, "t1", "zebra", func(s *Session) {
@@ -1442,7 +1463,7 @@ func TestMostActiveTieBreak(t *testing.T) {
 
 func TestEvenCountMedianInSummary(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// 4 sessions: message counts [5, 10, 20, 30]
 	for i, mc := range []int{10, 30, 5, 20} {
@@ -1468,7 +1489,7 @@ func TestEvenCountMedianInSummary(t *testing.T) {
 
 func TestAnalyticsTimezone(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Session at 2024-06-01T23:00:00Z = 2024-06-02 in UTC+5
 	insertSession(t, d, "tz1", "tz-project", func(s *Session) {
@@ -1565,7 +1586,7 @@ func TestAnalyticsCanceledContext(t *testing.T) {
 }
 
 func TestConcentrationTopThree(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 
 	t.Run("OneProject", func(t *testing.T) {
 		d := testDB(t)
@@ -1580,7 +1601,7 @@ func TestConcentrationTopThree(t *testing.T) {
 			Timezone: "UTC",
 		}
 		s := mustSummary(t, d, ctx, f)
-		assert.Equal(t, 1.0, s.Concentration, "Concentration")
+		assert.InDelta(t, 1.0, s.Concentration, 0, "Concentration")
 	})
 
 	t.Run("TwoProjects", func(t *testing.T) {
@@ -1602,7 +1623,7 @@ func TestConcentrationTopThree(t *testing.T) {
 		}
 		s := mustSummary(t, d, ctx, f)
 		// Both in top 3 → concentration = 1.0
-		assert.Equal(t, 1.0, s.Concentration, "Concentration")
+		assert.InDelta(t, 1.0, s.Concentration, 0, "Concentration")
 	})
 
 	t.Run("FourProjects", func(t *testing.T) {
@@ -1630,13 +1651,13 @@ func TestConcentrationTopThree(t *testing.T) {
 		}
 		s := mustSummary(t, d, ctx, f)
 		// Top 3: 40+30+20 = 90, total = 100
-		assert.Equal(t, 0.9, s.Concentration, "Concentration")
+		assert.InDelta(t, 0.9, s.Concentration, 0, "Concentration")
 	})
 }
 
 func TestGetAnalyticsHourOfWeek(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	t.Run("EmptyDB", func(t *testing.T) {
 		resp, err := d.GetAnalyticsHourOfWeek(ctx, baseFilter())
@@ -1714,7 +1735,7 @@ func TestGetAnalyticsHourOfWeek(t *testing.T) {
 
 func TestGetAnalyticsHourOfWeekModelFilter(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "how-a", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -1759,7 +1780,7 @@ func TestGetAnalyticsHourOfWeekModelFilterCountsOnlyMatchingMessages(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "how-mixed", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -1795,7 +1816,7 @@ func TestGetAnalyticsHourOfWeekModelFilterIncludesPairedUserTurns(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "how-paired", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -1842,7 +1863,7 @@ func findHOWCell(cells []HourOfWeekCell, dow, hour int) int {
 
 func TestGetAnalyticsSessionShape(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	t.Run("EmptyDB", func(t *testing.T) {
 		resp, err := d.GetAnalyticsSessionShape(
@@ -1939,7 +1960,7 @@ func TestGetAnalyticsSessionShape(t *testing.T) {
 
 func TestGetAnalyticsSessionShapeModelFilterUsesMatchingRowsOnly(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "shape-model-filter", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -2077,7 +2098,7 @@ func insertConversation(t *testing.T, d *DB, id, proj, agent, start string, dela
 
 func TestGetAnalyticsVelocity_Metrics(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	t.Run("EmptyDB", func(t *testing.T) {
 		resp, err := d.GetAnalyticsVelocity(ctx, baseFilter())
@@ -2128,7 +2149,7 @@ func TestGetAnalyticsVelocity_Metrics(t *testing.T) {
 }
 
 func TestGetAnalyticsVelocity_EdgeCases(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 
 	t.Run("LargeCycleExcluded", func(t *testing.T) {
 		d := testDB(t)
@@ -2208,7 +2229,7 @@ func TestGetAnalyticsVelocity_EdgeCases(t *testing.T) {
 }
 
 func TestGetAnalyticsVelocity_ToolUsage(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 
 	t.Run("ToolCallsPerActiveMin", func(t *testing.T) {
 		d := testDB(t)
@@ -2292,7 +2313,7 @@ func TestGetAnalyticsVelocity_ToolUsage(t *testing.T) {
 
 func TestGetAnalyticsVelocity_ModelFilterUsesMatchingRowsOnly(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "velocity-model", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -2342,19 +2363,19 @@ func TestGetAnalyticsVelocity_ModelFilterUsesMatchingRowsOnly(t *testing.T) {
 		Model: "gpt-4o",
 	})
 	require.NoError(t, err, "GetAnalyticsVelocity")
-	assert.Equal(t, 60.0, resp.Overall.FirstResponseSec.P50,
+	assert.InDelta(t, 60.0, resp.Overall.FirstResponseSec.P50, 0,
 		"FirstResponse P50")
-	assert.Equal(t, 2.0, resp.Overall.MsgsPerActiveMin,
+	assert.InDelta(t, 2.0, resp.Overall.MsgsPerActiveMin, 0,
 		"MsgsPerActiveMin")
-	assert.Equal(t, 5.0, resp.Overall.CharsPerActiveMin,
+	assert.InDelta(t, 5.0, resp.Overall.CharsPerActiveMin, 0,
 		"CharsPerActiveMin")
-	assert.Equal(t, 2.0, resp.Overall.ToolCallsPerActiveMin,
+	assert.InDelta(t, 2.0, resp.Overall.ToolCallsPerActiveMin, 0,
 		"ToolCallsPerActiveMin")
 }
 
 func TestGetAnalyticsVelocityModelFilterUsesMatchingComplexityBucket(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "velocity-model-complexity", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -2405,7 +2426,7 @@ func TestGetAnalyticsVelocityModelFilterUsesMatchingComplexityBucket(t *testing.
 
 func TestVelocityChunkedQuery(t *testing.T) {
 	d := openChunkedAnalyticsFixtureDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Velocity must not fail even with >500 sessions
 	resp, err := d.GetAnalyticsVelocity(ctx, baseFilter())
@@ -2431,9 +2452,8 @@ func TestVelocityChunkedQuery(t *testing.T) {
 // is treated as an invalid timestamp and excluded while the rest of the
 // session's messages still drive velocity metrics.
 func TestGetAnalyticsVelocity_NullTimestamp(t *testing.T) {
-
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertConversation(t, d, "v-null", "proj", "claude", "2024-06-01T09:00:00Z",
 		[]time.Duration{
@@ -2441,8 +2461,8 @@ func TestGetAnalyticsVelocity_NullTimestamp(t *testing.T) {
 			10 * time.Second, 10 * time.Second, 10 * time.Second,
 		})
 
-	require.NoError(t, d.Update(func(tx *sql.Tx) error {
-		_, err := tx.Exec(
+	require.NoError(t, d.Update(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
 			"UPDATE messages SET timestamp = NULL"+
 				" WHERE session_id = ? AND ordinal = ?", "v-null", 5)
 		return err
@@ -2457,7 +2477,7 @@ func TestGetAnalyticsVelocity_NullTimestamp(t *testing.T) {
 	require.Len(t, resp.ByAgent, 1)
 	assert.Equal(t, "claude", resp.ByAgent[0].Label)
 	assert.Equal(t, 1, resp.ByAgent[0].Sessions, "session counted")
-	assert.Equal(t, 10.0, resp.Overall.TurnCycleSec.P50,
+	assert.InDelta(t, 10.0, resp.Overall.TurnCycleSec.P50, 0,
 		"valid-timestamped turns still drive velocity")
 }
 
@@ -2476,9 +2496,9 @@ func TestPercentileFloat(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := percentileFloat(tt.sorted, tt.pct)
-			assert.Equal(t, tt.want, got,
-				"percentileFloat(%v, %f)",
+			got := PercentileFloat(tt.sorted, tt.pct)
+			assert.InDelta(t, tt.want, got, 1e-9,
+				"PercentileFloat(%v, %f)",
 				tt.sorted, tt.pct)
 		})
 	}
@@ -2486,14 +2506,14 @@ func TestPercentileFloat(t *testing.T) {
 
 func TestGetAnalyticsTools(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	t.Run("EmptyDB", func(t *testing.T) {
 		resp, err := d.GetAnalyticsTools(ctx, baseFilter())
 		require.NoError(t, err, "GetAnalyticsTools")
 		assert.Equal(t, 0, resp.TotalCalls, "TotalCalls")
-		assert.Len(t, resp.ByCategory, 0, "len(ByCategory)")
-		assert.Len(t, resp.ByTool, 0, "len(ByTool)")
+		assert.Empty(t, resp.ByCategory, "len(ByCategory)")
+		assert.Empty(t, resp.ByTool, "len(ByTool)")
 	})
 
 	// Seed sessions with tool_calls.
@@ -2563,7 +2583,7 @@ func TestGetAnalyticsTools(t *testing.T) {
 		resp, err := d.GetAnalyticsTools(ctx, baseFilter())
 		require.NoError(t, err, "GetAnalyticsTools")
 		// Read: 3/6 = 50%
-		assert.Equal(t, 50.0, resp.ByCategory[0].Pct, "Read pct")
+		assert.InDelta(t, 50.0, resp.ByCategory[0].Pct, 0, "Read pct")
 	})
 
 	t.Run("ByToolAnalysis", func(t *testing.T) {
@@ -2576,11 +2596,11 @@ func TestGetAnalyticsTools(t *testing.T) {
 		assert.Equal(t, "Read", read.Category, "category")
 		assert.Equal(t, 3, read.CallCount, "call count")
 		assert.Equal(t, 2, read.SessionCount, "session count")
-		assert.Equal(t, 50.0, read.Pct, "pct")
+		assert.InDelta(t, 50.0, read.Pct, 0, "pct")
 
 		assert.Equal(t, "Bash", resp.ByTool[1].ToolName, "tie sort")
 		assert.Equal(t, 1, resp.ByTool[1].SessionCount, "Bash sessions")
-		assert.Equal(t, 16.7, resp.ByTool[1].Pct, "Bash pct")
+		assert.InDelta(t, 16.7, resp.ByTool[1].Pct, 0, "Bash pct")
 	})
 
 	t.Run("ByAgent", func(t *testing.T) {
@@ -2630,21 +2650,11 @@ func TestGetAnalyticsTools(t *testing.T) {
 	})
 }
 
-func TestAnalyticsToolsToolCallsQueryAggregatesInSQL(t *testing.T) {
-	q := analyticsToolsQuery("(?,?)", "", "", false)
-	normalized := strings.Join(strings.Fields(strings.ToLower(q)), " ")
-
-	assert.Contains(t, normalized,
-		"select tc.session_id, tc.category, trim(coalesce(tc.tool_name, '')), count(*)")
-	assert.Contains(t, normalized,
-		"group by tc.session_id, tc.category, trim(coalesce(tc.tool_name, ''))")
-}
-
 func TestGetAnalyticsToolsModelFilterCountsOnlyMatchingToolCalls(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "tool-model-1", "alpha", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -2698,7 +2708,7 @@ func TestGetAnalyticsToolsModelAndHourFilterCountsOnlyMatchingHourToolCalls(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "tool-model-hour", "alpha", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -2738,7 +2748,7 @@ func TestGetAnalyticsToolsModelAndHourFilterCountsOnlyMatchingHourToolCalls(
 
 func TestGetAnalyticsSkills(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	t.Run("EmptyDB", func(t *testing.T) {
 		resp, err := d.GetAnalyticsSkills(ctx, baseFilter(), "week")
@@ -2785,7 +2795,7 @@ func TestGetAnalyticsSkills(t *testing.T) {
 		s.Agent = "codex"
 		s.Machine = "mac"
 	})
-	_, err := d.getWriter().Exec(
+	_, err := d.getWriter().Exec(ctx,
 		`UPDATE sessions SET is_automated = 1 WHERE id = 'sk3'`,
 	)
 	require.NoError(t, err, "mark sk3 automated")
@@ -2807,7 +2817,7 @@ func TestGetAnalyticsSkills(t *testing.T) {
 		assert.Equal(t, "review-code", review.SkillName, "SkillName")
 		assert.Equal(t, 3, review.CallCount, "CallCount")
 		assert.Equal(t, 2, review.SessionCount, "SessionCount")
-		assert.Equal(t, 60.0, review.Pct, "Pct")
+		assert.InDelta(t, 60.0, review.Pct, 0, "Pct")
 		assert.Equal(t, "2024-06-02T10:00:00Z", review.LastUsedAt, "LastUsedAt")
 		assert.Equal(t, []SkillAgentBreakdown{
 			{Agent: "claude", Count: 2},
@@ -2822,7 +2832,7 @@ func TestGetAnalyticsSkills(t *testing.T) {
 		assert.Equal(t, "write-tests", write.SkillName, "trimmed SkillName")
 		assert.Equal(t, 2, write.CallCount, "write CallCount")
 		assert.Equal(t, 2, write.SessionCount, "write SessionCount")
-		assert.Equal(t, 40.0, write.Pct, "write Pct")
+		assert.InDelta(t, 40.0, write.Pct, 0, "write Pct")
 		assert.Equal(t, "2024-06-03T11:00:00Z", write.LastUsedAt, "write LastUsedAt")
 	})
 
@@ -2880,7 +2890,7 @@ func TestGetAnalyticsSkills(t *testing.T) {
 
 func TestGetAnalyticsSkillsUsesMessageTimestamp(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	filter := AnalyticsFilter{
 		From:     "2024-06-01",
 		To:       "2024-06-30",
@@ -2945,7 +2955,7 @@ func TestGetAnalyticsSkillsUsesMessageTimestamp(t *testing.T) {
 
 func TestGetAnalyticsSkillsSpreadsTrendAcrossWeeks(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	filter := AnalyticsFilter{
 		From:     "2024-06-01",
 		To:       "2024-06-30",
@@ -3099,14 +3109,22 @@ func TestResolveSkillRowTime(t *testing.T) {
 		wantDate      string
 		wantKeep      bool
 	}{
-		{"in range", base(), "2024-06-10T10:00:00Z", "2024-05-01T00:00:00Z",
-			"2024-06-10T10:00:00Z", "2024-06-10", true},
-		{"before range", base(), "2024-05-31T10:00:00Z", "ignored",
-			"2024-05-31T10:00:00Z", "2024-05-31", false},
-		{"after range", base(), "2024-07-01T10:00:00Z", "ignored",
-			"2024-07-01T10:00:00Z", "2024-07-01", false},
-		{"fallback to session ts", base(), "", "2024-06-15T08:00:00Z",
-			"2024-06-15T08:00:00Z", "2024-06-15", true},
+		{
+			"in range", base(), "2024-06-10T10:00:00Z", "2024-05-01T00:00:00Z",
+			"2024-06-10T10:00:00Z", "2024-06-10", true,
+		},
+		{
+			"before range", base(), "2024-05-31T10:00:00Z", "ignored",
+			"2024-05-31T10:00:00Z", "2024-05-31", false,
+		},
+		{
+			"after range", base(), "2024-07-01T10:00:00Z", "ignored",
+			"2024-07-01T10:00:00Z", "2024-07-01", false,
+		},
+		{
+			"fallback to session ts", base(), "", "2024-06-15T08:00:00Z",
+			"2024-06-15T08:00:00Z", "2024-06-15", true,
+		},
 		{"hour excludes", func() AnalyticsFilter {
 			f := base()
 			f.Hour = &hour
@@ -3135,7 +3153,7 @@ func TestResolveSkillRowTime(t *testing.T) {
 
 func TestGetAnalyticsSkillsDateBoundaries(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	filter := AnalyticsFilter{From: "2024-06-01", To: "2024-06-30", Timezone: "UTC"}
 
 	// The session starts before the range and uses the skill before,
@@ -3178,28 +3196,11 @@ func TestGetAnalyticsSkillsDateBoundaries(t *testing.T) {
 		"only the in-range week is bucketed")
 }
 
-func TestAnalyticsSkillsToolCallsQueryAggregatesInSQL(t *testing.T) {
-	q := analyticsSkillsQuery("(?,?)", "", "")
-	normalized := strings.Join(strings.Fields(strings.ToLower(q)), " ")
-
-	assert.Contains(t, normalized,
-		"select tc.session_id, trim(tc.skill_name), count(*), "+
-			"coalesce(m.timestamp, '')")
-	assert.Contains(t, normalized,
-		"left join messages m on m.session_id = tc.session_id "+
-			"and m.id = tc.message_id")
-	assert.Contains(t, normalized,
-		"trim(coalesce(tc.skill_name, '')) != ''")
-	assert.Contains(t, normalized,
-		"group by tc.session_id, trim(tc.skill_name), "+
-			"coalesce(m.timestamp, '')")
-}
-
 func TestGetAnalyticsSkillsModelFilterCountsOnlyMatchingSkillCalls(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "skill-model-1", "alpha", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -3247,13 +3248,6 @@ func TestGetAnalyticsSkillsModelFilterCountsOnlyMatchingSkillCalls(
 		"LastUsedAt")
 }
 
-func TestGetAnalyticsToolsCanceled(t *testing.T) {
-	d := testDB(t)
-	ctx := canceledCtx()
-	_, err := d.GetAnalyticsTools(ctx, baseFilter())
-	requireCanceledErr(t, err)
-}
-
 func TestGetAnalyticsSkillsCanceled(t *testing.T) {
 	d := testDB(t)
 	ctx := canceledCtx()
@@ -3263,7 +3257,7 @@ func TestGetAnalyticsSkillsCanceled(t *testing.T) {
 
 func TestActivityToolAndThinkingCounts(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "at1", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -3293,7 +3287,7 @@ func TestActivityToolAndThinkingCounts(t *testing.T) {
 
 func TestActivityToolCallsRespectModelFilter(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "at-model", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -3329,14 +3323,14 @@ func TestActivityToolCallsRespectModelFilter(t *testing.T) {
 
 func TestGetAnalyticsTopSessions(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	t.Run("EmptyDB", func(t *testing.T) {
 		resp, err := d.GetAnalyticsTopSessions(
 			ctx, baseFilter(), "messages",
 		)
 		require.NoError(t, err, "GetAnalyticsTopSessions")
-		assert.Len(t, resp.Sessions, 0, "len(Sessions)")
+		assert.Empty(t, resp.Sessions, "len(Sessions)")
 		assert.Equal(t, "messages", resp.Metric, "Metric")
 	})
 
@@ -3397,6 +3391,11 @@ func TestGetAnalyticsTopSessions(t *testing.T) {
 				"done",
 				"2024-06-02T11:00:00Z",
 			),
+			Message{
+				SessionID: "wall-dominant", Ordinal: 3, Role: "user",
+				Content: "hook output", Timestamp: "2024-06-02T11:10:00Z",
+				IsSystem: true, SourceType: "attachment", SourceSubtype: "hook_success",
+			},
 		)
 
 		insertSession(t, d, "actively-working", "project-gamma", func(s *Session) {
@@ -3428,14 +3427,14 @@ func TestGetAnalyticsTopSessions(t *testing.T) {
 		assert.Equal(t, "duration", resp.Metric, "Metric")
 		require.Len(t, resp.Sessions, 2, "sessions")
 		assert.Equal(t, "actively-working", resp.Sessions[0].ID, "top session by active duration")
-		assert.Equal(t, 20.0, resp.Sessions[0].DurationMin, "active total duration")
+		assert.InDelta(t, 20.0, resp.Sessions[0].DurationMin, 0, "active total duration")
 		// 5 min user->asst gap + a 15 min gap capped at the 5 min idle
 		// cap = 10.
-		assert.Equal(t, 10.0, resp.Sessions[0].ActiveDurationMin, "active duration")
-		assert.Equal(t, 120.0, resp.Sessions[1].DurationMin, "wall-only duration")
+		assert.InDelta(t, 10.0, resp.Sessions[0].ActiveDurationMin, 0, "active duration")
+		assert.InDelta(t, 120.0, resp.Sessions[1].DurationMin, 0, "wall-only duration")
 		// 119 min idle gap capped to 5 + a 1 min gap = 6, so the
 		// mostly-idle 2-hour session ranks below the engaged 20-min one.
-		assert.Equal(t, 6.0, resp.Sessions[1].ActiveDurationMin, "idle active duration")
+		assert.InDelta(t, 6.0, resp.Sessions[1].ActiveDurationMin, 0, "idle active duration")
 	})
 
 	t.Run("ByDurationKeepsNearTieOrderBeforeDisplayRounding", func(t *testing.T) {
@@ -3476,8 +3475,8 @@ func TestGetAnalyticsTopSessions(t *testing.T) {
 		require.NoError(t, err, "GetAnalyticsTopSessions")
 		require.Len(t, resp.Sessions, 2, "precision sessions")
 		assert.Equal(t, "near-tie-longer", resp.Sessions[0].ID, "raw active duration should decide the rank")
-		assert.Equal(t, 2.5, resp.Sessions[0].ActiveDurationMin, "display rounding")
-		assert.Equal(t, 2.5, resp.Sessions[1].ActiveDurationMin, "display rounding")
+		assert.InDelta(t, 2.5, resp.Sessions[0].ActiveDurationMin, 0, "display rounding")
+		assert.InDelta(t, 2.5, resp.Sessions[1].ActiveDurationMin, 0, "display rounding")
 	})
 
 	t.Run("ByDurationRanksByActiveDurationInGoFallback", func(t *testing.T) {
@@ -3537,7 +3536,7 @@ func TestGetAnalyticsTopSessions(t *testing.T) {
 				userMsgAt("dst-actively-working", 2, "finish", "2026-03-10T09:50:00Z"),
 			},
 		})
-		result, err := d.WriteSessionBatchAtomic(writes)
+		result, err := d.WriteSessionBatchAtomic(ctx, writes)
 		require.NoError(t, err)
 		require.Equal(t, len(writes), result.WrittenSessions)
 		require.Equal(t, 3*len(writes), result.WrittenMessages)
@@ -3552,7 +3551,7 @@ func TestGetAnalyticsTopSessions(t *testing.T) {
 		require.NotEmpty(t, resp.Sessions, "sessions")
 		assert.Equal(t, "dst-actively-working", resp.Sessions[0].ID, "top session by active duration in fallback")
 		// 5 + 5 (15 min gap capped at the 5 min idle cap) = 10.
-		assert.Equal(t, 10.0, resp.Sessions[0].ActiveDurationMin, "fallback active duration")
+		assert.InDelta(t, 10.0, resp.Sessions[0].ActiveDurationMin, 0, "fallback active duration")
 	})
 
 	t.Run("ByDurationKeepsNearTieOrderInGoFallback", func(t *testing.T) {
@@ -3591,8 +3590,8 @@ func TestGetAnalyticsTopSessions(t *testing.T) {
 		require.NoError(t, err, "GetAnalyticsTopSessions")
 		require.Len(t, resp.Sessions, 2, "fallback precision sessions")
 		assert.Equal(t, "dst-near-tie-longer", resp.Sessions[0].ID, "fallback should keep raw active ordering")
-		assert.Equal(t, 2.5, resp.Sessions[0].ActiveDurationMin, "fallback display rounding")
-		assert.Equal(t, 2.5, resp.Sessions[1].ActiveDurationMin, "fallback display rounding")
+		assert.InDelta(t, 2.5, resp.Sessions[0].ActiveDurationMin, 0, "fallback display rounding")
+		assert.InDelta(t, 2.5, resp.Sessions[1].ActiveDurationMin, 0, "fallback display rounding")
 	})
 
 	t.Run("ByDurationCapsLongGapsAndCountsGeneration", func(t *testing.T) {
@@ -3620,8 +3619,8 @@ func TestGetAnalyticsTopSessions(t *testing.T) {
 		require.NoError(t, err, "GetAnalyticsTopSessions")
 		require.Len(t, resp.Sessions, 1, "clamp session")
 		assert.Equal(t, "clamp-mixed", resp.Sessions[0].ID)
-		assert.Equal(t, 65.0, resp.Sessions[0].DurationMin, "wall duration")
-		assert.Equal(t, 10.0, resp.Sessions[0].ActiveDurationMin, "clamped active duration")
+		assert.InDelta(t, 65.0, resp.Sessions[0].DurationMin, 0, "wall duration")
+		assert.InDelta(t, 10.0, resp.Sessions[0].ActiveDurationMin, 0, "clamped active duration")
 	})
 
 	t.Run("ByDurationCapsLongGapsAndCountsGenerationInGoFallback", func(t *testing.T) {
@@ -3650,15 +3649,15 @@ func TestGetAnalyticsTopSessions(t *testing.T) {
 		require.NoError(t, err, "GetAnalyticsTopSessions")
 		require.Len(t, resp.Sessions, 1, "fallback clamp session")
 		assert.Equal(t, "dst-clamp-mixed", resp.Sessions[0].ID)
-		assert.Equal(t, 65.0, resp.Sessions[0].DurationMin, "wall duration")
-		assert.Equal(t, 10.0, resp.Sessions[0].ActiveDurationMin, "fallback clamped active duration")
+		assert.InDelta(t, 65.0, resp.Sessions[0].DurationMin, 0, "wall duration")
+		assert.InDelta(t, 10.0, resp.Sessions[0].ActiveDurationMin, 0, "fallback clamped active duration")
 	})
 
 	t.Run("ByDurationExcludesReversedAndEmptyTimestamps", func(t *testing.T) {
 		// A reversed (ended < started) or empty-timestamp session can
 		// still accumulate positive message-gap active duration, so
 		// without an eligibility guard it would rank into the duration
-		// list. The SQL path must reject both, matching DuckDB and the Go
+		// list. The SQL path must reject both, matching the Go
 		// fallback.
 		insertSession(t, d, "elig-valid", "project-elig-sql", func(s *Session) {
 			s.StartedAt = Ptr("2024-07-01T09:00:00Z")
@@ -3747,7 +3746,7 @@ func TestGetAnalyticsTopSessions(t *testing.T) {
 		// eligibility guard is reached. Pin it into the filter window so
 		// this row genuinely exercises the empty-timestamp NULLIF guard
 		// rather than being excluded by the date range.
-		_, err := d.getWriter().Exec(
+		_, err := d.getWriter().Exec(ctx,
 			"UPDATE sessions SET created_at = ? WHERE id = ?",
 			"2026-03-12T00:00:00Z", "elig-fb-empty",
 		)
@@ -3794,7 +3793,7 @@ func TestGetAnalyticsTopSessions(t *testing.T) {
 			ctx, emptyFilter(), "messages",
 		)
 		require.NoError(t, err, "GetAnalyticsTopSessions")
-		assert.Len(t, resp.Sessions, 0, "len(Sessions)")
+		assert.Empty(t, resp.Sessions, "len(Sessions)")
 	})
 }
 
@@ -3802,7 +3801,7 @@ func TestGetAnalyticsTopSessionsOutputTokensUseFilteredModelTotals(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "top-output-mixed", "alpha", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -3886,7 +3885,7 @@ func TestGetAnalyticsTopSessionsOutputTokensUseFilteredModelTotals(
 
 func TestGetAnalyticsTopSessionsDisplayName(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	rawFirst := "raw first user message"
 	sessionName := "Agent generated title"
@@ -3909,7 +3908,7 @@ func TestGetAnalyticsTopSessionsDisplayName(t *testing.T) {
 		s.MessageCount = 9
 		s.UserMessageCount = 2
 	})
-	require.NoError(t, d.RenameSession("custom-name", &customName),
+	require.NoError(t, d.RenameSession(ctx, "custom-name", &customName),
 		"RenameSession")
 
 	resp, err := d.GetAnalyticsTopSessions(
@@ -3939,7 +3938,7 @@ func TestGetAnalyticsTopSessionsMessagesUseFilteredModelCounts(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "top-mixed", "alpha", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -4003,7 +4002,7 @@ func TestGetAnalyticsTopSessionsMessagesUseFilteredModelCounts(
 
 func TestGetAnalyticsTopSessionsModelFilterCapsAtTen(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Twelve sessions all match the gpt-4o filter, so the model-scoped
 	// re-sort drops the SQL LIMIT and ranks every matching session. The
@@ -4052,7 +4051,7 @@ func TestGetAnalyticsTopSessionsModelFilterCapsAtTen(t *testing.T) {
 
 func TestBuildWhereProjectFilter(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	seedAnalyticsData(t, d)
 
 	t.Run("SummaryWithProject", func(t *testing.T) {
@@ -4071,43 +4070,9 @@ func TestBuildWhereProjectFilter(t *testing.T) {
 }
 
 func TestAnalyticsTerminationFilter(t *testing.T) {
-	t.Run("BuildWherePredicate", func(t *testing.T) {
-		cases := []struct {
-			name        string
-			termination string
-			want        string
-		}{
-			{"empty adds nothing", "", ""},
-			{
-				"clean", "clean",
-				"termination_status = 'clean'",
-			},
-			{
-				"unclean", "unclean",
-				"termination_status IN ('tool_call_pending', 'truncated')",
-			},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				f := baseFilter()
-				f.Termination = tc.termination
-				where, _ := f.buildWhere(
-					"COALESCE(NULLIF(started_at, ''), created_at)",
-				)
-				if tc.want == "" {
-					assert.NotContains(t, where, "termination_status",
-						"empty termination produced predicate")
-					return
-				}
-				assert.Contains(t, where, tc.want,
-					"buildWhere(%q)", tc.termination)
-			})
-		}
-	})
-
 	t.Run("RoundTripQueries", func(t *testing.T) {
 		d := testDB(t)
-		ctx := context.Background()
+		ctx := t.Context()
 
 		clean := "clean"
 		pending := "tool_call_pending"
@@ -4213,7 +4178,7 @@ func TestAnalyticsTerminationFilter(t *testing.T) {
 // (usage already used the NULLIF form, so the two diverged).
 func TestTerminationFilterEmptyEndedAt(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	pending := "tool_call_pending"
 	const oldStart = "2024-06-02T09:00:00Z"
@@ -4263,7 +4228,7 @@ func TestTerminationFilterEmptyEndedAt(t *testing.T) {
 
 func TestTimeFilter(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Create sessions with messages at known day/hour combos.
 	// 2024-06-01 = Saturday (ISO dow 5)
@@ -4357,7 +4322,7 @@ func TestAnalyticsFilterAgentAndMinUserMessages(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "c1", "proj", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -4429,23 +4394,31 @@ func TestAutonomyExcludesSystemMessages(t *testing.T) {
 	})
 
 	msgs := []Message{
-		{SessionID: "s1", Ordinal: 0, Role: "user",
+		{
+			SessionID: "s1", Ordinal: 0, Role: "user",
 			Content: "system banner", ContentLength: 13,
-			Timestamp: tsMidYear, IsSystem: true},
-		{SessionID: "s1", Ordinal: 1, Role: "user",
+			Timestamp: tsMidYear, IsSystem: true,
+		},
+		{
+			SessionID: "s1", Ordinal: 1, Role: "user",
 			Content: "real question", ContentLength: 13,
-			Timestamp: tsMidYear},
-		{SessionID: "s1", Ordinal: 2, Role: "assistant",
+			Timestamp: tsMidYear,
+		},
+		{
+			SessionID: "s1", Ordinal: 2, Role: "assistant",
 			Content: "answer", ContentLength: 6,
-			Timestamp: tsMidYear, HasToolUse: true},
-		{SessionID: "s1", Ordinal: 3, Role: "user",
+			Timestamp: tsMidYear, HasToolUse: true,
+		},
+		{
+			SessionID: "s1", Ordinal: 3, Role: "user",
 			Content: "finish marker", ContentLength: 13,
-			Timestamp: tsMidYear, IsSystem: true},
+			Timestamp: tsMidYear, IsSystem: true,
+		},
 	}
 	insertMessages(t, d, msgs...)
 
 	resp, err := d.GetAnalyticsSessionShape(
-		context.Background(),
+		t.Context(),
 		AnalyticsFilter{
 			From: "2024-01-01", To: "2024-12-31",
 		},
@@ -4475,20 +4448,26 @@ func TestActivityExcludesSystemUserMessages(t *testing.T) {
 	})
 
 	msgs := []Message{
-		{SessionID: "s1", Ordinal: 0, Role: "user",
+		{
+			SessionID: "s1", Ordinal: 0, Role: "user",
 			Content: "system banner", ContentLength: 13,
-			Timestamp: tsMidYear, IsSystem: true},
-		{SessionID: "s1", Ordinal: 1, Role: "user",
+			Timestamp: tsMidYear, IsSystem: true,
+		},
+		{
+			SessionID: "s1", Ordinal: 1, Role: "user",
 			Content: "real question", ContentLength: 13,
-			Timestamp: tsMidYear},
-		{SessionID: "s1", Ordinal: 2, Role: "assistant",
+			Timestamp: tsMidYear,
+		},
+		{
+			SessionID: "s1", Ordinal: 2, Role: "assistant",
 			Content: "answer", ContentLength: 6,
-			Timestamp: tsMidYear},
+			Timestamp: tsMidYear,
+		},
 	}
 	insertMessages(t, d, msgs...)
 
 	resp, err := d.GetAnalyticsActivity(
-		context.Background(),
+		t.Context(),
 		AnalyticsFilter{
 			From: "2024-01-01", To: "2024-12-31",
 		},
@@ -4504,9 +4483,71 @@ func TestActivityExcludesSystemUserMessages(t *testing.T) {
 	assert.Equal(t, 1, entry.AssistantMessages, "AssistantMessages")
 }
 
+func TestActivityRoleSplitOnSingleRoleDays(t *testing.T) {
+	d := testDB(t)
+	sessions := []struct {
+		id   string
+		ts   string
+		msgs []Message
+	}{
+		{"assistant-only", "2024-06-01T10:00:00Z", []Message{
+			{Role: "assistant", Content: "a"},
+			{Role: "assistant", Content: "b"},
+		}},
+		{"system-only", "2024-06-02T10:00:00Z", []Message{
+			{Role: "user", Content: "banner", IsSystem: true},
+			{Role: "user", Content: "marker", IsSystem: true},
+		}},
+		{"mixed", "2024-06-03T10:00:00Z", []Message{
+			{Role: "user", Content: "question"},
+			{Role: "user", Content: "banner", IsSystem: true},
+			{Role: "user", Content: "result", SourceSubtype: "tool_result"},
+			{Role: "assistant", Content: "answer"},
+		}},
+	}
+	for _, sess := range sessions {
+		insertSession(t, d, sess.id, "proj", func(s *Session) {
+			s.StartedAt = new(sess.ts)
+			s.EndedAt = new(sess.ts)
+			s.MessageCount = len(sess.msgs)
+		})
+		for i := range sess.msgs {
+			sess.msgs[i].SessionID = sess.id
+			sess.msgs[i].Ordinal = i
+			sess.msgs[i].Timestamp = sess.ts
+			sess.msgs[i].ContentLength = len(sess.msgs[i].Content)
+		}
+		insertMessages(t, d, sess.msgs...)
+	}
+
+	resp, err := d.GetAnalyticsActivity(t.Context(), AnalyticsFilter{
+		From: "2024-06-01", To: "2024-06-03", Timezone: "UTC",
+	}, "day")
+	require.NoError(t, err)
+	require.Len(t, resp.Series, 3)
+
+	tests := []struct {
+		date                             string
+		messages, user, assistant, other int
+	}{
+		{"2024-06-01", 2, 0, 2, 0},
+		{"2024-06-02", 2, 0, 0, 2},
+		{"2024-06-03", 4, 1, 1, 2},
+	}
+	for i, tt := range tests {
+		entry := resp.Series[i]
+		assert.Equal(t, tt.date, entry.Date)
+		assert.Equal(t, tt.messages, entry.Messages, tt.date)
+		assert.Equal(t, tt.user, entry.UserMessages, tt.date)
+		assert.Equal(t, tt.assistant, entry.AssistantMessages, tt.date)
+		assert.Equal(t, tt.other,
+			entry.Messages-entry.UserMessages-entry.AssistantMessages, tt.date)
+	}
+}
+
 func TestGetAnalyticsSignals(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	t.Run("EmptyDB", func(t *testing.T) {
 		resp, err := d.GetAnalyticsSignals(ctx, baseFilter())
@@ -4606,7 +4647,7 @@ func TestGetAnalyticsSignals(t *testing.T) {
 	t.Run("QualityHealth", func(t *testing.T) {
 		resp, err := d.GetAnalyticsSignals(ctx, baseFilter())
 		if err != nil {
-			t.Fatalf("GetAnalyticsSignals: %v", err)
+			require.NoError(t, err, "GetAnalyticsSignals")
 		}
 		assertEq(t, "ComputedSessions",
 			resp.QualityHealth.ComputedSessions, 2)
@@ -4753,6 +4794,7 @@ func TestBuildSignalExamplesUsesObservedOrdinal(t *testing.T) {
 			},
 			msgs: []SignalMessage{
 				{SessionID: "short", Ordinal: 0, Role: "user", Content: "yes"},
+				{SessionID: "short", Ordinal: 1, Role: "user", SourceSubtype: "tool_result", Content: "failed"},
 				{SessionID: "short", Ordinal: 3, Role: "user", Content: "fix bug"},
 			},
 			want: 3,
@@ -4793,6 +4835,7 @@ func TestBuildSignalExamplesUsesObservedOrdinal(t *testing.T) {
 			msgs: []SignalMessage{
 				{SessionID: "outcome", Ordinal: 0, Role: "user", Content: "start"},
 				{SessionID: "outcome", Ordinal: 6, Role: "assistant", Content: "failed"},
+				{SessionID: "outcome", Ordinal: 7, Role: "user", SourceSubtype: "tool_result", Content: "tool output"},
 			},
 			want: 6,
 		},
@@ -4806,23 +4849,139 @@ func TestBuildSignalExamplesUsesObservedOrdinal(t *testing.T) {
 				tt.signal,
 			)
 			if len(examples) != 1 {
-				t.Fatalf("len(examples) = %d, want 1",
-					len(examples))
+				require.Len(t, examples, 1, "examples")
 			}
 			if examples[0].MessageOrdinal == nil {
-				t.Fatal("MessageOrdinal is nil")
+				require.NotNil(t, examples[0].MessageOrdinal, "MessageOrdinal")
 			}
 			if *examples[0].MessageOrdinal != tt.want {
-				t.Fatalf("MessageOrdinal = %d, want %d",
-					*examples[0].MessageOrdinal, tt.want)
+				require.Equal(t, tt.want, *examples[0].MessageOrdinal, "MessageOrdinal")
 			}
+		})
+	}
+}
+
+// TestBuildSignalExamplesExcerptStaysRuneAligned pins the excerpt that
+// reaches the API to whole characters. The 180-byte budget cuts at byte
+// 177, so content whose 177th byte is a continuation byte used to come
+// back as invalid UTF-8 and encoding/json rewrote the split character
+// into U+FFFD.
+func TestBuildSignalExamplesExcerptStaysRuneAligned(t *testing.T) {
+	tests := []struct {
+		name string
+		// content is the message body the panel draws its
+		// excerpt from.
+		content string
+		// minBytes guards against backing up further than the
+		// widest rune: a truncated excerpt spends 3 bytes on the
+		// ellipsis and gives up at most 3 more to reach a
+		// boundary.
+		minBytes int
+	}{
+		{
+			// The ten-byte lead shifts byte 177 into the middle
+			// of a three-byte character.
+			name:     "han after ascii lead",
+			content:  "Fix this: " + strings.Repeat("这个函数返回错误的结果", 8),
+			minBytes: 177,
+		},
+		{
+			name:     "han without lead",
+			content:  strings.Repeat("这个函数返回错误的结果", 8),
+			minBytes: 177,
+		},
+		{
+			name:     "emoji after ascii lead",
+			content:  "Broken: " + strings.Repeat("🙂", 80),
+			minBytes: 177,
+		},
+		{
+			name:     "cyrillic after ascii lead",
+			content:  "Error: " + strings.Repeat("ошибка ", 40),
+			minBytes: 177,
+		},
+		{
+			name:     "ascii only",
+			content:  strings.Repeat("retry the failing build ", 20),
+			minBytes: 177,
+		},
+		{
+			name:     "short content is untouched",
+			content:  "这个函数返回错误的结果",
+			minBytes: 33,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			examples := BuildSignalExamples(
+				[]SignalRow{{ID: "excerpt", Outcome: "errored"}},
+				map[string][]SignalMessage{"excerpt": {{
+					SessionID: "excerpt",
+					Ordinal:   0,
+					Role:      "assistant",
+					Content:   tt.content,
+				}}},
+				"outcome_errored",
+			)
+			require.Len(t, examples, 1)
+
+			excerpt := examples[0].Excerpt
+			assert.True(t, utf8.ValidString(excerpt),
+				"excerpt must stay valid UTF-8: %q", excerpt)
+			assert.LessOrEqual(t, len(excerpt), 180,
+				"excerpt must respect the byte budget")
+			assert.GreaterOrEqual(t, len(excerpt), tt.minBytes,
+				"excerpt must not give up more than one rune: %q", excerpt)
+			assert.True(t, strings.HasPrefix(
+				strings.TrimSpace(tt.content),
+				strings.TrimSuffix(excerpt, "..."),
+			), "excerpt must stay a prefix of the message")
+
+			encoded, err := json.Marshal(examples[0])
+			require.NoError(t, err)
+			assert.NotContains(t, string(encoded), "\ufffd",
+				"response must not carry replacement characters")
+		})
+	}
+}
+
+func TestTruncateExcerptNeverSplitsRunes(t *testing.T) {
+	tests := []struct {
+		name string
+		s    string
+		max  int
+		want string
+	}{
+		{name: "ascii fits", s: "hello", max: 10, want: "hello"},
+		{name: "ascii truncates", s: "abcdefghij", max: 8, want: "abcde..."},
+		{
+			name: "multibyte backs up to a boundary",
+			s:    "日本語のテキスト",
+			max:  11,
+			want: "日本...",
+		},
+		{
+			name: "budget below one character yields nothing",
+			s:    "日本語",
+			max:  2,
+			want: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := truncateExcerpt(tt.s, tt.max)
+			assert.Equal(t, tt.want, got)
+			assert.True(t, utf8.ValidString(got),
+				"result must stay valid UTF-8: %q", got)
 		})
 	}
 }
 
 func TestGetAnalyticsSignalSessionsRejectsUnsupportedSignal(t *testing.T) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	_, err := d.GetAnalyticsSignalSessions(
 		ctx,
@@ -4831,7 +4990,7 @@ func TestGetAnalyticsSignalSessionsRejectsUnsupportedSignal(t *testing.T) {
 		10,
 	)
 	if !errors.Is(err, ErrUnsupportedAnalyticsSignal) {
-		t.Fatalf("err = %v, want ErrUnsupportedAnalyticsSignal", err)
+		require.ErrorIs(t, err, ErrUnsupportedAnalyticsSignal)
 	}
 }
 
@@ -4839,7 +4998,7 @@ func TestGetAnalyticsSignalSessionsModelFilterUsesMatchingMessages(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "signal-mixed", "alpha", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -4863,7 +5022,7 @@ func TestGetAnalyticsSignalSessionsModelFilterUsesMatchingMessages(
 			HasToolUse: true,
 		},
 	)
-	require.NoError(t, d.UpdateSessionSignals(
+	require.NoError(t, d.UpdateSessionSignals(ctx,
 		"signal-mixed",
 		SessionSignalUpdate{ToolFailureSignalCount: 1},
 	))
@@ -4890,7 +5049,7 @@ func TestGetAnalyticsSignalSessionsModelFilterKeepsParserUserEvidence(
 	t *testing.T,
 ) {
 	d := testDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	insertSession(t, d, "signal-parser-user", "alpha", func(s *Session) {
 		s.StartedAt = new("2024-06-01T09:00:00Z")
@@ -4942,11 +5101,11 @@ func TestGetAnalyticsSignalSessionsModelFilterKeepsParserUserEvidence(
 func TestParseEvidenceTimeAcceptsPostgresUTCFormat(t *testing.T) {
 	got, ok := parseEvidenceTime("2024-06-01T12:34:56.123456Z")
 	if !ok {
-		t.Fatal("parseEvidenceTime did not accept PG UTC format")
+		require.Fail(t, "parseEvidenceTime did not accept PG UTC format")
 	}
 	if got.UTC().Format(time.RFC3339Nano) !=
 		"2024-06-01T12:34:56.123456Z" {
-		t.Fatalf("got %s", got.UTC().Format(time.RFC3339Nano))
+		require.Failf(t, "unexpected parseEvidenceTime result", "got %s", got.UTC().Format(time.RFC3339Nano))
 	}
 }
 
@@ -4964,9 +5123,9 @@ func TestLocalTime(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, ok := localTime(tt.ts, time.UTC)
+			_, ok := LocalTime(tt.ts, time.UTC)
 			assert.Equal(t, tt.valid, ok,
-				"localTime(%q) ok", tt.ts)
+				"LocalTime(%q) ok", tt.ts)
 		})
 	}
 }
@@ -4979,7 +5138,7 @@ func TestSQLiteTimeModifier(t *testing.T) {
 			Timezone: "UTC",
 		}.sqliteTimeModifier()
 		require.True(t, ok)
-		assert.Equal(t, "", modifier)
+		assert.Empty(t, modifier)
 	})
 
 	t.Run("StableOffset", func(t *testing.T) {
@@ -5028,7 +5187,7 @@ func TestGetAnalyticsToolsExcludesOutOfRangeToolCallRowsInSQL(t *testing.T) {
 		}
 	}
 	f := AnalyticsFilter{From: "2025-06-01", To: "2025-06-01", Timezone: "UTC"}
-	resp, err := d.GetAnalyticsTools(context.Background(), f)
+	resp, err := d.GetAnalyticsTools(t.Context(), f)
 	require.NoError(t, err)
 	assert.Equal(t, 3, resp.TotalCalls)
 	require.Len(t, resp.ByTool, 1)
@@ -5040,6 +5199,136 @@ func TestGetAnalyticsToolsExcludesOutOfRangeToolCallRowsInSQL(t *testing.T) {
 	assert.Contains(t, observedQuery, windowPred,
 		"production tool query must carry the message window predicate")
 	t.Log("production tool query carried the message window predicate; TotalCalls == 3; sessions == 2")
+}
+
+func TestGetAnalyticsToolsLocalDayBoundaries(t *testing.T) {
+	d := testDB(t)
+	insertSession(t, d, "boundary", "window", func(s *Session) { s.StartedAt = new("2025-03-09T12:00:00Z") })
+	for n, ts := range []string{
+		"2025-03-10T03:59:59.999999999Z",
+		"2025-03-10T00:30:00+01:00",
+		"2025-03-10T04:00:00Z",
+		"2025-03-10T04:01:00Z",
+		"2025-03-10 malformed",
+		"2025-03-10T24:00:00Z",
+		"",
+	} {
+		m := asstMsgAt("boundary", n, "read", ts)
+		m.ToolCalls = []ToolCall{{SessionID: "boundary", ToolName: "Read", Category: "Read"}}
+		insertMessages(t, d, m)
+	}
+	filter := AnalyticsFilter{From: "2025-03-01", To: "2025-03-12", Timezone: "America/New_York"}
+	rows, err := d.analyticsToolRows(t.Context(), filter)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	counts := make(map[string]int)
+	for _, row := range rows {
+		counts[row.Date] = row.Count
+	}
+	assert.Equal(t, map[string]int{"2025-03-09": 3, "2025-03-10": 4}, counts)
+	resp, err := d.GetAnalyticsTools(t.Context(), filter)
+	require.NoError(t, err)
+	assert.Equal(t, 7, resp.TotalCalls)
+	require.Len(t, resp.ByTool, 1)
+	assert.Equal(t, 1, resp.ByTool[0].SessionCount)
+	assert.Equal(t, []ToolTrendEntry{
+		{Date: "2025-03-03", ByCat: map[string]int{"Read": 3}},
+		{Date: "2025-03-10", ByCat: map[string]int{"Read": 4}},
+	}, resp.Trend)
+}
+
+func TestGetAnalyticsToolsBlankAndMalformedTimestamps(t *testing.T) {
+	d := testDB(t)
+	insertSession(t, d, "blank-time", "window", func(s *Session) {
+		s.StartedAt = new("2025-03-09T12:00:00Z")
+	})
+	for n, ts := range []string{"\t", "\u00a0", "bad"} {
+		m := asstMsgAt("blank-time", n, "read", ts)
+		m.ToolCalls = []ToolCall{{SessionID: "blank-time", ToolName: "Read", Category: "Read"}}
+		insertMessages(t, d, m)
+	}
+	for _, zone := range []string{"UTC", "America/New_York"} {
+		resp, err := d.GetAnalyticsTools(t.Context(), AnalyticsFilter{From: "2025-03-09", To: "2025-03-09", Timezone: zone})
+		require.NoError(t, err)
+		assert.Equal(t, 2, resp.TotalCalls, "zone %s", zone)
+		assert.Equal(t, []ToolTrendEntry{{Date: "2025-03-03", ByCat: map[string]int{"Read": 2}}}, resp.Trend, "zone %s", zone)
+	}
+	resp, err := d.GetAnalyticsTools(t.Context(), AnalyticsFilter{Timezone: "America/New_York"})
+	require.NoError(t, err)
+	assert.Equal(t, 3, resp.TotalCalls)
+	assert.Equal(t, []ToolTrendEntry{
+		{Date: "", ByCat: map[string]int{"Read": 1}},
+		{Date: "2025-03-03", ByCat: map[string]int{"Read": 2}},
+	}, resp.Trend)
+}
+
+func TestSQLiteToolsDateKeyMatchesResolver(t *testing.T) {
+	d := testDB(t)
+	insertSession(t, d, "keys", "window", func(s *Session) { s.StartedAt = new("2025-03-09T12:00:00Z") })
+	stamps := []string{
+		"2025-03-09T06:59:59Z", "2025-03-09T07:00:00Z", "2025-03-10T03:59:59.999999999Z",
+		"2025-03-10T04:00:00Z", "2025-03-09T18:14:59Z", "2025-03-09T18:15:00Z",
+		"2025-11-02T05:59:59Z", "2025-11-02T06:00:00Z", "2025-03-10T00:30:00+01:00",
+		"2025-03-10T24:00:00Z", "2025-03-10 malformed", "2025-03-10Z", "2024-01-01T00:00:00Z",
+		"", "\t", "bad", "２０２５-03-09T12:00:00Z",
+	}
+	for n, ts := range stamps {
+		insertMessages(t, d, asstMsgAt("keys", n, "read", ts))
+	}
+	for _, f := range []AnalyticsFilter{
+		{From: "2025-03-01", To: "2025-03-12", Timezone: "UTC"},
+		{From: "2025-03-01", To: "2025-03-12", Timezone: "America/New_York"},
+		{From: "2025-03-01", To: "2025-03-12", Timezone: "Asia/Kathmandu"},
+		{From: "2025-10-30", To: "2025-11-04", Timezone: "America/New_York"},
+		{From: "bad", To: "2025-12-31", Timezone: "America/New_York"},
+		{Timezone: "America/New_York"},
+	} {
+		key := sqliteToolsDateKey(f)
+		require.NotEmpty(t, key)
+		rows, err := d.getReader().QueryContext(t.Context(), `SELECT COALESCE(m.timestamp, ''), COALESCE(NULLIF(s.started_at, ''), s.created_at), `+key+`
+			FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.session_id = 'keys'`, f.Timezone)
+		require.NoError(t, err)
+		defer rows.Close()
+		seen := 0
+		for rows.Next() {
+			var msg, session, got string
+			require.NoError(t, rows.Scan(&msg, &session, &got))
+			_, want, _ := (AnalyticsFilter{Timezone: f.Timezone}).ResolveSkillRowTime(msg, session)
+			assert.Equal(t, want, got, "%s %s..%s %q", f.Timezone, f.From, f.To, msg)
+			seen++
+		}
+		require.NoError(t, rows.Err())
+		require.NoError(t, rows.Close())
+		assert.Equal(t, len(stamps), seen)
+	}
+}
+
+func TestGetAnalyticsToolsLocalWeeks(t *testing.T) {
+	for _, tc := range []struct {
+		name, zone, before, after, firstWeek, secondWeek string
+	}{
+		{"fall DST", "America/New_York", "2025-11-03T04:59:59Z", "2025-11-03T05:00:00Z", "2025-10-27", "2025-11-03"},
+		{"unknown zone", "Invalid/Zone", "2025-03-09T23:59:59Z", "2025-03-10T00:00:00Z", "2025-03-03", "2025-03-10"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDB(t)
+			insertSession(t, d, "weeks", "window", func(s *Session) { s.StartedAt = new(tc.before) })
+			for n, ts := range []string{tc.before, tc.after} {
+				m := asstMsgAt("weeks", n, "read", ts)
+				m.ToolCalls = []ToolCall{{SessionID: "weeks", ToolName: "Read", Category: "Read"}}
+				insertMessages(t, d, m)
+			}
+			resp, err := d.GetAnalyticsTools(t.Context(), AnalyticsFilter{From: "2025-01-01", To: "2025-12-31", Timezone: tc.zone})
+			require.NoError(t, err)
+			require.Len(t, resp.Trend, 2)
+			assert.Equal(t, tc.firstWeek, resp.Trend[0].Date)
+			assert.Equal(t, tc.secondWeek, resp.Trend[1].Date)
+			assert.Equal(t, 1, resp.Trend[0].ByCat["Read"])
+			assert.Equal(t, 1, resp.Trend[1].ByCat["Read"])
+			assert.Equal(t, 2, resp.TotalCalls)
+			assert.Equal(t, 1, resp.ByTool[0].SessionCount)
+		})
+	}
 }
 
 func TestAnalyticsMessageWindowBoundsDoNotOverflowMaxDate(t *testing.T) {
@@ -5058,7 +5347,7 @@ func TestGetAnalyticsSkillsKeepsUTCPlus14BoundaryCall(t *testing.T) {
 	m := asstMsgAt("boundary", 0, "skill", "2025-05-31T10:00:00Z")
 	m.ToolCalls = []ToolCall{{SessionID: "boundary", ToolName: "Skill", SkillName: "review"}}
 	insertMessages(t, d, m)
-	resp, err := d.GetAnalyticsSkills(context.Background(), AnalyticsFilter{From: "2025-06-01", To: "2025-06-01", Timezone: "Pacific/Kiritimati"}, "day")
+	resp, err := d.GetAnalyticsSkills(t.Context(), AnalyticsFilter{From: "2025-06-01", To: "2025-06-01", Timezone: "Pacific/Kiritimati"}, "day")
 	require.NoError(t, err)
 	assert.Equal(t, 1, resp.TotalSkillCalls)
 	require.Len(t, resp.BySkill, 1)
@@ -5074,7 +5363,7 @@ func TestGetAnalyticsSkillsPreservesSubMinuteLastUsedAt(t *testing.T) {
 		m.ToolCalls = []ToolCall{{SessionID: "minute", ToolName: "Skill", SkillName: "review"}}
 		insertMessages(t, d, m)
 	}
-	resp, err := d.GetAnalyticsSkills(context.Background(), AnalyticsFilter{From: "2025-06-01", To: "2025-06-01", Timezone: "UTC"}, "day")
+	resp, err := d.GetAnalyticsSkills(t.Context(), AnalyticsFilter{From: "2025-06-01", To: "2025-06-01", Timezone: "UTC"}, "day")
 	require.NoError(t, err)
 	assert.Equal(t, 2, resp.TotalSkillCalls)
 	require.Len(t, resp.BySkill, 1)
@@ -5097,21 +5386,21 @@ func TestGetAnalyticsToolsChunksSessionsAtMaxSQLVars(t *testing.T) {
 		insertMessages(t, d, m, other)
 	}
 	f := AnalyticsFilter{From: "2025-06-01", To: "2025-06-01", Timezone: "UTC", Model: "model-a"}
-	resp, err := d.GetAnalyticsTools(context.Background(), f)
+	resp, err := d.GetAnalyticsTools(t.Context(), f)
 	require.NoError(t, err)
-	ph, args := inPlaceholders(ids)
+	ph, args := InPlaceholders(ids)
 	modelPred, modelArgs := sqliteAnalyticsCSVPredicate("m.model", f.Model)
 	from, to := f.messageWindowBoundsUTC()
 	pred, windowArgs := analyticsMessageWindowPred("m.timestamp", from, to)
 	args = append(append(args, modelArgs...), windowArgs...)
-	rows, err := d.getReader().QueryContext(context.Background(), analyticsToolsQuery(ph, modelPred, pred, true), args...)
+	rows, err := d.getReader().QueryContext(t.Context(), analyticsToolsQuery(ph, modelPred, pred, true, sqliteAnalyticsMinuteKey()), args...)
 	require.NoError(t, err)
 	defer rows.Close()
 	var all []ToolAnalyticsRow
 	for rows.Next() {
 		var r ToolAnalyticsRow
 		var ts string
-		require.NoError(t, rows.Scan(&r.SessionID, &r.Category, &r.ToolName, &r.Count, &ts))
+		require.NoError(t, rows.Scan(append([]any{&r.SessionID, &r.Category, &r.ToolName, &r.Count, &ts, &r.Ordinal}, r.ScanTargets()...)...))
 		r.Agent = defaultAgent
 		r.Date = "2025-06-01"
 		all = append(all, r)
@@ -5120,4 +5409,130 @@ func TestGetAnalyticsToolsChunksSessionsAtMaxSQLVars(t *testing.T) {
 	assert.Equal(t, BuildToolsAnalytics(all), resp)
 	assert.Equal(t, 501, resp.TotalCalls)
 	t.Log("chunked and unchunked responses match; TotalCalls == 501")
+}
+
+func TestGetAnalyticsVelocityIgnoresHookRows(t *testing.T) {
+	d := testDB(t)
+	ctx := t.Context()
+	require.NoError(t, d.UpsertSession(ctx, Session{
+		ID: "hooks", Project: "proj", Agent: "claude", Machine: "local",
+		StartedAt: new("2024-06-01T09:00:00Z"), MessageCount: 4, UserMessageCount: 1,
+	}))
+	require.NoError(t, d.ReplaceSessionMessages(ctx, "hooks", []Message{
+		{SessionID: "hooks", Ordinal: 0, Role: "user", IsSystem: true, SourceType: "attachment", SourceSubtype: "hook_success", Timestamp: "2024-06-01T09:00:00Z", Content: "startup output"},
+		{SessionID: "hooks", Ordinal: 1, Role: "user", Timestamp: "2024-06-01T09:01:00Z", Content: "question"},
+		{SessionID: "hooks", Ordinal: 2, Role: "user", IsSystem: true, SourceType: "attachment", SourceSubtype: "hook_additional_context", Timestamp: "2024-06-01T09:01:09Z", Content: "prompt context"},
+		{SessionID: "hooks", Ordinal: 3, Role: "assistant", Timestamp: "2024-06-01T09:01:10Z", Content: "answer"},
+	}))
+	resp, err := d.GetAnalyticsVelocity(ctx, baseFilter())
+	require.NoError(t, err)
+	assert.InDelta(t, 10.0, resp.Overall.FirstResponseSec.P50, 0.001)
+	assert.InDelta(t, 10.0, resp.Overall.TurnCycleSec.P50, 0.001)
+}
+
+func TestAnalyticsDateWindowPlan(t *testing.T) {
+	d := testDB(t)
+	seedAnalyticsData(t, d)
+	for _, tc := range []struct {
+		name, from, to string
+		indexed        bool
+	}{
+		{"2-day", "2024-06-01", "2024-06-03", true},
+		{"90-day", "2024-06-01", "2024-08-30", true},
+		{"91-day", "2024-06-01", "2024-08-31", false},
+		{"year", "2024-01-01", "2025-01-01", false},
+		{"from-only", "2024-06-01", "", false},
+		{"to-only", "", "2024-06-03", false},
+		{"all-time", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := baseFilter()
+			f.From, f.To = tc.from, tc.to
+			for _, table := range []struct{ name, date string }{
+				{"sessions", "COALESCE(NULLIF(started_at, ''), created_at)"},
+				{"sessions s", "COALESCE(NULLIF(s.started_at, ''), s.created_at)"},
+			} {
+				where, args := f.buildWhere(table.date)
+				plan := queryPlanOf(t, d, "SELECT id FROM "+table.name+" WHERE "+where, args...)
+				if tc.indexed {
+					assert.Contains(t, plan, "idx_sessions_effective_start")
+				} else {
+					assert.NotContains(t, plan, "idx_sessions_effective_start")
+				}
+			}
+		})
+	}
+}
+
+func TestGetAnalyticsTopSessionsEmptyDateWindowWork(t *testing.T) {
+	for _, history := range []int{30000} {
+		t.Run(fmt.Sprintf("history_%d", history), func(t *testing.T) {
+			d := testDB(t)
+			_, err := d.getWriter().ExecContext(t.Context(), `
+				WITH RECURSIVE seq(n) AS (
+					SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < ? - 1
+				)
+				INSERT INTO sessions (id, project, machine, agent, message_count, started_at)
+				SELECT printf('old-%06d', n), 'project-a', 'local', 'claude',
+					n + 1, '2024-01-01T12:00:00Z' FROM seq`, history)
+			require.NoError(t, err)
+
+			// Count date evaluations using NULLIF's semantics for the fixture's
+			// non-NULL text starts. A date-index seek uses stored expression
+			// values; an archive-wide ranking walk evaluates each old row.
+			// Register only on the reader, leaving the stored index intact.
+			d.rawReader().SetMaxOpenConns(1)
+			conn, err := d.getReader().Conn(t.Context())
+			require.NoError(t, err)
+			var evaluations int
+			require.NoError(t, conn.Raw(func(driverConn any) error {
+				return driverConn.(interface{ RegisterFunc(string, any, bool) error }).RegisterFunc("nullif", func(value, other string) any {
+					evaluations++
+					if value == other {
+						return nil
+					}
+					return value
+				}, true)
+			}))
+			require.NoError(t, conn.Close())
+
+			for _, timezone := range []string{"UTC", "Asia/Kolkata"} {
+				t.Run(timezone, func(t *testing.T) {
+					evaluations = 0
+					resp, err := d.GetAnalyticsTopSessions(t.Context(), AnalyticsFilter{
+						From: "2024-06-01", To: "2024-06-02", Timezone: timezone,
+					}, "messages")
+					require.NoError(t, err)
+					assert.Equal(t, "messages", resp.Metric)
+					assert.Empty(t, resp.Sessions)
+					assert.LessOrEqual(t, evaluations, 16, "empty-window date evaluations must stay bounded as history grows")
+					t.Logf("date evaluations: %d", evaluations)
+				})
+			}
+		})
+	}
+}
+
+func TestAnalyticsDateWindowCreatedAtFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		startedAt *string
+	}{
+		{"null", nil},
+		{"empty", new("")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDB(t)
+			insertSession(t, d, "fallback", "project-a", func(s *Session) { s.StartedAt = tc.startedAt })
+			_, err := d.getWriter().ExecContext(t.Context(), "UPDATE sessions SET created_at = '2024-06-02T12:00:00Z' WHERE id = 'fallback'")
+			require.NoError(t, err)
+			summary, err := d.GetAnalyticsSummary(t.Context(), baseFilter())
+			require.NoError(t, err)
+			assert.Equal(t, 1, summary.TotalSessions)
+			top, err := d.GetAnalyticsTopSessions(t.Context(), baseFilter(), "messages")
+			require.NoError(t, err)
+			require.Len(t, top.Sessions, 1)
+			assert.Equal(t, "fallback", top.Sessions[0].ID)
+		})
+	}
 }

@@ -5,6 +5,10 @@ import type { GetApiV1SessionsByIdMessagesDirection } from "./getApiV1SessionsBy
 
 export type GetApiV1SessionsByIdMessagesParams = {
   /**
+   * Only compact boundary messages
+   */
+  compact_boundary?: boolean;
+  /**
    * Maximum number of messages
    * @minimum 0
    */
@@ -37,4 +41,12 @@ export type GetApiV1SessionsByIdMessagesParams = {
    * Comma-separated roles to include, e.g. user,assistant
    */
   roles?: string;
+  /**
+   * Reject the read when the transcript revision no longer matches
+   */
+  expected_revision?: string;
+  /**
+   * Opaque archive binding returned by an earlier evidence read
+   */
+  evidence_source?: string;
 };

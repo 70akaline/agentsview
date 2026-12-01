@@ -2,9 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vite-plus/test"
 import { StarredService } from "../api/generated/index";
 import { createStarredStore } from "./starred.svelte.js";
 
-vi.mock("../api/runtime.js", () => ({
-  callGenerated: vi.fn((request: () => Promise<unknown>) => request()),
-}));
+vi.mock("../api/runtime.js", () => ({}));
 
 vi.mock("../api/generated/index", () => ({
   StarredService: {
@@ -81,27 +79,6 @@ describe("StarredStore", () => {
     expect(starred.isStarred("b")).toBe(true);
     expect(starred.isStarred("c")).toBe(true);
     expect(starred.isStarred("d")).toBe(false);
-  });
-
-  describe("filterOnly", () => {
-    it("defaults to false", () => {
-      expect(starred.filterOnly).toBe(false);
-    });
-
-    it("can be toggled on and off", () => {
-      starred.filterOnly = true;
-      expect(starred.filterOnly).toBe(true);
-      starred.filterOnly = false;
-      expect(starred.filterOnly).toBe(false);
-    });
-
-    it("is independent of starred ids", () => {
-      starred.star("s1");
-      starred.filterOnly = true;
-      starred.unstar("s1");
-      expect(starred.filterOnly).toBe(true);
-      expect(starred.count).toBe(0);
-    });
   });
 });
 

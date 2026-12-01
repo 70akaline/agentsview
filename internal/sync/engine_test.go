@@ -16,9 +16,12 @@ import (
 	gosync "sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/mattn/go-sqlite3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/agentsview/internal/db"
@@ -31,6 +34,79 @@ import (
 func openTestDB(t *testing.T) *db.DB {
 	t.Helper()
 	return dbtest.OpenTestDB(t)
+}
+
+func TestIncrementalClaudeLateResultLinkScansDefiniteSecret(t *testing.T) {
+	t.Parallel()
+	// Assemble the AWS-shaped fixture key at runtime so push protection
+	// does not treat the test source itself as a leaked credential.
+	secret := "AKIA" + "7QHWN2DKR4FYPLJM"
+	root := t.TempDir()
+	projectDir := filepath.Join(root, "proj-a")
+	require.NoError(t, os.MkdirAll(projectDir, 0o755))
+	path := filepath.Join(projectDir, "session.jsonl")
+	initial := testjsonl.JoinJSONL(
+		testjsonl.ClaudeUserJSON("hello", "2024-01-01T10:00:00Z"),
+		testjsonl.ClaudeAssistantJSON("hi", "2024-01-01T10:00:01Z"),
+		`{"type":"assistant","uuid":"a2","parentUuid":"a1",`+
+			`"timestamp":"2024-01-01T10:00:02Z",`+
+			`"message":{"id":"msg_tool","content":[{"type":"tool_use",`+
+			`"id":"toolu_r","name":"Bash","input":{"command":"ls"}}]}}`,
+	)
+	require.NoError(t, os.WriteFile(path, []byte(initial), 0o600))
+
+	database := openTestDB(t)
+	engine := NewEngine(t.Context(), database, EngineConfig{
+		AgentDirs: map[parser.AgentType][]string{
+			parser.AgentClaude: {root},
+		},
+		Machine: "local",
+	})
+	t.Cleanup(engine.Close)
+
+	require.Equal(t, 1, engine.SyncAll(t.Context(), nil).Synced)
+	ids, err := database.ListSessionIDsByFilePath(t.Context(), path, "claude")
+	require.NoError(t, err)
+	require.Len(t, ids, 1)
+	sessionID := ids[0]
+
+	appended := `{"type":"user","timestamp":"2024-01-01T10:00:05Z",` +
+		`"uuid":"u2","parentUuid":"a2","message":{"content":[` +
+		`{"type":"tool_result","tool_use_id":"toolu_r",` +
+		`"content":"` + secret + `","is_error":false}]}}` + "\n"
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	_, err = f.WriteString(appended)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	require.Equal(t, 1, engine.SyncAll(t.Context(), nil).Synced)
+	sess, err := database.GetSessionFull(t.Context(), sessionID)
+	require.NoError(t, err)
+	require.True(t, sess.LastWriteIncremental,
+		"the late result must take the incremental path")
+
+	stored, err := database.GetAllMessages(t.Context(), sessionID)
+	require.NoError(t, err)
+	require.Len(t, stored, 3)
+	require.Len(t, stored[2].ToolCalls, 1)
+	require.Contains(t, stored[2].ToolCalls[0].ResultContent, secret,
+		"the late link must update the stored result content")
+
+	findings, err := database.SessionSecretFindings(
+		t.Context(), sessionID,
+	)
+	require.NoError(t, err)
+	found := false
+	for _, finding := range findings {
+		if finding.LocationKind == "tool_result_event" &&
+			strings.Contains(finding.RedactedMatch, "AKIA") {
+			found = true
+			break
+		}
+	}
+	assert.True(t, found,
+		"a definite secret in a late Claude result link must be reported")
 }
 
 func requireClassifyPaths(
@@ -54,6 +130,7 @@ func requireClassifyProviderChangedPath(
 func TestPreserveUnavailableSourceProjectsRetriesSnapshotLookupFailure(
 	t *testing.T,
 ) {
+	t.Parallel()
 	const (
 		sessionID       = "unavailable-source"
 		originalProject = "resolved-project"
@@ -63,7 +140,7 @@ func TestPreserveUnavailableSourceProjectsRetriesSnapshotLookupFailure(
 	database := openTestDB(t)
 	root := filepath.Join(t.TempDir(), "missing-checkout")
 	cwd := filepath.Join(root, "nested")
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID: sessionID, Project: originalProject, Machine: machine,
 		Agent: string(parser.AgentClaude), Cwd: cwd,
 	}))
@@ -75,7 +152,7 @@ func TestPreserveUnavailableSourceProjectsRetriesSnapshotLookupFailure(
 			ObservedAt:       time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC),
 		}, originalProject,
 	))
-	engine := NewEngine(database, EngineConfig{Machine: machine})
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: machine})
 	t.Cleanup(engine.Close)
 	pending := []pendingWrite{{sess: parser.ParsedSession{
 		ID: sessionID, Project: fallbackProject, Machine: machine,
@@ -104,6 +181,7 @@ func TestPreserveUnavailableSourceProjectsRetriesSnapshotLookupFailure(
 func TestPreserveUnavailableSourceProjectsUsesDurableSnapshot(
 	t *testing.T,
 ) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name          string
 		parsedProject string
@@ -137,6 +215,7 @@ func TestPreserveUnavailableSourceProjectsUsesDurableSnapshot(
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			const (
 				sessionID       = "unavailable-source"
 				originalProject = "resolved-project"
@@ -157,24 +236,23 @@ func TestPreserveUnavailableSourceProjectsUsesDurableSnapshot(
 			if tc.makeSource {
 				require.NoError(t, os.MkdirAll(cwd, 0o755))
 			}
-			require.NoError(t, database.UpsertSession(db.Session{
+			require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 				ID: storedSessionID, Project: originalProject,
 				Machine: attributedMachine,
 				Agent:   string(parser.AgentClaude), Cwd: cwd,
 			}))
-			require.NoError(t,
-				database.UpsertProjectIdentityObservationWithSnapshotProject(
-					t.Context(), export.ProjectIdentityObservation{
-						SessionID: storedSessionID, Project: originalProject,
-						Machine: snapshotMachine, RootPath: root,
-						GitRemote:        "https://example.com/team/project.git",
-						RemoteResolution: export.ProjectResolutionResolved,
-						ObservedAt: time.Date(
-							2026, 7, 31, 12, 0, 0, 0, time.UTC,
-						),
-					}, originalProject,
-				))
-			engine := NewEngine(database, EngineConfig{
+			require.NoError(t, database.UpsertProjectIdentityObservationWithSnapshotProject(
+				t.Context(), export.ProjectIdentityObservation{
+					SessionID: storedSessionID, Project: originalProject,
+					Machine: snapshotMachine, RootPath: root,
+					GitRemote:        "https://example.com/team/project.git",
+					RemoteResolution: export.ProjectResolutionResolved,
+					ObservedAt: time.Date(
+						2026, 7, 31, 12, 0, 0, 0, time.UTC,
+					),
+				}, originalProject,
+			))
+			engine := NewEngine(t.Context(), database, EngineConfig{
 				Machine: machine, IDPrefix: tc.idPrefix,
 			})
 			t.Cleanup(engine.Close)
@@ -202,17 +280,53 @@ func TestPreserveUnavailableSourceProjectsUsesDurableSnapshot(
 	}
 }
 
+func TestPreserveUnavailableSourceProjectsHonorsDiscoveryPolicy(t *testing.T) {
+	t.Parallel()
+	for _, disabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disabled=%t", disabled), func(t *testing.T) {
+			t.Parallel()
+			cwd := t.TempDir()
+			engine := NewEngine(t.Context(), openTestDB(t), EngineConfig{
+				Machine: "source-host", IDPrefix: "source-host~",
+				DisableFilesystemProjectDiscovery: disabled,
+			})
+			t.Cleanup(engine.Close)
+			probes := 0
+			engine.stat = func(path string) (os.FileInfo, error) {
+				assert.Equal(t, cwd, path)
+				probes++
+				return os.Stat(path)
+			}
+			result, err := engine.preserveUnavailableSourceProjects(t.Context(),
+				[]pendingWrite{{sess: parser.ParsedSession{
+					ID: "evener:session", Agent: parser.AgentEvener,
+					Machine: "source-host", Project: "recorded-project", Cwd: cwd,
+				}}},
+			)
+			require.NoError(t, err)
+			require.Len(t, result, 1)
+			assert.Equal(t, "recorded-project", result[0].sess.Project)
+			if disabled {
+				assert.Zero(t, probes)
+			} else {
+				assert.Equal(t, 1, probes)
+			}
+		})
+	}
+}
+
 // TestPreserveUnavailableSourceProjectsSkipsProtectedPath pins that deciding
 // whether a session's working directory still exists never stats a path in a
 // macOS TCC-protected location. This probe runs for every unresolved local
 // session in a sync batch, so on a first sync it would prompt once per
 // guarded folder before any git metadata is read.
 func TestPreserveUnavailableSourceProjectsSkipsProtectedPath(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	home := t.TempDir()
 	cwd := filepath.Join(home, "Downloads", "checkout")
 	require.NoError(t, os.MkdirAll(cwd, 0o755))
-	engine := NewEngine(database, EngineConfig{Machine: "test-machine"})
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: "test-machine"})
 	t.Cleanup(engine.Close)
 	engine.goos = "darwin"
 	engine.homeDir = home
@@ -247,23 +361,22 @@ func TestPreserveUnavailableSourceProjectsSkipsProtectedSnapshotRoot(t *testing.
 	protectedRoot := filepath.Join(home, "Documents", "proj")
 	cwd := filepath.Join(home, "src", "gone")
 	const sessionID = "protected-snapshot-source"
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID: sessionID, Project: "snapshot-project",
 		Machine: "test-machine", Agent: string(parser.AgentClaude), Cwd: cwd,
 	}))
-	require.NoError(t,
-		database.UpsertProjectIdentityObservationWithSnapshotProject(
-			t.Context(), export.ProjectIdentityObservation{
-				SessionID: sessionID, Project: "snapshot-project",
-				Machine: "test-machine", RootPath: protectedRoot,
-				GitRemote:        "https://example.com/team/project.git",
-				RemoteResolution: export.ProjectResolutionResolved,
-				ObservedAt: time.Date(
-					2026, 8, 9, 12, 0, 0, 0, time.UTC,
-				),
-			}, "snapshot-project",
-		))
-	engine := NewEngine(database, EngineConfig{Machine: "test-machine"})
+	require.NoError(t, database.UpsertProjectIdentityObservationWithSnapshotProject(
+		t.Context(), export.ProjectIdentityObservation{
+			SessionID: sessionID, Project: "snapshot-project",
+			Machine: "test-machine", RootPath: protectedRoot,
+			GitRemote:        "https://example.com/team/project.git",
+			RemoteResolution: export.ProjectResolutionResolved,
+			ObservedAt: time.Date(
+				2026, 8, 9, 12, 0, 0, 0, time.UTC,
+			),
+		}, "snapshot-project",
+	))
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: "test-machine"})
 	t.Cleanup(engine.Close)
 	engine.goos = "darwin"
 	engine.homeDir = home
@@ -293,6 +406,7 @@ func TestPreserveUnavailableSourceProjectsSkipsProtectedSnapshotRoot(t *testing.
 }
 
 func TestWriteBatchRelabelRecoversUnavailableSourceProject(t *testing.T) {
+	t.Parallel()
 	const (
 		sessionID       = "relabel-unavailable-source"
 		originalProject = "resolved-project"
@@ -307,7 +421,7 @@ func TestWriteBatchRelabelRecoversUnavailableSourceProject(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.jsonl")
 	recordedAt := time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC)
 	storedSessionID := applyIDPrefixToID(idPrefix, sessionID)
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID: storedSessionID, Project: originalProject, Machine: storedMachine,
 		Agent: string(parser.AgentClaude), Cwd: cwd, FilePath: &path,
 	}))
@@ -319,7 +433,7 @@ func TestWriteBatchRelabelRecoversUnavailableSourceProject(t *testing.T) {
 			ObservedAt:       recordedAt,
 		}, originalProject,
 	))
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		Machine: storedMachine, IDPrefix: idPrefix,
 	})
 	t.Cleanup(engine.Close)
@@ -344,6 +458,7 @@ func TestWriteBatchRelabelRecoversUnavailableSourceProject(t *testing.T) {
 }
 
 func TestWriteBatchLegacyLocalRecoversUnavailableSourceProject(t *testing.T) {
+	t.Parallel()
 	const (
 		sessionID       = "legacy-local-unavailable-source"
 		originalProject = "resolved-project"
@@ -355,7 +470,7 @@ func TestWriteBatchLegacyLocalRecoversUnavailableSourceProject(t *testing.T) {
 	cwd := filepath.Join(root, "nested")
 	path := filepath.Join(t.TempDir(), "session.jsonl")
 	recordedAt := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID: sessionID, Project: originalProject, Machine: "local",
 		Agent: string(parser.AgentClaude), Cwd: cwd, FilePath: &path,
 	}))
@@ -367,7 +482,7 @@ func TestWriteBatchLegacyLocalRecoversUnavailableSourceProject(t *testing.T) {
 			ObservedAt:       recordedAt,
 		}, originalProject,
 	))
-	engine := NewEngine(database, EngineConfig{Machine: currentMachine})
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: currentMachine})
 	t.Cleanup(engine.Close)
 
 	outcome := engine.writeBatchWithOutcome([]pendingWrite{{
@@ -390,9 +505,10 @@ func TestWriteBatchLegacyLocalRecoversUnavailableSourceProject(t *testing.T) {
 }
 
 func TestWriteBatchDuplicateNewSessionIDKeepsFirstMachine(t *testing.T) {
+	t.Parallel()
 	const sessionID = "copied-session"
 	database := openTestDB(t)
-	engine := NewEngine(database, EngineConfig{Machine: "local-machine"})
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: "local-machine"})
 	t.Cleanup(engine.Close)
 	startedAt := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 	writes := []pendingWrite{
@@ -420,9 +536,10 @@ func TestWriteBatchDuplicateNewSessionIDKeepsFirstMachine(t *testing.T) {
 }
 
 func TestWriteBatchUnverifiedCopyKeepsStoredIdentitySnapshot(t *testing.T) {
+	t.Parallel()
 	const sessionID = "shared-native-id"
 	database := openTestDB(t)
-	engine := NewEngine(database, EngineConfig{Machine: "local-machine"})
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: "local-machine"})
 	t.Cleanup(engine.Close)
 	startedAt := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 	write := func(machine, project, path, hash, content string) pendingWrite {
@@ -472,10 +589,11 @@ func TestWriteBatchUnverifiedCopyKeepsStoredIdentitySnapshot(t *testing.T) {
 }
 
 func TestWriteBatchResyncDuplicateIDKeepsFirstReplacementMachine(t *testing.T) {
+	t.Parallel()
 	const sessionID = "copied-across-resync-batches"
 	original := openTestDB(t)
 	replacement := openTestDB(t)
-	engine := NewEngine(replacement, EngineConfig{Machine: "local-machine"})
+	engine := NewEngine(t.Context(), replacement, EngineConfig{Machine: "local-machine"})
 	engine.archiveStore = original
 	t.Cleanup(engine.Close)
 	startedAt := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
@@ -506,13 +624,14 @@ func TestWriteBatchResyncDuplicateIDKeepsFirstReplacementMachine(t *testing.T) {
 }
 
 func TestWriteBatchExistingEmptyMachineRemainsEmpty(t *testing.T) {
+	t.Parallel()
 	const sessionID = "legacy-empty-machine"
 	database := openTestDB(t)
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID: sessionID, Project: "legacy", Machine: "",
 		Agent: string(parser.AgentCopilot), FilePath: strPtr("/sources/session.jsonl"),
 	}))
-	engine := NewEngine(database, EngineConfig{Machine: "local-machine"})
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: "local-machine"})
 	t.Cleanup(engine.Close)
 	startedAt := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 
@@ -533,14 +652,15 @@ func TestWriteBatchExistingEmptyMachineRemainsEmpty(t *testing.T) {
 }
 
 func TestWriteBatchResyncReplacementEmptyMachineRemainsEmpty(t *testing.T) {
+	t.Parallel()
 	const sessionID = "replacement-empty-machine"
 	original := openTestDB(t)
 	replacement := openTestDB(t)
-	require.NoError(t, replacement.UpsertSession(db.Session{
+	require.NoError(t, replacement.UpsertSession(t.Context(), db.Session{
 		ID: sessionID, Project: "legacy", Machine: "",
 		Agent: string(parser.AgentCopilot), FilePath: strPtr("/sources/session.jsonl"),
 	}))
-	engine := NewEngine(replacement, EngineConfig{Machine: "local-machine"})
+	engine := NewEngine(t.Context(), replacement, EngineConfig{Machine: "local-machine"})
 	engine.archiveStore = original
 	t.Cleanup(engine.Close)
 	startedAt := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
@@ -562,6 +682,7 @@ func TestWriteBatchResyncReplacementEmptyMachineRemainsEmpty(t *testing.T) {
 }
 
 func TestClaudeIDFreshnessRejectsSourceMissingState(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	missingPath := filepath.Join(root, "missing.jsonl")
@@ -583,8 +704,8 @@ func TestClaudeIDFreshnessRejectsSourceMissingState(t *testing.T) {
 			FileHash: &hash, DataVersion: db.CurrentDataVersion(),
 		},
 	} {
-		require.NoError(t, database.UpsertSession(session))
-		require.NoError(t, database.SetSessionDataVersion(
+		require.NoError(t, database.UpsertSession(t.Context(), session))
+		require.NoError(t, database.SetSessionDataVersion(t.Context(),
 			session.ID, db.CurrentDataVersion(),
 		))
 	}
@@ -598,27 +719,28 @@ func TestClaudeIDFreshnessRejectsSourceMissingState(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.True(t, changed)
-	require.NoError(t, database.SoftDeleteSession("user-deleted"))
+	require.NoError(t, database.SoftDeleteSession(t.Context(), "user-deleted"))
 	engine := &Engine{db: database}
 	info := fakeSnapshotInfo{fName: "restored.jsonl", fSize: size, fMtime: mtime}
-	storedSize, storedMtime, ok := database.GetSessionFileInfo("user-deleted")
+	storedSize, storedMtime, ok := database.GetSessionFileInfo(t.Context(), "user-deleted")
 	require.True(t, ok)
 	require.Equal(t, size, storedSize)
 	require.Equal(t, mtime, storedMtime)
-	storedHash, ok := database.GetSessionFileHash("user-deleted")
+	storedHash, ok := database.GetSessionFileHash(t.Context(), "user-deleted")
 	require.True(t, ok)
 	require.Equal(t, hash, storedHash)
-	require.Equal(t, db.CurrentDataVersion(), database.GetSessionDataVersion("user-deleted"))
+	require.Equal(t, db.CurrentDataVersion(), database.GetSessionDataVersion(t.Context(), "user-deleted"))
 
-	assert.False(t, engine.shouldSkipFileWithPrefix(
+	assert.False(t, engine.shouldSkipFileWithPrefix(t.Context(),
 		"", "missing", info, hash,
 	), "a byte-identical restored source must be reparsed")
-	assert.True(t, engine.shouldSkipFileWithPrefix(
+	assert.True(t, engine.shouldSkipFileWithPrefix(t.Context(),
 		"", "user-deleted", info, hash,
 	), "ordinary user trash keeps the established freshness behavior")
 }
 
 func TestClassifyProviderChangedPathWatchRootPlanCached(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	var watchRootsCalls atomic.Int32
 	var watchPlanCalls atomic.Int32
@@ -631,17 +753,18 @@ func TestClassifyProviderChangedPathWatchRootPlanCached(t *testing.T) {
 		watchRootsCalls: &watchRootsCalls,
 		watchPlanCalls:  &watchPlanCalls,
 	}
-	engine := &Engine{
+	engine := withTestSources(&Engine{
+		providerMigrationModes: map[parser.AgentType]parser.ProviderMigrationMode{
+			watchRootCountingAgent: parser.ProviderMigrationProviderAuthoritative,
+		},
+	}, &engineSources{
 		agentDirs: map[parser.AgentType][]string{
 			watchRootCountingAgent: {root},
 		},
 		providerFactories: map[parser.AgentType]parser.ProviderFactory{
 			watchRootCountingAgent: factory,
 		},
-		providerMigrationModes: map[parser.AgentType]parser.ProviderMigrationMode{
-			watchRootCountingAgent: parser.ProviderMigrationProviderAuthoritative,
-		},
-	}
+	})
 
 	for i := range 1000 {
 		path := filepath.Join(root, "archive", fmt.Sprintf("session-%04d.jsonl", i))
@@ -757,7 +880,7 @@ func observeSourceBaselineAttempts(t *testing.T, database *db.DB) func() int {
 	raw, err := sql.Open("sqlite3", database.Path())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, raw.Close()) })
-	_, err = raw.Exec(`
+	_, err = raw.ExecContext(t.Context(), `
 		CREATE TABLE source_baseline_attempt_observer (attempts INTEGER NOT NULL);
 		INSERT INTO source_baseline_attempt_observer VALUES (0);
 		CREATE TRIGGER observe_source_baseline_attempt
@@ -769,7 +892,7 @@ func observeSourceBaselineAttempts(t *testing.T, database *db.DB) func() int {
 	require.NoError(t, err)
 	return func() int {
 		var attempts int
-		require.NoError(t, raw.QueryRow(
+		require.NoError(t, raw.QueryRowContext(t.Context(),
 			"SELECT attempts FROM source_baseline_attempt_observer",
 		).Scan(&attempts))
 		return attempts
@@ -777,6 +900,7 @@ func observeSourceBaselineAttempts(t *testing.T, database *db.DB) func() int {
 }
 
 func TestSyncAllBaselinesSuccessfulSkipDespiteUnrelatedProviderFailure(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	claudeRoot := filepath.Join(t.TempDir(), "claude")
 	path := filepath.Join(claudeRoot, "project", "successful-skip.jsonl")
@@ -797,7 +921,7 @@ func TestSyncAllBaselinesSuccessfulSkipDespiteUnrelatedProviderFailure(t *testin
 		err: errors.New("unrelated provider unavailable"), failOnCall: 2,
 	}
 	warpRoot := t.TempDir()
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentClaude: {claudeRoot},
 			parser.AgentWarp:   {warpRoot},
@@ -818,7 +942,7 @@ func TestSyncAllBaselinesSuccessfulSkipDespiteUnrelatedProviderFailure(t *testin
 	raw, err := sql.Open("sqlite3", database.Path())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, raw.Close()) })
-	_, err = raw.Exec("DELETE FROM local_session_source_baselines")
+	_, err = raw.ExecContext(t.Context(), "DELETE FROM local_session_source_baselines")
 	require.NoError(t, err)
 
 	second := engine.SyncAll(t.Context(), nil)
@@ -837,6 +961,7 @@ func TestSyncAllBaselinesSuccessfulSkipDespiteUnrelatedProviderFailure(t *testin
 }
 
 func TestOmitMissingPersistentContainerPathsSkipsOmnigentDatabase(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	dbPath := filepath.Join(root, "chat.db")
 	factory, ok := parser.ProviderFactoryByType(parser.AgentOmnigent)
@@ -860,6 +985,7 @@ func TestOmitMissingPersistentContainerPathsSkipsOmnigentDatabase(t *testing.T) 
 }
 
 func TestReconcileWatchRootsAfterLostEventsBaselinesParsedSourceOnce(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	claudeRoot := filepath.Join(t.TempDir(), "claude")
 	path := filepath.Join(claudeRoot, "project", "forced.jsonl")
@@ -871,7 +997,7 @@ func TestReconcileWatchRootsAfterLostEventsBaselinesParsedSourceOnce(t *testing.
 			String()),
 		0o644,
 	))
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentClaude: {claudeRoot},
 		},
@@ -892,6 +1018,7 @@ func TestReconcileWatchRootsAfterLostEventsBaselinesParsedSourceOnce(t *testing.
 }
 
 func TestSyncPathsBaselinesParsedSourceOnce(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	claudeRoot := filepath.Join(t.TempDir(), "claude")
 	path := filepath.Join(claudeRoot, "project", "changed.jsonl")
@@ -903,7 +1030,7 @@ func TestSyncPathsBaselinesParsedSourceOnce(t *testing.T) {
 			String()),
 		0o644,
 	))
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentClaude: {claudeRoot},
 		},
@@ -919,6 +1046,7 @@ func TestSyncPathsBaselinesParsedSourceOnce(t *testing.T) {
 }
 
 func TestReconcileWatchRootsBaselinesParsedSourceOnce(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	claudeRoot := filepath.Join(t.TempDir(), "claude")
 	path := filepath.Join(claudeRoot, "project", "reconciled.jsonl")
@@ -930,7 +1058,7 @@ func TestReconcileWatchRootsBaselinesParsedSourceOnce(t *testing.T) {
 			String()),
 		0o644,
 	))
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentClaude: {claudeRoot},
 		},
@@ -956,15 +1084,22 @@ type directStreamingProvider struct {
 	discoverRelease  <-chan struct{}
 	parseStarted     chan<- struct{}
 	parseRelease     <-chan struct{}
+	parseCancel      context.CancelFunc
 	parseForce       atomic.Bool
 	source           *parser.SourceRef
 	parseErr         error
+	fingerprintErr   error
 	parseOutcome     parser.ParseOutcome
 	fingerprint      parser.SourceFingerprint
+	allowDiscover    bool
+	allowFindSource  bool
 }
 
 func (provider *directStreamingProvider) Discover(context.Context) ([]parser.SourceRef, error) {
 	provider.discoverCalls.Add(1)
+	if provider.allowDiscover && provider.source != nil {
+		return []parser.SourceRef{*provider.source}, nil
+	}
 	return nil, errors.New("collecting discovery must not run")
 }
 
@@ -993,6 +1128,19 @@ func (provider *directStreamingProvider) DiscoverEach(
 	return nil
 }
 
+func (provider *directStreamingProvider) FindSource(
+	_ context.Context, req parser.FindSourceRequest,
+) (parser.SourceRef, bool, error) {
+	if !provider.allowFindSource || provider.source == nil {
+		return parser.SourceRef{}, false, nil
+	}
+	if req.StoredFilePath == provider.source.DisplayPath ||
+		req.FingerprintKey == provider.source.FingerprintKey {
+		return *provider.source, true, nil
+	}
+	return parser.SourceRef{}, false, nil
+}
+
 func (*directStreamingProvider) WatchPlan(context.Context) (parser.WatchPlan, error) {
 	return parser.WatchPlan{}, nil
 }
@@ -1010,6 +1158,9 @@ func (provider *directStreamingProvider) SourcesForChangedPath(
 func (provider *directStreamingProvider) Fingerprint(
 	context.Context, parser.SourceRef,
 ) (parser.SourceFingerprint, error) {
+	if provider.fingerprintErr != nil {
+		return parser.SourceFingerprint{}, provider.fingerprintErr
+	}
 	return provider.fingerprint, nil
 }
 
@@ -1031,6 +1182,9 @@ func (provider *directStreamingProvider) Parse(
 		}
 	}
 	provider.parseForce.Store(req.ForceParse)
+	if provider.parseCancel != nil {
+		provider.parseCancel()
+	}
 	return provider.parseOutcome, provider.parseErr
 }
 
@@ -1045,6 +1199,7 @@ func (factory directStreamingFactory) Capabilities() parser.Capabilities {
 }
 
 func TestSyncAllForceParseReparsesFreshStreamingProviderSource(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	path := filepath.Join(root, "session.db#session-1")
@@ -1074,7 +1229,7 @@ func TestSyncAllForceParseReparsesFreshStreamingProviderSource(t *testing.T) {
 			ResultSetComplete: true,
 		},
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentWarp: {root}},
 		Machine:   "local",
 		ProviderFactories: []parser.ProviderFactory{
@@ -1094,6 +1249,7 @@ func TestSyncAllForceParseReparsesFreshStreamingProviderSource(t *testing.T) {
 }
 
 func TestForceFullParseBypassesPersistedProviderFreshness(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	path := filepath.Join(root, "session.db#session-1")
@@ -1119,7 +1275,7 @@ func TestForceFullParseBypassesPersistedProviderFreshness(t *testing.T) {
 			ResultSetComplete: true,
 		},
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentWarp: {root}},
 		Machine:   "local",
 		ProviderFactories: []parser.ProviderFactory{
@@ -1166,7 +1322,7 @@ func newChangedPathOutcomeEngine(
 		}},
 		source: &source, parseOutcome: outcome(path),
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{agent: {root}},
 		Machine:   "local",
 		ProviderFactories: []parser.ProviderFactory{
@@ -1190,14 +1346,53 @@ func seedActiveBaselineSource(
 	t.Helper()
 	size := int64(1)
 	mtime := int64(1)
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID: id, Agent: string(agent), Project: "project", Machine: "local",
 		FilePath: &path, FileSize: &size, FileMtime: &mtime,
 	}))
-	require.NoError(t, database.SetSessionDataVersion(id, db.CurrentDataVersion()))
+	require.NoError(t, database.SetSessionDataVersion(t.Context(), id, db.CurrentDataVersion()))
+}
+
+func TestChangedPathSyncCancellationDoesNotPersistSkipCache(t *testing.T) {
+	t.Parallel()
+	const agent parser.AgentType = "changed-path-cancel"
+
+	database, engine, provider, _, path := newChangedPathOutcomeEngine(
+		t, agent, func(string) parser.ParseOutcome { return parser.ParseOutcome{} },
+	)
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	provider.fingerprint = parser.SourceFingerprint{
+		Key: path, MTimeNS: info.ModTime().UnixNano(),
+	}
+	engine.cacheSkip(filepath.Join(filepath.Dir(path), "seeded-skip.jsonl"), 42)
+	engine.failures.Record(
+		providerAgentSkipCacheKey(path, agent),
+		db.SourceFailure{MTimeNS: info.ModTime().UnixNano()},
+	)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	engine.syncMu.Lock()
+	_, _, err = engine.applyChangedPathSyncLocked(ctx, preparedChangedPathSync{
+		files: []parser.DiscoveredFile{{
+			Path: path, Agent: agent,
+			ProviderSource: provider.source, ProviderProcess: true,
+		}},
+	})
+	engine.syncMu.Unlock()
+	require.Error(t, err)
+
+	skipped, err := database.LoadSkippedFiles(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, skipped)
+	failures, err := database.LoadSourceFailures(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, failures)
 }
 
 func TestSyncPathsWriteFailureDoesNotBaselineExistingActiveSource(t *testing.T) {
+	t.Parallel()
 	const agent parser.AgentType = "baseline-write-failure"
 	const sessionID = "existing-write-failure"
 	database, engine, _, root, path := newChangedPathOutcomeEngine(
@@ -1238,6 +1433,7 @@ func TestSyncPathsWriteFailureDoesNotBaselineExistingActiveSource(t *testing.T) 
 }
 
 func TestSyncPathsPartialSkipDoesNotBaselineExistingActiveSource(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		outcome func(string) parser.ParseOutcome
@@ -1266,6 +1462,7 @@ func TestSyncPathsPartialSkipDoesNotBaselineExistingActiveSource(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			const agent parser.AgentType = "baseline-partial-skip"
 			const sessionID = "existing-partial-skip"
 			database, engine, _, root, path := newChangedPathOutcomeEngine(
@@ -1291,6 +1488,7 @@ func TestSyncPathsPartialSkipDoesNotBaselineExistingActiveSource(t *testing.T) {
 }
 
 func TestSyncPathsPartialResultRemainsRetryableOnSecondPass(t *testing.T) {
+	t.Parallel()
 	const agent parser.AgentType = "baseline-partial-result"
 	const sessionID = "partial-result"
 	database, engine, provider, root, path := newChangedPathOutcomeEngine(
@@ -1327,7 +1525,7 @@ func TestSyncPathsPartialResultRemainsRetryableOnSecondPass(t *testing.T) {
 		stored, getErr := database.GetSession(t.Context(), sessionID)
 		require.NoError(t, getErr)
 		require.NotNil(t, stored, "the valid partial result must remain persisted")
-		size, mtime, found := database.GetFileInfoByPath(path)
+		size, mtime, found := database.GetFileInfoByPath(t.Context(), path)
 		require.True(t, found)
 		assert.Equal(t, int64(3), size)
 		assert.Equal(t, int64(2), mtime)
@@ -1346,6 +1544,7 @@ func TestSyncPathsPartialResultRemainsRetryableOnSecondPass(t *testing.T) {
 }
 
 func TestCollectAndBatchBaselinesHealthySourceBesideFailedSource(t *testing.T) {
+	t.Parallel()
 	const agent parser.AgentType = "baseline-batch-outcomes"
 	database := openTestDB(t)
 	root := t.TempDir()
@@ -1356,7 +1555,7 @@ func TestCollectAndBatchBaselinesHealthySourceBesideFailedSource(t *testing.T) {
 	raw, err := sql.Open("sqlite3", database.Path())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, raw.Close()) })
-	_, err = raw.Exec(`
+	_, err = raw.ExecContext(t.Context(), `
 		CREATE TRIGGER fail_selected_baseline_write
 		BEFORE INSERT ON sessions
 		WHEN NEW.project = 'failed-project'
@@ -1365,7 +1564,7 @@ func TestCollectAndBatchBaselinesHealthySourceBesideFailedSource(t *testing.T) {
 		END;
 	`)
 	require.NoError(t, err)
-	engine := NewEngine(database, EngineConfig{Machine: "local"})
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: "local"})
 	t.Cleanup(engine.Close)
 	results := make(chan syncJob, 2)
 	started := time.Unix(1704067200, 0)
@@ -1483,8 +1682,10 @@ func (provider *manyStreamingProvider) Parse(
 }
 
 func TestIssue1476MissingParentForkDoesNotStarveLaterPages(t *testing.T) {
+	t.Parallel()
 	for _, agent := range []parser.AgentType{parser.AgentCodex, parser.AgentTraeX} {
 		t.Run(string(agent), func(t *testing.T) {
+			t.Parallel()
 			testIssue1476MissingParentForkDoesNotStarveLaterPages(t, agent)
 		})
 	}
@@ -1493,6 +1694,8 @@ func TestIssue1476MissingParentForkDoesNotStarveLaterPages(t *testing.T) {
 func testIssue1476MissingParentForkDoesNotStarveLaterPages(
 	t *testing.T, agent parser.AgentType,
 ) {
+	t.Helper()
+
 	database := openTestDB(t)
 	root := t.TempDir()
 	const sourceCount = reconciliationPageSize + 1
@@ -1532,7 +1735,7 @@ func testIssue1476MissingParentForkDoesNotStarveLaterPages(
 		}},
 		sources: sources, parseOutcomes: outcomes,
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{agent: {root}}, Machine: "local",
 		ProviderFactories: []parser.ProviderFactory{manyStreamingFactory{provider}},
 		ProviderMigrationModes: map[parser.AgentType]parser.ProviderMigrationMode{
@@ -1559,7 +1762,7 @@ func testIssue1476MissingParentForkDoesNotStarveLaterPages(
 	later, getErr := database.GetSession(t.Context(), laterSessionID)
 	require.NoError(t, getErr)
 	require.NotNil(t, later, "cursor must advance beyond the deferred page")
-	assert.Less(t, database.GetSessionDataVersion("forked-child"), db.CurrentDataVersion())
+	assert.Less(t, database.GetSessionDataVersion(t.Context(), "forked-child"), db.CurrentDataVersion())
 	assert.Equal(t, 1,
 		engine.LastReconciliationResult().Metrics.MaxNonAuthoritativeScopeRows)
 	t.Logf("cursor progress: later page session %q present", later.ID)
@@ -1570,6 +1773,7 @@ func testIssue1476MissingParentForkDoesNotStarveLaterPages(
 }
 
 func TestReconcileUnsupportedSourceMarkersStayPageBounded(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	const agent parser.AgentType = "unsupported-streaming"
@@ -1596,7 +1800,7 @@ func TestReconcileUnsupportedSourceMarkersStayPageBounded(t *testing.T) {
 		}},
 		sources: sources, parseOutcome: &unsupported,
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{agent: {root}},
 		Machine:   "local",
 		ProviderFactories: []parser.ProviderFactory{
@@ -1747,6 +1951,7 @@ func (factory baselineDBBackedFactory) NewProvider(
 }
 
 func TestSyncProviderDBBackedBaselinesOnlyCompleteSuccessfulSources(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name                 string
 		configure            func(*baselineDBBackedProvider, string)
@@ -1809,6 +2014,7 @@ func TestSyncProviderDBBackedBaselinesOnlyCompleteSuccessfulSources(t *testing.T
 		{name: "write failure", failWrite: true, wantFailedParseCalls: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			const agent parser.AgentType = "baseline-db-backed"
 			database := openTestDB(t)
 			root := t.TempDir()
@@ -1853,7 +2059,7 @@ func TestSyncProviderDBBackedBaselinesOnlyCompleteSuccessfulSources(t *testing.T
 				raw, err := sql.Open("sqlite3", database.Path())
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, raw.Close()) })
-				_, err = raw.Exec(`
+				_, err = raw.ExecContext(t.Context(), `
 					CREATE TRIGGER fail_selected_db_backed_write
 					BEFORE INSERT ON sessions
 					WHEN NEW.id = 'failed'
@@ -1863,7 +2069,7 @@ func TestSyncProviderDBBackedBaselinesOnlyCompleteSuccessfulSources(t *testing.T
 				`)
 				require.NoError(t, err)
 			}
-			engine := NewEngine(database, EngineConfig{
+			engine := NewEngine(t.Context(), database, EngineConfig{
 				AgentDirs: map[parser.AgentType][]string{agent: {root}},
 				Machine:   "local",
 				ProviderFactories: []parser.ProviderFactory{
@@ -1900,11 +2106,11 @@ func TestSyncProviderDBBackedBaselinesOnlyCompleteSuccessfulSources(t *testing.T
 					"pass %d must leave only the healthy source baselined", pass)
 				assert.Equal(t, healthyPath, ownership[0].FilePath)
 				if tc.wantStaleWrite {
-					_, mtime, found := database.GetFileInfoByPath(failedPath)
+					_, mtime, found := database.GetFileInfoByPath(t.Context(), failedPath)
 					require.True(t, found)
 					assert.Equal(t, int64(2), mtime,
 						"the valid result from the unclean source must be persisted")
-					assert.Less(t, database.GetDataVersionByPath(failedPath),
+					assert.Less(t, database.GetDataVersionByPath(t.Context(), failedPath),
 						db.CurrentDataVersion(),
 						"the persisted partial result must remain retryable")
 				}
@@ -1919,8 +2125,10 @@ func TestSyncProviderDBBackedBaselinesOnlyCompleteSuccessfulSources(t *testing.T
 }
 
 func TestSyncProviderDBBackedBatchesWarmSourceAttributionLookup(t *testing.T) {
+	t.Parallel()
 	for _, sourceCount := range []int{1, 100} {
 		t.Run(fmt.Sprintf("sources-%d", sourceCount), func(t *testing.T) {
+			t.Parallel()
 			const agent parser.AgentType = "warm-db-backed"
 			database := openTestDB(t)
 			root := t.TempDir()
@@ -1932,12 +2140,12 @@ func TestSyncProviderDBBackedBatchesWarmSourceAttributionLookup(t *testing.T) {
 					DisplayPath: path, FingerprintKey: path,
 				}
 				mtime := int64(2)
-				require.NoError(t, database.UpsertSession(db.Session{
+				require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 					ID: fmt.Sprintf("session-%03d", i), Project: "project",
 					Machine: "local", Agent: string(agent),
 					FilePath: &path, FileMtime: &mtime,
 				}))
-				require.NoError(t, database.SetSessionDataVersion(
+				require.NoError(t, database.SetSessionDataVersion(t.Context(),
 					fmt.Sprintf("session-%03d", i), db.CurrentDataVersion(),
 				))
 			}
@@ -1951,7 +2159,7 @@ func TestSyncProviderDBBackedBatchesWarmSourceAttributionLookup(t *testing.T) {
 				fingerprintCalls: make(map[string]int),
 				parseCalls:       make(map[string]int),
 			}
-			engine := NewEngine(database, EngineConfig{
+			engine := NewEngine(t.Context(), database, EngineConfig{
 				AgentDirs: map[parser.AgentType][]string{agent: {root}},
 				SourceMachines: map[parser.AgentType]map[string]string{
 					agent: {root: "local"},
@@ -1992,6 +2200,7 @@ func TestSyncProviderDBBackedBatchesWarmSourceAttributionLookup(t *testing.T) {
 func TestSyncProviderDBBackedBaselinesEveryStoredMachineForSharedSource(
 	t *testing.T,
 ) {
+	t.Parallel()
 	const agent parser.AgentType = "shared-db-backed"
 	database := openTestDB(t)
 	root := t.TempDir()
@@ -2004,11 +2213,11 @@ func TestSyncProviderDBBackedBaselinesEveryStoredMachineForSharedSource(
 		{id: "shared-a", machine: "machine-a"},
 		{id: "shared-b", machine: "machine-b"},
 	} {
-		require.NoError(t, database.UpsertSession(db.Session{
+		require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 			ID: seed.id, Project: "project", Machine: seed.machine,
 			Agent: string(agent), FilePath: &path, FileMtime: &mtime,
 		}))
-		require.NoError(t, database.SetSessionDataVersion(
+		require.NoError(t, database.SetSessionDataVersion(t.Context(),
 			seed.id, db.CurrentDataVersion(),
 		))
 	}
@@ -2025,7 +2234,7 @@ func TestSyncProviderDBBackedBaselinesEveryStoredMachineForSharedSource(
 		fingerprintCalls: make(map[string]int),
 		parseCalls:       make(map[string]int),
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{agent: {root}},
 		SourceMachines: map[parser.AgentType]map[string]string{
 			agent: {root: "renamed-machine"},
@@ -2069,6 +2278,7 @@ func TestSyncProviderDBBackedBaselinesEveryStoredMachineForSharedSource(
 }
 
 func TestSyncProviderDBBackedAgentFlushesEachSourceBeforeParsingNext(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	const sourceCount = reconciliationPageSize + 1
@@ -2089,7 +2299,7 @@ func TestSyncProviderDBBackedAgentFlushesEachSourceBeforeParsingNext(t *testing.
 		}},
 		sources: sources,
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentWarp: {root}},
 		Machine:   "local",
 		ProviderFactories: []parser.ProviderFactory{
@@ -2154,6 +2364,7 @@ func TestSyncProviderDBBackedAgentFlushesEachSourceBeforeParsingNext(t *testing.
 }
 
 func TestSyncAllStreamsDBBackedDiscoveryExactlyOnce(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	path := filepath.Join(root, "session.db")
@@ -2167,7 +2378,7 @@ func TestSyncAllStreamsDBBackedDiscoveryExactlyOnce(t *testing.T) {
 			DisplayPath: path, FingerprintKey: path,
 		}},
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentWarp: {root}},
 		Machine:   "local",
 		ProviderFactories: []parser.ProviderFactory{
@@ -2214,12 +2425,13 @@ func (*storedHintScopeProvider) Parse(
 }
 
 func TestProviderForceReplaceRewritesResolvedMultiSessionHintScopes(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	container := filepath.Join(t.TempDir(), "archive")
 	remoteContainer := "host:" + container
 	for _, id := range []string{"remote-a", "remote-b"} {
 		path := remoteContainer + "#" + id
-		require.NoError(t, database.UpsertSession(db.Session{
+		require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 			ID: id, Agent: "scope-provider", Project: "project", Machine: "host",
 			FilePath: &path,
 		}))
@@ -2249,10 +2461,11 @@ func TestProviderForceReplaceRewritesResolvedMultiSessionHintScopes(t *testing.T
 			Provider: "scope-provider", DisplayPath: container,
 		},
 	)
-	require.ErrorContains(t, err, "list provider force-replace session machines")
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestProviderChangedPathEventKindTreatsExistingHashPathAsPhysical(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "session#literal.jsonl")
 	require.NoError(t, os.WriteFile(path, []byte("{}\n"), 0o600))
 
@@ -2260,6 +2473,7 @@ func TestProviderChangedPathEventKindTreatsExistingHashPathAsPhysical(t *testing
 }
 
 func TestReconcileWatchRootsNeverCallsDiscoverSliceFallback(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	provider := &directStreamingProvider{
@@ -2269,8 +2483,9 @@ func TestReconcileWatchRootsNeverCallsDiscoverSliceFallback(t *testing.T) {
 			StreamingDiscovery: parser.CapabilitySupported,
 			WatchSources:       parser.CapabilitySupported,
 			FindSource:         parser.CapabilitySupported,
-		}}}
-	engine := NewEngine(database, EngineConfig{
+		}},
+	}
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{"direct-streaming": {root}},
 		Machine:   "local",
 		ProviderFactories: []parser.ProviderFactory{
@@ -2287,6 +2502,7 @@ func TestReconcileWatchRootsNeverCallsDiscoverSliceFallback(t *testing.T) {
 }
 
 func TestReconcileWatchRootsRehydratesJSONLSourcesWithLinearTraversal(t *testing.T) {
+	t.Parallel()
 	const sourceCount = 24
 	const agent parser.AgentType = "bounded-jsonl"
 	root := t.TempDir()
@@ -2325,7 +2541,7 @@ func TestReconcileWatchRootsRehydratesJSONLSourcesWithLinearTraversal(t *testing
 		},
 	)
 	database := openTestDB(t)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs:         map[parser.AgentType][]string{agent: {root}},
 		Machine:           "local",
 		ProviderFactories: []parser.ProviderFactory{factory},
@@ -2348,6 +2564,7 @@ func TestReconcileWatchRootsRehydratesJSONLSourcesWithLinearTraversal(t *testing
 }
 
 func TestReconcileWatchRootsParseFailureCannotAcknowledgeComplete(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	path := filepath.Join(root, "session.jsonl")
@@ -2367,7 +2584,7 @@ func TestReconcileWatchRootsParseFailureCannotAcknowledgeComplete(t *testing.T) 
 		}},
 		source: &source, parseErr: parseErr,
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{"direct-streaming": {root}},
 		Machine:   "local",
 		ProviderFactories: []parser.ProviderFactory{
@@ -2382,13 +2599,14 @@ func TestReconcileWatchRootsParseFailureCannotAcknowledgeComplete(t *testing.T) 
 	err := engine.ReconcileWatchRoots(t.Context(), []string{root}, false)
 
 	require.Error(t, err)
-	assert.ErrorContains(t, err, "failed")
+	require.ErrorContains(t, err, "failed")
 	result := engine.LastReconciliationResult()
 	assert.False(t, result.Complete)
 	assert.True(t, result.Aborted)
 }
 
 func TestReconcileWatchRootsPartialProviderOutcomesCannotAcknowledgeComplete(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		outcome parser.ParseOutcome
@@ -2410,6 +2628,7 @@ func TestReconcileWatchRootsPartialProviderOutcomesCannotAcknowledgeComplete(t *
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			database := openTestDB(t)
 			root := t.TempDir()
 			path := filepath.Join(root, "partial.jsonl")
@@ -2428,7 +2647,7 @@ func TestReconcileWatchRootsPartialProviderOutcomesCannotAcknowledgeComplete(t *
 				}},
 				source: &source, parseOutcome: tc.outcome,
 			}
-			engine := NewEngine(database, EngineConfig{
+			engine := NewEngine(t.Context(), database, EngineConfig{
 				AgentDirs: map[parser.AgentType][]string{"partial-streaming": {root}},
 				Machine:   "local",
 				ProviderFactories: []parser.ProviderFactory{
@@ -2450,6 +2669,7 @@ func TestReconcileWatchRootsPartialProviderOutcomesCannotAcknowledgeComplete(t *
 }
 
 func TestReconcileWatchRootsCwdFilteredZeroResultRevokesDeletionProof(t *testing.T) {
+	t.Parallel()
 	const agent parser.AgentType = "cwd-filtered-zero-result"
 	const sessionID = "outside-session"
 	database := openTestDB(t)
@@ -2482,7 +2702,7 @@ func TestReconcileWatchRootsCwdFilteredZeroResultRevokesDeletionProof(t *testing
 		},
 	}
 	newEngine := func(includeCwdPrefixes []string) *Engine {
-		return NewEngine(database, EngineConfig{
+		return NewEngine(t.Context(), database, EngineConfig{
 			AgentDirs:          map[parser.AgentType][]string{agent: {root}},
 			Machine:            "local",
 			IncludeCwdPrefixes: includeCwdPrefixes,
@@ -2542,6 +2762,7 @@ func TestReconcileWatchRootsCwdFilteredZeroResultRevokesDeletionProof(t *testing
 }
 
 func TestReconcileWatchRootsArchiveWriteFailureCannotAcknowledgeComplete(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	path := filepath.Join(root, "write-failure.jsonl")
@@ -2570,7 +2791,7 @@ func TestReconcileWatchRootsArchiveWriteFailureCannotAcknowledgeComplete(t *test
 			ResultSetComplete: true,
 		},
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{"write-failure-streaming": {root}},
 		Machine:   "local", ProviderFactories: []parser.ProviderFactory{
 			directStreamingFactory{provider: provider},
@@ -2593,13 +2814,14 @@ func TestReconcileWatchRootsArchiveWriteFailureCannotAcknowledgeComplete(t *test
 }
 
 func TestReconcileWatchRootsOpenCodeGateSkipsUnchangedContainerInConstantState(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	containerPath := filepath.Join(root, "opencode.db")
 	container, err := sql.Open("sqlite3", containerPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, container.Close()) })
-	_, err = container.Exec("CREATE TABLE session (id TEXT PRIMARY KEY)")
+	_, err = container.ExecContext(t.Context(), "CREATE TABLE session (id TEXT PRIMARY KEY)")
 	require.NoError(t, err)
 	path := containerPath + "#ses-gated"
 	source := parser.SourceRef{
@@ -2629,7 +2851,7 @@ func TestReconcileWatchRootsOpenCodeGateSkipsUnchangedContainerInConstantState(t
 			ResultSetComplete: true,
 		},
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentOpenCode: {root}},
 		Machine:   "local",
 		ProviderFactories: []parser.ProviderFactory{
@@ -2671,6 +2893,7 @@ func (f failingDBBackedFactory) NewProvider(cfg parser.ProviderConfig) parser.Pr
 }
 
 func TestReconcileWatchRootsFailsWhenDBBackedDiscoveryFails(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	discoveryErr := errors.New("provider database unavailable")
@@ -2680,7 +2903,7 @@ func TestReconcileWatchRootsFailsWhenDBBackedDiscoveryFails(t *testing.T) {
 		},
 		err: discoveryErr, failOnCall: 1,
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentWarp: {root}},
 		Machine:   "local",
 		ProviderFactories: []parser.ProviderFactory{
@@ -2692,7 +2915,7 @@ func TestReconcileWatchRootsFailsWhenDBBackedDiscoveryFails(t *testing.T) {
 	})
 	t.Cleanup(engine.Close)
 
-	err := engine.ReconcileWatchRoots(context.Background(), []string{root}, false)
+	err := engine.ReconcileWatchRoots(t.Context(), []string{root}, false)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "provider discoveries failed")
@@ -2700,6 +2923,7 @@ func TestReconcileWatchRootsFailsWhenDBBackedDiscoveryFails(t *testing.T) {
 }
 
 func TestReconcileWatchRootsFailsWhenFileDiscoveryFails(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	provider := failingDBBackedProvider{
@@ -2708,7 +2932,7 @@ func TestReconcileWatchRootsFailsWhenFileDiscoveryFails(t *testing.T) {
 		},
 		err: errors.New("source listing unavailable"), failOnCall: 1,
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentCowork: {root}},
 		Machine:   "local",
 		ProviderFactories: []parser.ProviderFactory{
@@ -2720,16 +2944,17 @@ func TestReconcileWatchRootsFailsWhenFileDiscoveryFails(t *testing.T) {
 	})
 	t.Cleanup(engine.Close)
 
-	err := engine.ReconcileWatchRoots(context.Background(), []string{root}, false)
+	err := engine.ReconcileWatchRoots(t.Context(), []string{root}, false)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "provider discoveries failed")
 }
 
 func TestReconcileWatchRootsCancellationIsAbortedAndCleansSpool(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentClaude: {root}},
 		Machine:   "local",
 	})
@@ -2739,7 +2964,7 @@ func TestReconcileWatchRootsCancellationIsAbortedAndCleansSpool(t *testing.T) {
 
 	err := engine.ReconcileWatchRoots(ctx, []string{root}, false)
 
-	assert.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, context.Canceled)
 	result := engine.LastReconciliationResult()
 	assert.True(t, result.Aborted)
 	assert.False(t, result.Complete)
@@ -2749,17 +2974,18 @@ func TestReconcileWatchRootsCancellationIsAbortedAndCleansSpool(t *testing.T) {
 }
 
 func TestReconcileWatchRootsCancellationAfterSpoolCreationCleansSpool(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentClaude: {root}},
 		Machine:   "local",
 	})
 	t.Cleanup(engine.Close)
 	ctx, cancel := context.WithCancel(t.Context())
 	var scratchPath string
-	engine.reconciliationSpoolFactory = func(path string) (reconciliationSpoolStore, error) {
-		spool, err := newReconciliationSpool(path)
+	engine.reconciliationSpoolFactory = func(ctx context.Context, path string) (reconciliationSpoolStore, error) {
+		spool, err := newReconciliationSpool(ctx, path)
 		if err != nil {
 			return nil, err
 		}
@@ -2770,7 +2996,7 @@ func TestReconcileWatchRootsCancellationAfterSpoolCreationCleansSpool(t *testing
 
 	err := engine.ReconcileWatchRoots(ctx, []string{root}, false)
 
-	assert.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, context.Canceled)
 	for _, suffix := range []string{"", "-wal", "-shm"} {
 		_, statErr := os.Stat(scratchPath + suffix)
 		assert.ErrorIs(t, statErr, os.ErrNotExist)
@@ -2778,6 +3004,7 @@ func TestReconcileWatchRootsCancellationAfterSpoolCreationCleansSpool(t *testing
 }
 
 func TestReconcileWatchRootsCancellationDuringLaterSpoolPage(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	const agent parser.AgentType = "paged-cancel"
@@ -2798,7 +3025,7 @@ func TestReconcileWatchRootsCancellationDuringLaterSpoolPage(t *testing.T) {
 		}},
 		sources: sources,
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{agent: {root}}, Machine: "local",
 		ProviderFactories: []parser.ProviderFactory{manyStreamingFactory{provider}},
 		ProviderMigrationModes: map[parser.AgentType]parser.ProviderMigrationMode{
@@ -2806,9 +3033,10 @@ func TestReconcileWatchRootsCancellationDuringLaterSpoolPage(t *testing.T) {
 		},
 	})
 	t.Cleanup(engine.Close)
+	engine.cacheSkip(filepath.Join(root, "seeded-skip.jsonl"), 42)
 	ctx, cancel := context.WithCancel(t.Context())
-	engine.reconciliationSpoolFactory = func(path string) (reconciliationSpoolStore, error) {
-		spool, err := newReconciliationSpool(path)
+	engine.reconciliationSpoolFactory = func(ctx context.Context, path string) (reconciliationSpoolStore, error) {
+		spool, err := newReconciliationSpool(ctx, path)
 		if err != nil {
 			return nil, err
 		}
@@ -2817,13 +3045,18 @@ func TestReconcileWatchRootsCancellationDuringLaterSpoolPage(t *testing.T) {
 
 	err := engine.ReconcileWatchRoots(ctx, []string{root}, false)
 
-	assert.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, context.Canceled)
 	result := engine.LastReconciliationResult()
 	assert.True(t, result.Aborted)
 	assert.Equal(t, reconciliationPageSize, result.Metrics.MaxSpoolPageRows)
+	skipped, loadErr := database.LoadSkippedFiles(t.Context())
+	require.NoError(t, loadErr)
+	assert.Empty(t, skipped,
+		"a canceled direct pass must not persist the archive-sized skip cache")
 }
 
 func TestReconcileWatchRootsPartialSecondPageArchiveWriteFailure(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	const agent parser.AgentType = "paged-write-failure"
@@ -2844,7 +3077,7 @@ func TestReconcileWatchRootsPartialSecondPageArchiveWriteFailure(t *testing.T) {
 		}},
 		sources: sources,
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{agent: {root}}, Machine: "local",
 		ProviderFactories: []parser.ProviderFactory{manyStreamingFactory{provider}},
 		ProviderMigrationModes: map[parser.AgentType]parser.ProviderMigrationMode{
@@ -2879,6 +3112,7 @@ func TestReconcileWatchRootsPartialSecondPageArchiveWriteFailure(t *testing.T) {
 }
 
 func TestCanonicalReconciliationSourceIdentityWindowsCollisions(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		left     string
@@ -2912,6 +3146,7 @@ func TestCanonicalReconciliationSourceIdentityWindowsCollisions(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			assert.Equal(t, tc.wantSame, sameReconciliationSourcePath(tc.left, tc.right))
 		})
 	}
@@ -2932,17 +3167,18 @@ func (spool *cancelOnLaterPageSpool) Page(
 }
 
 func TestReconcileWatchRootsRemoteOnlyIncrementalScopeIsBoundedNoOp(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	localRoot := t.TempDir()
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentClaude: {localRoot, "s3://bucket/machine/claude"},
 		},
 		Machine: "local",
 	})
 	t.Cleanup(engine.Close)
-	engine.reconciliationSpoolFactory = func(string) (reconciliationSpoolStore, error) {
-		t.Fatal("remote-only incremental reconciliation enumerated local sources")
+	engine.reconciliationSpoolFactory = func(context.Context, string) (reconciliationSpoolStore, error) {
+		require.FailNow(t, "remote-only incremental reconciliation enumerated local sources")
 		return nil, nil
 	}
 
@@ -2958,6 +3194,7 @@ func TestReconcileWatchRootsRemoteOnlyIncrementalScopeIsBoundedNoOp(t *testing.T
 }
 
 func TestReconcileWatchRootsAuthoritativeIOErrorsDoNotFalseTombstone(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		agent parser.AgentType
@@ -2966,6 +3203,8 @@ func TestReconcileWatchRootsAuthoritativeIOErrorsDoNotFalseTombstone(t *testing.
 		{
 			name: "cursor transcript resolution", agent: parser.AgentCursor,
 			setup: func(t *testing.T, root string) string {
+				t.Helper()
+
 				project := filepath.Join(root, "Users-demo")
 				require.NoError(t, os.MkdirAll(project, 0o755))
 				require.NoError(t, os.Symlink(
@@ -2978,6 +3217,8 @@ func TestReconcileWatchRootsAuthoritativeIOErrorsDoNotFalseTombstone(t *testing.
 		{
 			name: "cowork metadata read", agent: parser.AgentCowork,
 			setup: func(t *testing.T, root string) string {
+				t.Helper()
+
 				dir := filepath.Join(root, "org", "workspace")
 				require.NoError(t, os.MkdirAll(dir, 0o755))
 				require.NoError(t, os.WriteFile(
@@ -2990,6 +3231,8 @@ func TestReconcileWatchRootsAuthoritativeIOErrorsDoNotFalseTombstone(t *testing.
 		{
 			name: "cursor candidate stat", agent: parser.AgentCursor,
 			setup: func(t *testing.T, root string) string {
+				t.Helper()
+
 				transcripts := filepath.Join(root, "Users-demo", "agent-transcripts")
 				nested := filepath.Join(transcripts, "session")
 				require.NoError(t, os.MkdirAll(nested, 0o755))
@@ -3001,6 +3244,8 @@ func TestReconcileWatchRootsAuthoritativeIOErrorsDoNotFalseTombstone(t *testing.
 		{
 			name: "cowork candidate stat", agent: parser.AgentCowork,
 			setup: func(t *testing.T, root string) string {
+				t.Helper()
+
 				const sessionDir = "local_50000000-0000-4000-8000-000000000097"
 				const cli = "c0000000-0000-4000-8000-000000000097"
 				workspace := filepath.Join(root, "org", "workspace")
@@ -3024,15 +3269,16 @@ func TestReconcileWatchRootsAuthoritativeIOErrorsDoNotFalseTombstone(t *testing.
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			database := openTestDB(t)
 			root := t.TempDir()
 			storedPath := tc.setup(t, root)
 			id := "preserved-" + string(tc.agent)
-			require.NoError(t, database.UpsertSession(db.Session{
+			require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 				ID: id, Agent: string(tc.agent), Project: "project", Machine: "local",
 				FilePath: &storedPath,
 			}))
-			engine := NewEngine(database, EngineConfig{
+			engine := NewEngine(t.Context(), database, EngineConfig{
 				AgentDirs: map[parser.AgentType][]string{tc.agent: {root}}, Machine: "local",
 			})
 			t.Cleanup(engine.Close)
@@ -3051,6 +3297,7 @@ func TestReconcileWatchRootsAuthoritativeIOErrorsDoNotFalseTombstone(t *testing.
 }
 
 func TestReconcileWatchRootsSpoolErrorsAbortAndCleanScratchFiles(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		failWrite bool
@@ -3059,21 +3306,22 @@ func TestReconcileWatchRootsSpoolErrorsAbortAndCleanScratchFiles(t *testing.T) {
 		{name: "query"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			database := openTestDB(t)
 			root := t.TempDir()
 			require.NoError(t, os.MkdirAll(filepath.Join(root, "project"), 0o755))
 			require.NoError(t, os.WriteFile(
 				filepath.Join(root, "project", "session.jsonl"), []byte("{}\n"), 0o644,
 			))
-			engine := NewEngine(database, EngineConfig{
+			engine := NewEngine(t.Context(), database, EngineConfig{
 				AgentDirs: map[parser.AgentType][]string{parser.AgentClaude: {root}},
 				Machine:   "local",
 			})
 			t.Cleanup(engine.Close)
 			injected := errors.New("injected spool " + tc.name + " failure")
 			var scratchPath string
-			engine.reconciliationSpoolFactory = func(path string) (reconciliationSpoolStore, error) {
-				spool, err := newReconciliationSpool(path)
+			engine.reconciliationSpoolFactory = func(ctx context.Context, path string) (reconciliationSpoolStore, error) {
+				spool, err := newReconciliationSpool(ctx, path)
 				if err != nil {
 					return nil, err
 				}
@@ -3110,12 +3358,13 @@ type cleanupErrorReconciliationSpool struct {
 	err error
 }
 
-func (spool *cleanupErrorReconciliationSpool) CloseAndRemove() error {
-	cleanupErr := spool.reconciliationSpoolStore.CloseAndRemove()
+func (spool *cleanupErrorReconciliationSpool) CloseAndRemove(ctx context.Context) error {
+	cleanupErr := spool.reconciliationSpoolStore.CloseAndRemove(ctx)
 	return errors.Join(spool.err, cleanupErr)
 }
 
 func TestReconciliationReplacementIndexReportsDiscoveryAndCleanupErrors(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	discoveryErr := errors.New("replacement discovery failed")
@@ -3125,10 +3374,10 @@ func TestReconciliationReplacementIndexReportsDiscoveryAndCleanupErrors(t *testi
 		Config: parser.ProviderConfig{Roots: []string{root}},
 		err:    discoveryErr, failOnCall: 1,
 	}
-	engine := NewEngine(database, EngineConfig{Machine: "local"})
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: "local"})
 	t.Cleanup(engine.Close)
-	engine.reconciliationSpoolFactory = func(path string) (reconciliationSpoolStore, error) {
-		spool, err := newReconciliationSpool(path)
+	engine.reconciliationSpoolFactory = func(ctx context.Context, path string) (reconciliationSpoolStore, error) {
+		spool, err := newReconciliationSpool(ctx, path)
 		if err != nil {
 			return nil, err
 		}
@@ -3143,7 +3392,7 @@ func TestReconciliationReplacementIndexReportsDiscoveryAndCleanupErrors(t *testi
 	)
 
 	assert.Nil(t, index)
-	assert.ErrorIs(t, err, discoveryErr)
+	require.ErrorIs(t, err, discoveryErr)
 	assert.ErrorIs(t, err, cleanupErr)
 }
 
@@ -3178,6 +3427,7 @@ func tombstoneMissingWatchSourcesUnderSyncLock(
 }
 
 func TestTombstoneMissingWatchSourcesScopesSharedPathByAgent(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	shared := filepath.Join(root, "shared.jsonl")
@@ -3185,7 +3435,7 @@ func TestTombstoneMissingWatchSourcesScopesSharedPathByAgent(t *testing.T) {
 		{ID: "claude-shared", Agent: "claude", Project: "project", Machine: "local", FilePath: &shared},
 		{ID: "codex-shared", Agent: "codex", Project: "project", Machine: "local", FilePath: &shared},
 	} {
-		require.NoError(t, database.UpsertSession(session))
+		require.NoError(t, database.UpsertSession(t.Context(), session))
 	}
 	require.NoError(t, database.BaselineActiveSessionSourcePaths(
 		t.Context(), "local", []db.SessionSourcePath{
@@ -3193,7 +3443,7 @@ func TestTombstoneMissingWatchSourcesScopesSharedPathByAgent(t *testing.T) {
 			{Agent: "codex", FilePath: shared},
 		},
 	))
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentClaude: {root},
 			parser.AgentCodex:  {root},
@@ -3219,13 +3469,14 @@ func TestTombstoneMissingWatchSourcesScopesSharedPathByAgent(t *testing.T) {
 // missing tracked copy with a surviving same-UUID duplicate is preserved,
 // and a copy with no survivor is tombstoned.
 func TestTombstoneMissingWatchSourcesCodexReplacementFallback(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	codexDir := filepath.Join(root, "sessions")
 	archivedDir := filepath.Join(root, "archived_sessions")
 	require.NoError(t, os.MkdirAll(codexDir, 0o755))
 	require.NoError(t, os.MkdirAll(archivedDir, 0o755))
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentCodex: {codexDir, archivedDir},
 		},
@@ -3286,13 +3537,14 @@ func TestTombstoneMissingWatchSourcesCodexReplacementFallback(t *testing.T) {
 }
 
 func TestTombstoneMissingWatchSourcesPaginatesLargeArchive(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	total := db.WatchReconcileSourcePageSize*3 + 17
 	sources := make([]db.SessionSourcePath, 0, total)
 	for i := range total {
 		path := filepath.Join(root, fmt.Sprintf("source-%04d.jsonl", i))
-		require.NoError(t, database.UpsertSession(db.Session{
+		require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 			ID: fmt.Sprintf("session-%04d", i), Agent: "claude",
 			Project: "project", Machine: "local", FilePath: &path,
 		}))
@@ -3303,7 +3555,7 @@ func TestTombstoneMissingWatchSourcesPaginatesLargeArchive(t *testing.T) {
 	require.NoError(t, database.BaselineActiveSessionSourcePaths(
 		t.Context(), "local", sources,
 	))
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentClaude: {root},
 		},
@@ -3320,14 +3572,16 @@ func TestTombstoneMissingWatchSourcesPaginatesLargeArchive(t *testing.T) {
 }
 
 func TestTombstoneMissingWatchSourcesDoesNotRediscoverEachOwnership(t *testing.T) {
+	t.Parallel()
 	for _, total := range []int{1, db.WatchReconcileSourcePageSize} {
 		t.Run(fmt.Sprintf("sessions-%d", total), func(t *testing.T) {
+			t.Parallel()
 			database := openTestDB(t)
 			root := t.TempDir()
 			sources := make([]db.SessionSourcePath, 0, total)
 			for i := range total {
 				path := filepath.Join(root, fmt.Sprintf("missing-%04d.jsonl", i))
-				require.NoError(t, database.UpsertSession(db.Session{
+				require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 					ID: fmt.Sprintf("cowork:missing-%04d", i), Agent: string(parser.AgentCowork),
 					Project: "project", Machine: "local", FilePath: &path,
 				}))
@@ -3341,8 +3595,9 @@ func TestTombstoneMissingWatchSourcesDoesNotRediscoverEachOwnership(t *testing.T
 			provider := &lookupSourceProvider{
 				Def: parser.AgentDef{
 					Type: parser.AgentCowork, IDPrefix: "cowork:", FileBased: true,
-				}}
-			engine := NewEngine(database, EngineConfig{
+				},
+			}
+			engine := NewEngine(t.Context(), database, EngineConfig{
 				AgentDirs: map[parser.AgentType][]string{
 					parser.AgentCowork: {root},
 				},
@@ -3369,6 +3624,7 @@ func TestTombstoneMissingWatchSourcesDoesNotRediscoverEachOwnership(t *testing.T
 }
 
 func TestTombstoneMissingWatchSourcesDoesNotInferUnvalidatedVirtualPaths(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	container := filepath.Join(root, "sessions.db")
@@ -3379,7 +3635,7 @@ func TestTombstoneMissingWatchSourcesDoesNotInferUnvalidatedVirtualPaths(t *test
 			container, fmt.Sprintf("session-%03d", i),
 		)
 		wantPaths[virtualPath] = struct{}{}
-		require.NoError(t, database.UpsertSession(db.Session{
+		require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 			ID: fmt.Sprintf("session-%03d", i), Agent: "claude",
 			Project: "project", Machine: "local", FilePath: &virtualPath,
 		}))
@@ -3391,7 +3647,7 @@ func TestTombstoneMissingWatchSourcesDoesNotInferUnvalidatedVirtualPaths(t *test
 		t.Context(), "local", sources,
 	))
 	var statCalls atomic.Int32
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentClaude: {root},
 		},
@@ -3417,6 +3673,7 @@ func TestTombstoneMissingWatchSourcesDoesNotInferUnvalidatedVirtualPaths(t *test
 }
 
 func TestReconcileWatchRootsRefreshesRecreatedSourceMissingSession(t *testing.T) {
+	t.Parallel()
 	fx := newEngineFixture(t)
 	t.Cleanup(fx.engine.Close)
 	path := fx.writeClaudeSession(t, "project", "session.jsonl", "first")
@@ -3455,6 +3712,7 @@ func TestReconcileWatchRootsRefreshesRecreatedSourceMissingSession(t *testing.T)
 func TestReconcileWatchRootsRefreshesByteIdenticalSourceWithWarmSkipCache(
 	t *testing.T,
 ) {
+	t.Parallel()
 	fx := newEngineFixture(t)
 	t.Cleanup(func() { fx.engine.Close() })
 	path := fx.writeClaudeSession(t, "project", "session.jsonl", "unchanged")
@@ -3466,7 +3724,7 @@ func TestReconcileWatchRootsRefreshesByteIdenticalSourceWithWarmSkipCache(
 	require.NoError(t, fx.engine.ReconcileWatchRoots(
 		t.Context(), []string{fx.claudeDir}, false,
 	))
-	storedHash, ok := fx.db.GetFileHashByPath(path)
+	storedHash, ok := fx.db.GetFileHashByPath(t.Context(), path)
 	require.True(t, ok)
 	cacheKey := providerProcessCacheKeyWithHash(
 		path,
@@ -3474,7 +3732,7 @@ func TestReconcileWatchRootsRefreshesByteIdenticalSourceWithWarmSkipCache(
 		parser.ProviderSyncSemantics{FingerprintHashInCacheKey: true},
 	)
 	fx.engine.cacheSkip(cacheKey, originalInfo.ModTime().UnixNano())
-	assert.Equal(t, 1, fx.engine.persistSkipCache(),
+	assert.Equal(t, 1, fx.engine.persistSkipCache(t.Context()),
 		"the restart regression requires a persisted hash-qualified skip")
 
 	require.NoError(t, os.Remove(path))
@@ -3486,7 +3744,7 @@ func TestReconcileWatchRootsRefreshesByteIdenticalSourceWithWarmSkipCache(
 	assert.NotNil(t, active, "missing source remains browsable after reconciliation")
 
 	fx.engine.Close()
-	fx.engineWithEmitter(nil)
+	fx.engineWithEmitter(t.Context(), nil)
 
 	require.NoError(t, os.WriteFile(path, content, 0o644))
 	require.NoError(t, os.Chtimes(path, originalInfo.ModTime(), originalInfo.ModTime()))
@@ -3505,12 +3763,13 @@ func TestReconcileWatchRootsRefreshesByteIdenticalSourceWithWarmSkipCache(
 func TestReconcileWatchRootsPreservesHistoricalRowsUntilExactSourceObserved(
 	t *testing.T,
 ) {
+	t.Parallel()
 	fx := newEngineFixture(t)
 	t.Cleanup(fx.engine.Close)
 	historicalPath := filepath.Join(
 		fx.claudeDir, "historical", "already-pruned.jsonl",
 	)
-	require.NoError(t, fx.db.UpsertSession(db.Session{
+	require.NoError(t, fx.db.UpsertSession(t.Context(), db.Session{
 		ID:       "historical",
 		Project:  "archive",
 		Machine:  "local",
@@ -3547,10 +3806,11 @@ func TestReconcileWatchRootsPreservesHistoricalRowsUntilExactSourceObserved(
 }
 
 func TestReconciliationSourceBaselineUsesStoredPathRewrite(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	localPath := filepath.Join(t.TempDir(), "session.jsonl")
 	storedPath := "host:" + localPath
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID: "session", Project: "project", Machine: "host",
 		Agent: "claude", FilePath: &storedPath,
 	}))
@@ -3578,11 +3838,12 @@ func TestReconciliationSourceBaselineUsesStoredPathRewrite(t *testing.T) {
 }
 
 func TestTombstoneMissingWatchSourcesPreservesOneWayRewrittenOwnership(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	localPath := filepath.Join(root, "source", "session.jsonl")
 	storedPath := filepath.Join(root, "canonical", "session.jsonl")
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID: "remote~session", Project: "project", Machine: "remote",
 		Agent: string(parser.AgentClaude), FilePath: &storedPath,
 	}))
@@ -3591,14 +3852,15 @@ func TestTombstoneMissingWatchSourcesPreservesOneWayRewrittenOwnership(t *testin
 			Agent: string(parser.AgentClaude), FilePath: storedPath,
 		}},
 	))
-	engine := &Engine{
+	engine := withTestSources(&Engine{
 		db: database, machine: "remote",
-		agentDirs: map[parser.AgentType][]string{parser.AgentClaude: {root}},
 		pathRewriter: func(path string) string {
 			require.Equal(t, localPath, path)
 			return storedPath
 		},
-	}
+	}, &engineSources{
+		agentDirs: map[parser.AgentType][]string{parser.AgentClaude: {root}},
+	})
 
 	deleted, err := tombstoneMissingWatchSourcesUnderSyncLock(
 		t.Context(), engine, []string{root},
@@ -3612,6 +3874,7 @@ func TestTombstoneMissingWatchSourcesPreservesOneWayRewrittenOwnership(t *testin
 }
 
 func TestSyncPathsBaselinesPresentSourceBeforeLaterDelete(t *testing.T) {
+	t.Parallel()
 	fx := newEngineFixture(t)
 	t.Cleanup(fx.engine.Close)
 	path := fx.writeClaudeSession(t, "project", "incremental.jsonl", "present")
@@ -3632,8 +3895,9 @@ func TestSyncPathsBaselinesPresentSourceBeforeLaterDelete(t *testing.T) {
 func TestStartupMaintenanceWaitsForForegroundSyncAndSerializesLaterSyncs(
 	t *testing.T,
 ) {
+	t.Parallel()
 	database := openTestDB(t)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		Machine:                 "local",
 		DeferStartupMaintenance: true,
 	})
@@ -3717,8 +3981,9 @@ func TestStartupMaintenanceWaitsForForegroundSyncAndSerializesLaterSyncs(
 }
 
 func TestDeferredStartupPassDoesNotAcknowledgeReconciliation(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		Machine:                 "local",
 		DeferStartupMaintenance: true,
 	})
@@ -3730,49 +3995,50 @@ func TestDeferredStartupPassDoesNotAcknowledgeReconciliation(t *testing.T) {
 }
 
 func TestStartupSyncFallbackRunsWhenForegroundSyncNeverArrives(t *testing.T) {
-	database := openTestDB(t)
-	engine := NewEngine(database, EngineConfig{
-		Machine:                 "local",
-		DeferStartupMaintenance: true,
-	})
-	t.Cleanup(engine.Close)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		database := openTestDB(t)
+		engine := NewEngine(t.Context(), database, EngineConfig{
+			Machine:                 "local",
+			DeferStartupMaintenance: true,
+		})
+		t.Cleanup(engine.Close)
 
-	maintenanceStarted := make(chan struct{})
-	maintenanceDone := make(chan error, 1)
-	go func() {
-		maintenanceDone <- engine.RunStartupMaintenance(
-			t.Context(),
-			func() error {
-				close(maintenanceStarted)
-				return nil
-			},
-		)
-	}()
+		maintenanceStarted := make(chan struct{})
+		maintenanceDone := make(chan error, 1)
+		go func() {
+			maintenanceDone <- engine.RunStartupMaintenance(
+				t.Context(),
+				func() error {
+					close(maintenanceStarted)
+					return nil
+				},
+			)
+		}()
 
-	stats, ran, err := engine.RunStartupSyncFallback(t.Context(), nil)
-	require.NoError(t, err)
-	assert.True(t, ran)
-	assert.False(t, stats.Aborted)
-	assert.False(t, engine.LastSyncStartedAt().IsZero(),
-		"fallback must perform the skipped startup sync")
-	require.Eventually(t, func() bool {
+		stats, ran, err := engine.RunStartupSyncFallback(t.Context(), nil)
+		require.NoError(t, err)
+		assert.True(t, ran)
+		assert.False(t, stats.Aborted)
+		assert.False(t, engine.LastSyncStartedAt(t.Context()).IsZero(),
+			"fallback must perform the skipped startup sync")
+		synctest.Wait()
 		select {
 		case <-maintenanceStarted:
-			return true
 		default:
-			return false
+			require.FailNow(t, "fallback completion must release startup maintenance")
 		}
-	}, time.Second, 10*time.Millisecond,
-		"fallback completion must release startup maintenance")
-	require.NoError(t, <-maintenanceDone)
+		require.NoError(t, <-maintenanceDone)
+	})
 }
 
 func TestStartupReconciledCallbackRunsOnceAfterSyncLockRelease(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	callbackDone := make(chan struct{})
 	var calls atomic.Int32
 	var engine *Engine
-	engine = NewEngine(database, EngineConfig{
+	engine = NewEngine(t.Context(), database, EngineConfig{
 		Machine: "local",
 		OnStartupReconciled: func(stats SyncStats, err error) {
 			require.NoError(t, err)
@@ -3793,6 +4059,7 @@ func TestStartupReconciledCallbackRunsOnceAfterSyncLockRelease(t *testing.T) {
 }
 
 func TestStartupReconciledCallbackReportsIncompleteDiscoveryOnce(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	provider := failingDBBackedProvider{
@@ -3806,7 +4073,7 @@ func TestStartupReconciledCallbackReportsIncompleteDiscoveryOnce(t *testing.T) {
 		err   error
 	}
 	reconciled := make(chan callbackResult, 1)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentCowork: {root}},
 		Machine:   "local",
 		ProviderFactories: []parser.ProviderFactory{
@@ -3822,8 +4089,13 @@ func TestStartupReconciledCallbackReportsIncompleteDiscoveryOnce(t *testing.T) {
 	t.Cleanup(engine.Close)
 
 	failed := engine.SyncAll(t.Context(), nil)
-	assert.Greater(t, failed.Failed, 0)
-	first := requireReceiveWithin(t, reconciled, time.Second)
+	assert.Positive(t, failed.Failed)
+	var first callbackResult
+	select {
+	case first = <-reconciled:
+	default:
+		require.FailNow(t, "failed startup attempt did not report reconciliation")
+	}
 	require.Error(t, first.err)
 	assert.False(t, first.stats.AuthoritativeDiscoveryComplete())
 
@@ -3832,11 +4104,12 @@ func TestStartupReconciledCallbackReportsIncompleteDiscoveryOnce(t *testing.T) {
 	select {
 	case duplicate := <-reconciled:
 		require.Fail(t, "startup attempt callback ran more than once", "%+v", duplicate)
-	case <-time.After(50 * time.Millisecond):
+	default:
 	}
 }
 
 func TestStartupSyncFallbackUsesSuccessSignalNotMaintenanceRelease(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	provider := failingDBBackedProvider{
@@ -3846,7 +4119,7 @@ func TestStartupSyncFallbackUsesSuccessSignalNotMaintenanceRelease(t *testing.T)
 		err: errors.New("source listing unavailable"), failOnCall: 1,
 	}
 	reconciled := make(chan struct{}, 1)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs:               map[parser.AgentType][]string{parser.AgentCowork: {root}},
 		Machine:                 "local",
 		DeferStartupMaintenance: true,
@@ -3874,12 +4147,13 @@ func TestStartupSyncFallbackUsesSuccessSignalNotMaintenanceRelease(t *testing.T)
 		"maintenance release from an incomplete foreground attempt must not skip fallback")
 	select {
 	case <-reconciled:
-	case <-time.After(time.Second):
+	default:
 		require.FailNow(t, "successful fallback did not reconcile startup")
 	}
 }
 
 func TestSyncThenRunSuppressesWorkWhenProcessingIsIncomplete(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	cause := errors.New("source listing unavailable")
@@ -3889,7 +4163,7 @@ func TestSyncThenRunSuppressesWorkWhenProcessingIsIncomplete(t *testing.T) {
 	provider.ProviderBase = parser.ProviderBase{
 		Def: parser.AgentDef{Type: parser.AgentCowork, FileBased: true},
 	}
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentCowork: {root}},
 		Machine:   "local",
 		ProviderFactories: []parser.ProviderFactory{
@@ -3911,12 +4185,13 @@ func TestSyncThenRunSuppressesWorkWhenProcessingIsIncomplete(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.False(t, stats.ProcessingComplete())
-	assert.Greater(t, stats.providerFailures, 0)
+	assert.Positive(t, stats.providerFailures)
 	assert.False(t, workCalled,
 		"incomplete sync results must not run downstream acknowledgement work")
 }
 
 func TestStartupReconciledCallbackOwnersRetainFailureForLaterSuccess(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		fail    func(context.Context, *Engine)
@@ -3955,9 +4230,10 @@ func TestStartupReconciledCallbackOwnersRetainFailureForLaterSuccess(t *testing.
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			database := openTestDB(t)
 			reconciled := make(chan struct{}, 1)
-			engine := NewEngine(database, EngineConfig{
+			engine := NewEngine(t.Context(), database, EngineConfig{
 				Machine:                 "local",
 				DeferStartupMaintenance: true,
 				OnStartupReconciled: func(SyncStats, error) {
@@ -3970,39 +4246,53 @@ func TestStartupReconciledCallbackOwnersRetainFailureForLaterSuccess(t *testing.
 			select {
 			case <-reconciled:
 				require.Fail(t, "failed owner opened startup gate")
-			case <-time.After(50 * time.Millisecond):
+			default:
 			}
 			tt.succeed(t.Context(), engine)
-			requireReceiveWithin(t, reconciled, time.Second)
+			select {
+			case <-reconciled:
+			default:
+				require.FailNow(t, "successful owner did not report startup reconciliation")
+			}
 		})
 	}
 }
 
 func TestStartupReconciledCallbackReportsAbortedResyncAttempt(t *testing.T) {
-	database := openTestDB(t)
-	missingPath := filepath.Join(t.TempDir(), "missing.jsonl")
-	dbtest.SeedSession(t, database, "existing", "proj", func(s *db.Session) {
-		s.FilePath = &missingPath
-	})
-	reconciled := make(chan error, 1)
-	engine := NewEngine(database, EngineConfig{
-		OnStartupReconciled: func(stats SyncStats, err error) {
-			assert.True(t, stats.Aborted)
-			reconciled <- err
-		},
-	})
-	t.Cleanup(engine.Close)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		database := openTestDB(t)
+		missingPath := filepath.Join(t.TempDir(), "missing.jsonl")
+		dbtest.SeedSession(t, database, "existing", "proj", func(s *db.Session) {
+			s.FilePath = &missingPath
+		})
+		reconciled := make(chan error, 1)
+		engine := NewEngine(t.Context(), database, EngineConfig{
+			OnStartupReconciled: func(stats SyncStats, err error) {
+				assert.True(t, stats.Aborted)
+				reconciled <- err
+			},
+		})
+		t.Cleanup(engine.Close)
 
-	resync := engine.ResyncAll(t.Context(), nil)
-	assert.True(t, resync.Aborted)
-	require.Error(t, requireReceiveWithin(t, reconciled, time.Second))
-	fallback := engine.SyncAll(t.Context(), nil)
-	assert.False(t, fallback.Aborted)
+		resync := engine.ResyncAll(t.Context(), nil)
+		assert.True(t, resync.Aborted)
+		synctest.Wait()
+		select {
+		case err := <-reconciled:
+			require.Error(t, err)
+		default:
+			require.FailNow(t, "aborted resync did not report startup reconciliation")
+		}
+		fallback := engine.SyncAll(t.Context(), nil)
+		assert.False(t, fallback.Aborted)
+	})
 }
 
 func TestStartupSyncFallbackSkipsAfterForegroundSyncCompletes(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		Machine:                 "local",
 		DeferStartupMaintenance: true,
 	})
@@ -4012,19 +4302,20 @@ func TestStartupSyncFallbackSkipsAfterForegroundSyncCompletes(t *testing.T) {
 		t.Context(), false, nil, func(bool) error { return nil },
 	)
 	require.NoError(t, err)
-	startedAt := engine.LastSyncStartedAt()
+	startedAt := engine.LastSyncStartedAt(t.Context())
 	require.False(t, startedAt.IsZero())
 
 	_, ran, err := engine.RunStartupSyncFallback(t.Context(), nil)
 	require.NoError(t, err)
 	assert.False(t, ran,
 		"fallback must not duplicate a completed foreground sync")
-	assert.Equal(t, startedAt, engine.LastSyncStartedAt())
+	assert.Equal(t, startedAt, engine.LastSyncStartedAt(t.Context()))
 }
 
 func TestStartupSyncFallbackRecoversCanceledForegroundSync(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		Machine:                 "local",
 		DeferStartupMaintenance: true,
 	})
@@ -4046,46 +4337,47 @@ func TestStartupSyncFallbackRecoversCanceledForegroundSync(t *testing.T) {
 func TestStartupSyncFallbackReleasesMaintenanceAfterCanceledAttempt(
 	t *testing.T,
 ) {
-	database := openTestDB(t)
-	engine := NewEngine(database, EngineConfig{
-		Machine:                 "local",
-		DeferStartupMaintenance: true,
-	})
-	t.Cleanup(engine.Close)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		database := openTestDB(t)
+		engine := NewEngine(t.Context(), database, EngineConfig{
+			Machine:                 "local",
+			DeferStartupMaintenance: true,
+		})
+		t.Cleanup(engine.Close)
 
-	maintenanceStarted := make(chan struct{})
-	maintenanceDone := make(chan error, 1)
-	go func() {
-		maintenanceDone <- engine.RunStartupMaintenance(
-			t.Context(),
-			func() error {
-				close(maintenanceStarted)
-				return nil
-			},
-		)
-	}()
+		maintenanceStarted := make(chan struct{})
+		maintenanceDone := make(chan error, 1)
+		go func() {
+			maintenanceDone <- engine.RunStartupMaintenance(
+				t.Context(),
+				func() error {
+					close(maintenanceStarted)
+					return nil
+				},
+			)
+		}()
 
-	fallbackCtx, cancelFallback := context.WithCancel(t.Context())
-	cancelFallback()
-	_, ran, err := engine.RunStartupSyncFallback(fallbackCtx, nil)
-	require.ErrorIs(t, err, context.Canceled)
-	assert.True(t, ran)
+		fallbackCtx, cancelFallback := context.WithCancel(t.Context())
+		cancelFallback()
+		_, ran, err := engine.RunStartupSyncFallback(fallbackCtx, nil)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.True(t, ran)
 
-	require.Eventually(t, func() bool {
+		synctest.Wait()
 		select {
 		case <-maintenanceStarted:
-			return true
 		default:
-			return false
+			require.FailNow(t, "an attempted fallback must release startup maintenance")
 		}
-	}, time.Second, 10*time.Millisecond,
-		"an attempted fallback must release startup maintenance")
-	require.NoError(t, <-maintenanceDone)
+		require.NoError(t, <-maintenanceDone)
+	})
 }
 
 func TestStartupSyncFallbackRechecksAfterInFlightForegroundSync(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		Machine:                 "local",
 		DeferStartupMaintenance: true,
 	})
@@ -4116,13 +4408,16 @@ func TestStartupSyncFallbackRechecksAfterInFlightForegroundSync(t *testing.T) {
 		err error
 	}
 	fallbackDone := make(chan fallbackResult, 1)
+	fallbackFinished := make(chan struct{})
 	go func() {
 		_, ran, err := engine.RunStartupSyncFallback(t.Context(), nil)
 		fallbackDone <- fallbackResult{ran: ran, err: err}
+		close(fallbackFinished)
 	}()
+	// Never can leave a poll running after it returns; keep the result for the assertion below.
 	assert.Never(t, func() bool {
 		select {
-		case <-fallbackDone:
+		case <-fallbackFinished:
 			return true
 		default:
 			return false
@@ -4158,6 +4453,7 @@ func (f fakeFileInfo) IsDir() bool { return false }
 func (f fakeFileInfo) Sys() any    { return nil }
 
 func TestKiroReconciliationRootPreferenceUsesConfiguredOrder(t *testing.T) {
+	t.Parallel()
 	first := filepath.Join(t.TempDir(), "first")
 	second := filepath.Join(t.TempDir(), "second")
 	firstPath := filepath.Join(first, "sess.jsonl")
@@ -4178,6 +4474,7 @@ func TestKiroReconciliationRootPreferenceUsesConfiguredOrder(t *testing.T) {
 }
 
 func TestKiroReconciliationRootPreferenceUsesSourceAttribution(t *testing.T) {
+	t.Parallel()
 	ancestor := filepath.Join(t.TempDir(), "ancestor")
 	descendant := filepath.Join(ancestor, "descendant")
 	path := filepath.Join(descendant, "session.jsonl")
@@ -4192,6 +4489,7 @@ func TestKiroReconciliationRootPreferenceUsesSourceAttribution(t *testing.T) {
 }
 
 func TestFilterEmptyMessages(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		msgs []db.Message
@@ -4336,14 +4634,16 @@ func TestFilterEmptyMessages(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			got := pairAndFilter(tt.msgs, nil)
-			diff := cmp.Diff(tt.want, got)
+			diff := cmp.Diff(tt.want, got, cmpopts.IgnoreUnexported(db.ToolCall{}))
 			assert.Empty(t, diff, "pairAndFilter() mismatch (-want +got):\n%s", diff)
 		})
 	}
 }
 
 func TestPostFilterCounts(t *testing.T) {
+	t.Parallel()
 	type counts struct {
 		Total int
 		User  int
@@ -4396,6 +4696,7 @@ func TestPostFilterCounts(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			total, user := postFilterCounts(tt.msgs)
 			got := counts{Total: total, User: user}
 			diff := cmp.Diff(tt.want, got)
@@ -4405,6 +4706,7 @@ func TestPostFilterCounts(t *testing.T) {
 }
 
 func TestPairToolResults(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		msgs []db.Message
@@ -4484,14 +4786,16 @@ func TestPairToolResults(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			pairToolResults(tt.msgs, nil)
-			diff := cmp.Diff(tt.want, tt.msgs)
+			diff := cmp.Diff(tt.want, tt.msgs, cmpopts.IgnoreUnexported(db.ToolCall{}))
 			assert.Empty(t, diff, "pairToolResults() mismatch (-want +got):\n%s", diff)
 		})
 	}
 }
 
 func TestPairToolResultsContent(t *testing.T) {
+	t.Parallel()
 	ampToolResultText := "line 1\nline \"2\" output"
 	ampToolResultRaw := "\"line 1\\nline \\\"2\\\" output\""
 
@@ -4514,11 +4818,13 @@ func TestPairToolResultsContent(t *testing.T) {
 			blocked: map[string]bool{"Read": true, "Glob": true},
 			want: []db.Message{
 				{ToolCalls: []db.ToolCall{
-					{ToolUseID: "t1", ToolName: "Bash", Category: "Bash",
+					{
+						ToolUseID: "t1", ToolName: "Bash", Category: "Bash",
 						// A stored result is measured; the parser's 42 is
 						// kept only when the text is withheld.
 						ResultContentLength: len("output text"),
-						ResultContent:       "output text"},
+						ResultContent:       "output text",
+					},
 				}},
 				{ToolResults: []db.ToolResult{
 					{ToolUseID: "t1", ContentLength: 42, ContentRaw: `"output text"`},
@@ -4538,8 +4844,10 @@ func TestPairToolResultsContent(t *testing.T) {
 			blocked: map[string]bool{"Read": true, "Glob": true},
 			want: []db.Message{
 				{ToolCalls: []db.ToolCall{
-					{ToolUseID: "t1", ToolName: "Read", Category: "Read",
-						ResultContentLength: 5000, ResultContent: ""},
+					{
+						ToolUseID: "t1", ToolName: "Read", Category: "Read",
+						ResultContentLength: 5000, ResultContent: "",
+					},
 				}},
 				{ToolResults: []db.ToolResult{
 					{ToolUseID: "t1", ContentLength: 5000, ContentRaw: `"file data"`},
@@ -4559,9 +4867,11 @@ func TestPairToolResultsContent(t *testing.T) {
 			blocked: nil,
 			want: []db.Message{
 				{ToolCalls: []db.ToolCall{
-					{ToolUseID: "t1", ToolName: "Read", Category: "Read",
+					{
+						ToolUseID: "t1", ToolName: "Read", Category: "Read",
 						ResultContentLength: len("file content"),
-						ResultContent:       "file content"},
+						ResultContent:       "file content",
+					},
 				}},
 				{ToolResults: []db.ToolResult{
 					{ToolUseID: "t1", ContentLength: 100, ContentRaw: `"file content"`},
@@ -4605,14 +4915,16 @@ func TestPairToolResultsContent(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			pairToolResults(tt.msgs, tt.blocked)
-			diff := cmp.Diff(tt.want, tt.msgs)
+			diff := cmp.Diff(tt.want, tt.msgs, cmpopts.IgnoreUnexported(db.ToolCall{}))
 			assert.Empty(t, diff, "pairToolResults() mismatch (-want +got):\n%s", diff)
 		})
 	}
 }
 
 func TestPairToolResultEventSummaries(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		msgs    []db.Message
@@ -4816,14 +5128,16 @@ func TestPairToolResultEventSummaries(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			pairToolResultEventSummaries(tt.msgs, tt.blocked)
-			diff := cmp.Diff(tt.want, tt.msgs)
+			diff := cmp.Diff(tt.want, tt.msgs, cmpopts.IgnoreUnexported(db.ToolCall{}))
 			require.Empty(t, diff, "pairToolResultEventSummaries() mismatch (-want +got):\n%s", diff)
 		})
 	}
 }
 
 func TestApplyRemoteRewrites(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name         string
 		prefix       string
@@ -4916,6 +5230,7 @@ func TestApplyRemoteRewrites(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			e := &Engine{
 				idPrefix:     tt.prefix,
 				pathRewriter: tt.rewriter,
@@ -4955,6 +5270,7 @@ func TestApplyRemoteRewrites(t *testing.T) {
 }
 
 func TestToDBUsageEventsStampsFinalSessionID(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name      string
 		sessionID string
@@ -5004,6 +5320,7 @@ func TestToDBUsageEventsStampsFinalSessionID(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			got, _ := toDBUsageEvents(tt.sessionID, tt.events)
 			require.Len(t, got, len(tt.wantIDs))
 			for i, ev := range got {
@@ -5014,6 +5331,7 @@ func TestToDBUsageEventsStampsFinalSessionID(t *testing.T) {
 }
 
 func TestToDBUsageEventsPreservesSessionSummaryTokenUpperBounds(t *testing.T) {
+	t.Parallel()
 	rawInput := maxPlausibleTokens + 250_000
 	rawOutput := maxPlausibleTokens + 500_000
 	got, _ := toDBUsageEvents("hermes:summary", []parser.ParsedUsageEvent{
@@ -5051,6 +5369,7 @@ func TestToDBUsageEventsPreservesSessionSummaryTokenUpperBounds(t *testing.T) {
 }
 
 func TestWriteBatchRemoteIDPrefixUsageEvents(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	e := &Engine{db: database, idPrefix: "host~"}
 
@@ -5090,7 +5409,7 @@ func TestWriteBatchRemoteIDPrefixUsageEvents(t *testing.T) {
 	require.Equal(t, 1, written)
 
 	events, err := database.GetUsageEvents(
-		context.Background(), "host~antigravity:abc",
+		t.Context(), "host~antigravity:abc",
 	)
 	require.NoError(t, err, "GetUsageEvents")
 	require.Len(t, events, 1)
@@ -5101,6 +5420,7 @@ func TestWriteBatchRemoteIDPrefixUsageEvents(t *testing.T) {
 }
 
 func TestDisabledSignalRecomputationSkipsEveryFullWritePath(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		write func(*Engine, pendingWrite) error
@@ -5132,8 +5452,9 @@ func TestDisabledSignalRecomputationSkipsEveryFullWritePath(t *testing.T) {
 		{name: "single session", write: (*Engine).writeSessionFull},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			database := openTestDB(t)
-			engine := NewEngine(database, EngineConfig{
+			engine := NewEngine(t.Context(), database, EngineConfig{
 				Machine: "capture", DisableSignalRecomputation: true,
 			})
 			t.Cleanup(engine.Close)
@@ -5164,6 +5485,7 @@ func TestDisabledSignalRecomputationSkipsEveryFullWritePath(t *testing.T) {
 }
 
 func TestWriteBatchBulkDemotesFailedDeclaredMember(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		idPrefix string
@@ -5172,6 +5494,7 @@ func TestWriteBatchBulkDemotesFailedDeclaredMember(t *testing.T) {
 		{name: "remote prefixed", idPrefix: "m2_"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			database := openTestDB(t)
 			storedID := tc.idPrefix + "omnigent:failed"
 			controlID := tc.idPrefix + "semantic:control"
@@ -5182,18 +5505,18 @@ func TestWriteBatchBulkDemotesFailedDeclaredMember(t *testing.T) {
 				storedID:  parser.AgentOmnigent,
 				controlID: semanticTestAgent,
 			} {
-				require.NoError(t, database.UpsertSession(db.Session{
+				require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 					ID: id, Agent: string(agent),
 					Project: "project-a", Machine: "local",
 				}))
-				require.NoError(t, database.SetSessionDataVersion(
+				require.NoError(t, database.SetSessionDataVersion(t.Context(),
 					id, db.CurrentDataVersion(),
 				))
 			}
 			raw, err := sql.Open("sqlite3", database.Path())
 			require.NoError(t, err)
 			defer raw.Close()
-			_, err = raw.Exec(fmt.Sprintf(`CREATE TRIGGER fail_declared_member_bulk_session
+			_, err = raw.ExecContext(t.Context(), fmt.Sprintf(`CREATE TRIGGER fail_declared_member_bulk_session
 				BEFORE INSERT ON sessions
 				WHEN NEW.id IN ('%s', '%s')
 				BEGIN
@@ -5228,12 +5551,12 @@ func TestWriteBatchBulkDemotesFailedDeclaredMember(t *testing.T) {
 			}, true)
 			assert.Equal(t, 1, outcome.writtenSessions)
 			assert.Equal(t, 2, outcome.failedSessions)
-			assert.Less(t, database.GetSessionDataVersion(storedID),
+			assert.Less(t, database.GetSessionDataVersion(t.Context(), storedID),
 				db.CurrentDataVersion(),
 				"a failed member write must demote stored freshness so the "+
 					"next container parse rewrites it")
 			assert.Equal(t, db.CurrentDataVersion(),
-				database.GetSessionDataVersion(controlID),
+				database.GetSessionDataVersion(t.Context(), controlID),
 				"a failed member write without the declared policy must "+
 					"keep its stored freshness")
 		})
@@ -5241,6 +5564,7 @@ func TestWriteBatchBulkDemotesFailedDeclaredMember(t *testing.T) {
 }
 
 func TestProjectIdentityWriteBatchDiscoversLocalGitRemote(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(root, ".git"), 0o755))
@@ -5256,7 +5580,7 @@ func TestProjectIdentityWriteBatchDiscoversLocalGitRemote(t *testing.T) {
 	cwd := filepath.Join(root, "subdir")
 	require.NoError(t, os.Mkdir(cwd, 0o755))
 
-	e := NewEngine(database, EngineConfig{Machine: "laptop"})
+	e := NewEngine(t.Context(), database, EngineConfig{Machine: "laptop"})
 	written, _, failed, _ := e.writeBatch([]pendingWrite{{
 		sess: parser.ParsedSession{
 			ID:        "identity-local",
@@ -5271,7 +5595,7 @@ func TestProjectIdentityWriteBatchDiscoversLocalGitRemote(t *testing.T) {
 	require.Equal(t, 0, failed)
 
 	observations, err := database.ListProjectIdentityObservations(
-		context.Background(), []string{"repo"},
+		t.Context(), []string{"repo"},
 	)
 	require.NoError(t, err)
 	require.Len(t, observations, 1)
@@ -5292,11 +5616,12 @@ func TestProjectIdentityWriteBatchDiscoversLocalGitRemote(t *testing.T) {
 func TestProjectIdentityBulkWriteMappingPreservesParserProjectSnapshot(
 	t *testing.T,
 ) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	cwd := filepath.Join(root, "feature-login")
 	_, err := database.CreateWorktreeProjectMapping(
-		context.Background(),
+		t.Context(),
 		db.WorktreeProjectMapping{
 			Machine:    "laptop",
 			PathPrefix: root,
@@ -5306,7 +5631,7 @@ func TestProjectIdentityBulkWriteMappingPreservesParserProjectSnapshot(
 	)
 	require.NoError(t, err, "CreateWorktreeProjectMapping")
 
-	e := NewEngine(database, EngineConfig{Machine: "laptop"})
+	e := NewEngine(t.Context(), database, EngineConfig{Machine: "laptop"})
 	written, _, failed, _ := e.writeBatch([]pendingWrite{{
 		sess: parser.ParsedSession{
 			ID:        "mapped-bulk-identity",
@@ -5321,14 +5646,14 @@ func TestProjectIdentityBulkWriteMappingPreservesParserProjectSnapshot(
 	require.Equal(t, 1, written)
 
 	session, err := database.GetSession(
-		context.Background(), "mapped-bulk-identity",
+		t.Context(), "mapped-bulk-identity",
 	)
 	require.NoError(t, err, "GetSession")
 	require.NotNil(t, session)
 	assert.Equal(t, "canonical_app", session.Project)
 
 	observations, err := database.ListProjectIdentityObservations(
-		context.Background(), []string{"canonical_app"},
+		t.Context(), []string{"canonical_app"},
 	)
 	require.NoError(t, err, "ListProjectIdentityObservations")
 	require.Len(t, observations, 1)
@@ -5336,7 +5661,7 @@ func TestProjectIdentityBulkWriteMappingPreservesParserProjectSnapshot(
 	assert.Equal(t, filepath.ToSlash(cwd), observations[0].RootPath)
 
 	snapshots, err := database.ListSessionProjectIdentitySnapshots(
-		context.Background(),
+		t.Context(),
 	)
 	require.NoError(t, err, "ListSessionProjectIdentitySnapshots")
 	require.Len(t, snapshots, 1)
@@ -5348,11 +5673,12 @@ func TestProjectIdentityBulkWriteMappingPreservesParserProjectSnapshot(
 func TestProjectIdentityFullSessionWriteMappingPreservesParserProjectSnapshot(
 	t *testing.T,
 ) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	cwd := filepath.Join(root, "feature-login")
 	_, err := database.CreateWorktreeProjectMapping(
-		context.Background(),
+		t.Context(),
 		db.WorktreeProjectMapping{
 			Machine:    "laptop",
 			PathPrefix: root,
@@ -5362,7 +5688,7 @@ func TestProjectIdentityFullSessionWriteMappingPreservesParserProjectSnapshot(
 	)
 	require.NoError(t, err, "CreateWorktreeProjectMapping")
 
-	e := NewEngine(database, EngineConfig{Machine: "laptop"})
+	e := NewEngine(t.Context(), database, EngineConfig{Machine: "laptop"})
 	err = e.writeSessionFull(pendingWrite{
 		sess: parser.ParsedSession{
 			ID:        "mapped-full-identity",
@@ -5376,14 +5702,14 @@ func TestProjectIdentityFullSessionWriteMappingPreservesParserProjectSnapshot(
 	require.NoError(t, err, "writeSessionFull")
 
 	session, err := database.GetSession(
-		context.Background(), "mapped-full-identity",
+		t.Context(), "mapped-full-identity",
 	)
 	require.NoError(t, err, "GetSession")
 	require.NotNil(t, session)
 	assert.Equal(t, "canonical_app", session.Project)
 
 	observations, err := database.ListProjectIdentityObservations(
-		context.Background(), []string{"canonical_app"},
+		t.Context(), []string{"canonical_app"},
 	)
 	require.NoError(t, err, "ListProjectIdentityObservations")
 	require.Len(t, observations, 1)
@@ -5391,7 +5717,7 @@ func TestProjectIdentityFullSessionWriteMappingPreservesParserProjectSnapshot(
 	assert.Equal(t, filepath.ToSlash(cwd), observations[0].RootPath)
 
 	snapshots, err := database.ListSessionProjectIdentitySnapshots(
-		context.Background(),
+		t.Context(),
 	)
 	require.NoError(t, err, "ListSessionProjectIdentitySnapshots")
 	require.Len(t, snapshots, 1)
@@ -5403,6 +5729,7 @@ func TestProjectIdentityFullSessionWriteMappingPreservesParserProjectSnapshot(
 func TestProjectIdentityMappedWriteWithEmptyParserProjectOmitsSnapshot(
 	t *testing.T,
 ) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		mode syncWriteMode
@@ -5412,11 +5739,12 @@ func TestProjectIdentityMappedWriteWithEmptyParserProjectOmitsSnapshot(
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			database := openTestDB(t)
 			root := t.TempDir()
 			cwd := filepath.Join(root, "unclassified")
 			_, err := database.CreateWorktreeProjectMapping(
-				context.Background(),
+				t.Context(),
 				db.WorktreeProjectMapping{
 					Machine:    "laptop",
 					PathPrefix: root,
@@ -5426,7 +5754,7 @@ func TestProjectIdentityMappedWriteWithEmptyParserProjectOmitsSnapshot(
 			)
 			require.NoError(t, err, "CreateWorktreeProjectMapping")
 
-			e := NewEngine(database, EngineConfig{Machine: "laptop"})
+			e := NewEngine(t.Context(), database, EngineConfig{Machine: "laptop"})
 			written, _, failed, _ := e.writeBatch([]pendingWrite{{
 				sess: parser.ParsedSession{
 					ID:        "mapped-empty-" + tt.name,
@@ -5440,14 +5768,14 @@ func TestProjectIdentityMappedWriteWithEmptyParserProjectOmitsSnapshot(
 			require.Equal(t, 1, written)
 
 			session, err := database.GetSession(
-				context.Background(), "mapped-empty-"+tt.name,
+				t.Context(), "mapped-empty-"+tt.name,
 			)
 			require.NoError(t, err, "GetSession")
 			require.NotNil(t, session)
 			assert.Equal(t, "canonical_app", session.Project)
 
 			observations, err := database.ListProjectIdentityObservations(
-				context.Background(), []string{"canonical_app"},
+				t.Context(), []string{"canonical_app"},
 			)
 			require.NoError(t, err, "ListProjectIdentityObservations")
 			require.Len(t, observations, 1)
@@ -5455,7 +5783,7 @@ func TestProjectIdentityMappedWriteWithEmptyParserProjectOmitsSnapshot(
 			assert.Equal(t, filepath.ToSlash(cwd), observations[0].RootPath)
 
 			snapshots, err := database.ListSessionProjectIdentitySnapshots(
-				context.Background(),
+				t.Context(),
 			)
 			require.NoError(t, err, "ListSessionProjectIdentitySnapshots")
 			assert.Empty(t, snapshots,
@@ -5467,6 +5795,7 @@ func TestProjectIdentityMappedWriteWithEmptyParserProjectOmitsSnapshot(
 func TestProjectIdentityEmptySourceReparsePreservesExistingSnapshot(
 	t *testing.T,
 ) {
+	t.Parallel()
 	tests := []struct {
 		name          string
 		writePath     string
@@ -5483,11 +5812,12 @@ func TestProjectIdentityEmptySourceReparsePreservesExistingSnapshot(
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			database := openTestDB(t)
 			root := t.TempDir()
 			cwd := filepath.Join(root, "feature-login")
 			_, err := database.CreateWorktreeProjectMapping(
-				context.Background(),
+				t.Context(),
 				db.WorktreeProjectMapping{
 					Machine:    "laptop",
 					PathPrefix: root,
@@ -5497,7 +5827,7 @@ func TestProjectIdentityEmptySourceReparsePreservesExistingSnapshot(
 			)
 			require.NoError(t, err, "CreateWorktreeProjectMapping")
 
-			e := NewEngine(database, EngineConfig{Machine: "laptop"})
+			e := NewEngine(t.Context(), database, EngineConfig{Machine: "laptop"})
 			write := func(project string) {
 				t.Helper()
 				pw := pendingWrite{sess: parser.ParsedSession{
@@ -5532,14 +5862,14 @@ func TestProjectIdentityEmptySourceReparsePreservesExistingSnapshot(
 			write("")
 
 			session, err := database.GetSession(
-				context.Background(), "mapped-reparse-"+tt.name,
+				t.Context(), "mapped-reparse-"+tt.name,
 			)
 			require.NoError(t, err, "GetSession")
 			require.NotNil(t, session)
 			assert.Equal(t, "canonical_app", session.Project)
 
 			observations, err := database.ListProjectIdentityObservations(
-				context.Background(), []string{"canonical_app"},
+				t.Context(), []string{"canonical_app"},
 			)
 			require.NoError(t, err, "ListProjectIdentityObservations")
 			require.Len(t, observations, 1)
@@ -5547,7 +5877,7 @@ func TestProjectIdentityEmptySourceReparsePreservesExistingSnapshot(
 			assert.Equal(t, filepath.ToSlash(cwd), observations[0].RootPath)
 
 			snapshots, err := database.ListSessionProjectIdentitySnapshots(
-				context.Background(),
+				t.Context(),
 			)
 			require.NoError(t, err, "ListSessionProjectIdentitySnapshots")
 			require.Len(t, snapshots, 1)
@@ -5561,11 +5891,12 @@ func TestProjectIdentityEmptySourceReparsePreservesExistingSnapshot(
 func TestProjectIdentityExplicitEmptyDeleteReinsertClearsNewFallback(
 	t *testing.T,
 ) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	cwd := filepath.Join(root, "unclassified")
 	_, err := database.CreateWorktreeProjectMapping(
-		context.Background(),
+		t.Context(),
 		db.WorktreeProjectMapping{
 			Machine:    "laptop",
 			PathPrefix: root,
@@ -5575,7 +5906,7 @@ func TestProjectIdentityExplicitEmptyDeleteReinsertClearsNewFallback(
 	)
 	require.NoError(t, err, "CreateWorktreeProjectMapping")
 
-	e := NewEngine(database, EngineConfig{Machine: "laptop"})
+	e := NewEngine(t.Context(), database, EngineConfig{Machine: "laptop"})
 	pw := pendingWrite{sess: parser.ParsedSession{
 		ID:        "mapped-empty-reinsert",
 		Machine:   "laptop",
@@ -5593,7 +5924,7 @@ func TestProjectIdentityExplicitEmptyDeleteReinsertClearsNewFallback(
 	}
 
 	write()
-	deleted, err := database.DeleteParserExcludedSessions(
+	deleted, err := database.DeleteParserExcludedSessions(t.Context(),
 		[]string{"mapped-empty-reinsert"},
 	)
 	require.NoError(t, err, "DeleteParserExcludedSessions")
@@ -5601,14 +5932,14 @@ func TestProjectIdentityExplicitEmptyDeleteReinsertClearsNewFallback(
 	write()
 
 	session, err := database.GetSession(
-		context.Background(), "mapped-empty-reinsert",
+		t.Context(), "mapped-empty-reinsert",
 	)
 	require.NoError(t, err, "GetSession")
 	require.NotNil(t, session)
 	assert.Equal(t, "canonical_app", session.Project)
 
 	observations, err := database.ListProjectIdentityObservations(
-		context.Background(), []string{"canonical_app"},
+		t.Context(), []string{"canonical_app"},
 	)
 	require.NoError(t, err, "ListProjectIdentityObservations")
 	require.Len(t, observations, 1)
@@ -5616,7 +5947,7 @@ func TestProjectIdentityExplicitEmptyDeleteReinsertClearsNewFallback(
 	assert.Equal(t, filepath.ToSlash(cwd), observations[0].RootPath)
 
 	snapshots, err := database.ListSessionProjectIdentitySnapshots(
-		context.Background(),
+		t.Context(),
 	)
 	require.NoError(t, err, "ListSessionProjectIdentitySnapshots")
 	assert.Empty(t, snapshots,
@@ -5624,8 +5955,9 @@ func TestProjectIdentityExplicitEmptyDeleteReinsertClearsNewFallback(
 }
 
 func TestSessionWithoutIdentityStillUsesOrdinaryUpsert(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
-	e := NewEngine(database, EngineConfig{Machine: "laptop"})
+	e := NewEngine(t.Context(), database, EngineConfig{Machine: "laptop"})
 	t.Cleanup(e.Close)
 
 	written, _, failed, _ := e.writeBatch(
@@ -5639,13 +5971,14 @@ func TestSessionWithoutIdentityStillUsesOrdinaryUpsert(t *testing.T) {
 	assert.Equal(t, 0, failed)
 	assert.Equal(t, 1, written)
 
-	stored, err := database.GetSession(context.Background(), "without-project")
+	stored, err := database.GetSession(t.Context(), "without-project")
 	require.NoError(t, err)
 	require.NotNil(t, stored)
 	assert.Empty(t, stored.Project)
 }
 
 func TestProjectIdentityDiscoversLinkedWorktreeRepositoryContext(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	mainRoot := filepath.Join(t.TempDir(), "main")
 	linkedRoot := filepath.Join(t.TempDir(), "feature")
@@ -5664,7 +5997,7 @@ func TestProjectIdentityDiscoversLinkedWorktreeRepositoryContext(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(linkedGitDir, "HEAD"),
 		[]byte("ref: refs/heads/feature/receipts\n"), 0o644))
 
-	e := NewEngine(database, EngineConfig{Machine: "laptop"})
+	e := NewEngine(t.Context(), database, EngineConfig{Machine: "laptop"})
 	written, _, failed, _ := e.writeBatch([]pendingWrite{{
 		sess: parser.ParsedSession{
 			ID: "linked-identity", Project: "app", Machine: "laptop",
@@ -5675,7 +6008,7 @@ func TestProjectIdentityDiscoversLinkedWorktreeRepositoryContext(t *testing.T) {
 	require.Equal(t, 0, failed)
 
 	observations, err := database.ListProjectIdentityObservations(
-		context.Background(), []string{"app"},
+		t.Context(), []string{"app"},
 	)
 	require.NoError(t, err)
 	require.Len(t, observations, 1)
@@ -5693,10 +6026,11 @@ func TestProjectIdentityDiscoversLinkedWorktreeRepositoryContext(t *testing.T) {
 }
 
 func TestProjectIdentityObservationWriteDeduplicatesSameEngine(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
-	e := NewEngine(database, EngineConfig{Machine: "laptop"})
-	ctx := context.Background()
+	e := NewEngine(t.Context(), database, EngineConfig{Machine: "laptop"})
+	ctx := t.Context()
 	session := db.Session{
 		ID:        "identity-dedup",
 		Project:   "dedup",
@@ -5710,9 +6044,9 @@ func TestProjectIdentityObservationWriteDeduplicatesSameEngine(t *testing.T) {
 	observations, err := database.ListProjectIdentityObservations(ctx, []string{"dedup"})
 	require.NoError(t, err)
 	require.Len(t, observations, 1)
-	firstObservedAt := observations[0].ObservedAt
-
-	time.Sleep(time.Millisecond)
+	firstObservedAt := time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
+	observations[0].ObservedAt = firstObservedAt
+	require.NoError(t, database.UpsertProjectIdentityObservation(ctx, observations[0]))
 	require.NoError(t, e.writeProjectIdentityObservation(ctx, session))
 	observations, err = database.ListProjectIdentityObservations(ctx, []string{"dedup"})
 	require.NoError(t, err)
@@ -5721,6 +6055,7 @@ func TestProjectIdentityObservationWriteDeduplicatesSameEngine(t *testing.T) {
 }
 
 func TestProjectIdentityObservationCachesLocalGitDiscovery(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(root, ".git"), 0o755))
@@ -5732,8 +6067,8 @@ func TestProjectIdentityObservationCachesLocalGitDiscovery(t *testing.T) {
 	))
 	cwd := filepath.Join(root, "subdir")
 	require.NoError(t, os.Mkdir(cwd, 0o755))
-	e := NewEngine(database, EngineConfig{Machine: "laptop"})
-	ctx := context.Background()
+	e := NewEngine(t.Context(), database, EngineConfig{Machine: "laptop"})
+	ctx := t.Context()
 
 	require.NoError(t, e.writeProjectIdentityObservation(ctx, db.Session{
 		ID:        "identity-cache-a",
@@ -5763,6 +6098,7 @@ func TestProjectIdentityObservationCachesLocalGitDiscovery(t *testing.T) {
 func TestProjectIdentitySnapshotsPreferParsedBranchesForSharedWorkingDirectory(
 	t *testing.T,
 ) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(root, ".git"), 0o755))
@@ -5775,7 +6111,7 @@ func TestProjectIdentitySnapshotsPreferParsedBranchesForSharedWorkingDirectory(
 		filepath.Join(root, ".git", "HEAD"),
 		[]byte("ref: refs/heads/current-checkout\n"), 0o644,
 	))
-	e := NewEngine(database, EngineConfig{Machine: "laptop"})
+	e := NewEngine(t.Context(), database, EngineConfig{Machine: "laptop"})
 	now := time.Now()
 
 	written, _, failed, _ := e.writeBatch([]pendingWrite{
@@ -5794,7 +6130,7 @@ func TestProjectIdentitySnapshotsPreferParsedBranchesForSharedWorkingDirectory(
 	require.Equal(t, 0, failed)
 
 	snapshots, err := database.ListSessionProjectIdentitySnapshots(
-		context.Background(),
+		t.Context(),
 	)
 	require.NoError(t, err)
 	require.Len(t, snapshots, 2)
@@ -5807,6 +6143,7 @@ func TestProjectIdentitySnapshotsPreferParsedBranchesForSharedWorkingDirectory(
 }
 
 func TestProjectIdentitySnapshotsDoNotCacheCheckoutHead(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(root, ".git"), 0o755))
@@ -5819,8 +6156,8 @@ func TestProjectIdentitySnapshotsDoNotCacheCheckoutHead(t *testing.T) {
 	require.NoError(t, os.WriteFile(
 		headPath, []byte("ref: refs/heads/branch-a\n"), 0o644,
 	))
-	e := NewEngine(database, EngineConfig{Machine: "laptop"})
-	ctx := context.Background()
+	e := NewEngine(t.Context(), database, EngineConfig{Machine: "laptop"})
+	ctx := t.Context()
 
 	require.NoError(t, e.writeProjectIdentityObservation(ctx, db.Session{
 		ID: "head-a", Project: "app-a", Machine: "laptop",
@@ -5847,9 +6184,55 @@ func TestProjectIdentitySnapshotsDoNotCacheCheckoutHead(t *testing.T) {
 	assert.Equal(t, "branch-b", branches["app-b"])
 }
 
+func TestProjectIdentityBackfillFailureRecovers(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, trigger string }{
+		{"queue", `CREATE TRIGGER block_backfill BEFORE INSERT ON background_migrations WHEN NEW.state = 'pending' BEGIN SELECT RAISE(FAIL, 'backfill blocked'); END`},
+		{"start", `CREATE TRIGGER block_backfill BEFORE UPDATE ON background_migrations WHEN NEW.state = 'running' BEGIN SELECT RAISE(FAIL, 'backfill blocked'); END`},
+		{"completion", `CREATE TRIGGER block_backfill BEFORE UPDATE ON background_migrations WHEN NEW.state = 'completed' BEGIN SELECT RAISE(FAIL, 'backfill blocked'); END`},
+		{"source", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "sessions.db")
+			database := dbtest.OpenTestDBAt(t, path)
+			require.NoError(t, database.UpsertSession(t.Context(), db.Session{ID: "legacy", Project: "project", Machine: "local", Agent: "codex"}))
+			raw, err := sql.Open("sqlite3", path)
+			require.NoError(t, err)
+			defer raw.Close()
+			_, err = raw.ExecContext(t.Context(), `DELETE FROM session_project_identity_snapshots`)
+			require.NoError(t, err)
+			if tc.trigger != "" {
+				_, err = raw.ExecContext(t.Context(), tc.trigger)
+				require.NoError(t, err)
+			}
+			engine := NewEngine(t.Context(), database, EngineConfig{Machine: "local"})
+			defer engine.Close()
+			if tc.name == "source" {
+				engine.sourceSyncErr = errors.New("backfill blocked")
+			}
+			require.ErrorContains(t, engine.BackfillProjectIdentitySnapshots(t.Context()), "backfill blocked")
+			status, err := database.ProjectIdentityBackfillStatus(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, "failed", status.State)
+			assert.Contains(t, status.LastError, "backfill blocked")
+			if tc.trigger != "" {
+				_, err = raw.ExecContext(t.Context(), `DROP TRIGGER block_backfill`)
+				require.NoError(t, err)
+			}
+			engine.sourceSyncErr = nil
+			require.NoError(t, engine.BackfillProjectIdentitySnapshots(t.Context()))
+			status, err = database.ProjectIdentityBackfillStatus(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, "completed", status.State)
+		})
+	}
+}
+
 func TestProjectIdentityBackfillPreservesEvidenceAcrossSchemaUpgrade(
 	t *testing.T,
 ) {
+	t.Parallel()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "sessions.db")
 	repo := filepath.Join(dir, "repo")
@@ -5864,9 +6247,9 @@ func TestProjectIdentityBackfillPreservesEvidenceAcrossSchemaUpgrade(
 		[]byte("ref: refs/heads/current-checkout\n"), 0o644,
 	))
 
-	database, err := db.Open(dbPath)
+	database, err := db.Open(t.Context(), dbPath)
 	require.NoError(t, err)
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID: "legacy-evidence", Project: "agentsview", Machine: "laptop",
 		Agent: "codex", Cwd: repo, GitBranch: "historical-branch",
 		MessageCount: 2,
@@ -5875,26 +6258,26 @@ func TestProjectIdentityBackfillPreservesEvidenceAcrossSchemaUpgrade(
 
 	raw, err := sql.Open("sqlite3", dbPath)
 	require.NoError(t, err)
-	_, err = raw.Exec(`
+	_, err = raw.ExecContext(t.Context(), `
 		DROP TABLE session_project_identity_snapshots;
 		DROP TABLE background_migrations;
 	`)
 	require.NoError(t, err)
 	require.NoError(t, raw.Close())
-	require.NoError(t, db.UpgradeExportSchemaInPlace(dbPath,
+	require.NoError(t, db.UpgradeExportSchemaInPlace(t.Context(), dbPath,
 		&db.SchemaUpgradeRequiredError{
 			Table: "session_project_identity_snapshots", Column: "session_id",
 		}))
 
-	database, err = db.Open(dbPath)
+	database, err = db.Open(t.Context(), dbPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, database.Close()) })
-	engine := NewEngine(database, EngineConfig{Machine: "laptop"})
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: "laptop"})
 	require.NoError(t, engine.BackfillProjectIdentitySnapshots(
-		context.Background()))
+		t.Context()))
 
 	snapshots, err := database.ListSessionProjectIdentitySnapshots(
-		context.Background())
+		t.Context())
 	require.NoError(t, err)
 	require.Len(t, snapshots, 1)
 	canonicalRepo, err := filepath.EvalSymlinks(repo)
@@ -5906,7 +6289,7 @@ func TestProjectIdentityBackfillPreservesEvidenceAcrossSchemaUpgrade(
 	assert.Equal(t, "historical-branch", snapshots[0].GitBranch)
 	assert.Equal(t, export.CheckoutBranch, snapshots[0].CheckoutState)
 
-	status, err := database.ProjectIdentityBackfillStatus(context.Background())
+	status, err := database.ProjectIdentityBackfillStatus(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, "completed", status.State)
 	assert.Equal(t, 1, status.TotalItems)
@@ -5914,6 +6297,7 @@ func TestProjectIdentityBackfillPreservesEvidenceAcrossSchemaUpgrade(
 }
 
 func TestCountNormalizedRemoteCandidatesDeduplicatesAliases(t *testing.T) {
+	t.Parallel()
 	assert.Equal(t, 2, countNormalizedRemoteCandidates(map[string]string{
 		"origin":   "git@example.com:acme/app.git",
 		"mirror":   "https://example.com/acme/app.git",
@@ -5929,6 +6313,7 @@ func TestCountNormalizedRemoteCandidatesDeduplicatesAliases(t *testing.T) {
 // automounter — see cachedProjectIdentity). The cwd here is a real local git
 // repo, so if discovery ran anyway the observation would carry its remote.
 func TestProjectIdentityObservationSkipsDiscoveryForRemoteMachine(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(root, ".git"), 0o755))
@@ -5939,8 +6324,8 @@ func TestProjectIdentityObservationSkipsDiscoveryForRemoteMachine(t *testing.T) 
 	))
 	cwd := filepath.Join(root, "subdir")
 	require.NoError(t, os.Mkdir(cwd, 0o755))
-	e := NewEngine(database, EngineConfig{Machine: "laptop"})
-	ctx := context.Background()
+	e := NewEngine(t.Context(), database, EngineConfig{Machine: "laptop"})
+	ctx := t.Context()
 
 	require.NoError(t, e.writeProjectIdentityObservation(ctx, db.Session{
 		ID:        "identity-remote-machine",
@@ -5966,6 +6351,7 @@ func TestProjectIdentityObservationSkipsDiscoveryForRemoteMachine(t *testing.T) 
 // <home>/Documents and returns the fake home plus the session cwd inside it.
 func protectedPathIdentityRepo(t *testing.T) (home, cwd string) {
 	t.Helper()
+
 	home = t.TempDir()
 	root := filepath.Join(home, "Documents", "proj")
 	require.NoError(t, os.MkdirAll(filepath.Join(root, ".git"), 0o755))
@@ -5985,9 +6371,10 @@ func protectedPathIdentityRepo(t *testing.T) (home, cwd string) {
 // which is what issue #1364 reported. The cwd here is a real git repo, so a
 // discovered remote would prove the filesystem was read.
 func TestProjectIdentityObservationSkipsProtectedPathByDefault(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	home, cwd := protectedPathIdentityRepo(t)
-	engine := NewEngine(database, EngineConfig{Machine: "current-machine"})
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: "current-machine"})
 	t.Cleanup(engine.Close)
 	engine.goos = "darwin"
 	engine.homeDir = home
@@ -6016,6 +6403,7 @@ func TestProjectIdentityObservationSkipsProtectedPathByDefault(t *testing.T) {
 // lexical-only gate would pass it, and the discovery's own EvalSymlinks and
 // git reads would then enter the protected folder.
 func TestProjectIdentityObservationSkipsSymlinkedProtectedCwd(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("the probe classifier walks POSIX paths and symlinks")
 	}
@@ -6025,7 +6413,7 @@ func TestProjectIdentityObservationSkipsSymlinkedProtectedCwd(t *testing.T) {
 		filepath.Join(home, "Documents"), filepath.Join(home, "code"),
 	))
 	cwd := filepath.Join(home, "code", "proj", "subdir")
-	engine := NewEngine(database, EngineConfig{Machine: "current-machine"})
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: "current-machine"})
 	t.Cleanup(engine.Close)
 	engine.goos = "darwin"
 	engine.homeDir = home
@@ -6055,12 +6443,13 @@ func TestProjectIdentityObservationSkipsSymlinkedProtectedCwd(t *testing.T) {
 // stays refused, because consenting to macOS consent prompts is not
 // consenting to waking automountd on every identity-cache miss.
 func TestMayProbeLocalPathRefusesAutomountDespiteOptIn(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("the probe classifier walks POSIX paths and symlinks")
 	}
 	home := t.TempDir()
 	require.NoError(t, os.Symlink("/home", filepath.Join(home, "tohome")))
-	engine := NewEngine(openTestDB(t), EngineConfig{
+	engine := NewEngine(t.Context(), openTestDB(t), EngineConfig{
 		Machine: "current-machine", ScanProtectedPaths: true,
 	})
 	t.Cleanup(engine.Close)
@@ -6092,6 +6481,7 @@ func TestMayProbeLocalPathRefusesAutomountDespiteOptIn(t *testing.T) {
 // prevented. The worktree relationship stays unknown because classifying it
 // requires the refused commondir read.
 func TestProjectIdentityObservationSkipsProtectedGitdirTarget(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	home := t.TempDir()
 	mainGitDir := filepath.Join(home, "Documents", "main", ".git")
@@ -6111,7 +6501,7 @@ func TestProjectIdentityObservationSkipsProtectedGitdirTarget(t *testing.T) {
 		filepath.Join(worktree, ".git"),
 		[]byte("gitdir: "+worktreeGitDir+"\n"), 0o644,
 	))
-	engine := NewEngine(database, EngineConfig{Machine: "current-machine"})
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: "current-machine"})
 	t.Cleanup(engine.Close)
 	engine.goos = "darwin"
 	engine.homeDir = home
@@ -6143,6 +6533,7 @@ func TestProjectIdentityObservationSkipsProtectedGitdirTarget(t *testing.T) {
 // location. The link target is a real git directory with a branch and a
 // remote, so a missing vet is caught by either leaking into the observation.
 func TestProjectIdentityObservationSkipsSymlinkedGitDir(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("the probe classifier walks POSIX paths and symlinks")
 	}
@@ -6162,7 +6553,7 @@ func TestProjectIdentityObservationSkipsSymlinkedGitDir(t *testing.T) {
 	repo := filepath.Join(home, "src", "repo")
 	require.NoError(t, os.MkdirAll(repo, 0o755))
 	require.NoError(t, os.Symlink(realGit, filepath.Join(repo, ".git")))
-	engine := NewEngine(database, EngineConfig{Machine: "current-machine"})
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: "current-machine"})
 	t.Cleanup(engine.Close)
 	engine.goos = "darwin"
 	engine.homeDir = home
@@ -6191,6 +6582,7 @@ func TestProjectIdentityObservationSkipsSymlinkedGitDir(t *testing.T) {
 // commondir points into one. The gitdir itself may be read, but the common
 // directory's config must not be.
 func TestProjectIdentityObservationSkipsProtectedCommonDir(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	home := t.TempDir()
 	protectedGit := filepath.Join(home, "Documents", "main", ".git")
@@ -6210,7 +6602,7 @@ func TestProjectIdentityObservationSkipsProtectedCommonDir(t *testing.T) {
 	require.NoError(t, os.WriteFile(
 		filepath.Join(worktree, ".git"), []byte("gitdir: "+gitDir+"\n"), 0o644,
 	))
-	engine := NewEngine(database, EngineConfig{Machine: "current-machine"})
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: "current-machine"})
 	t.Cleanup(engine.Close)
 	engine.goos = "darwin"
 	engine.homeDir = home
@@ -6240,6 +6632,7 @@ func TestProjectIdentityObservationSkipsProtectedCommonDir(t *testing.T) {
 // holds real git data, so a missing vet is caught by that data leaking into
 // the observation.
 func TestProjectIdentityObservationSkipsSymlinkedMetadataFiles(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("the probe classifier walks POSIX paths and symlinks")
 	}
@@ -6252,6 +6645,7 @@ func TestProjectIdentityObservationSkipsSymlinkedMetadataFiles(t *testing.T) {
 			name: "HEAD symlink",
 			build: func(t *testing.T, home, gitDir string) {
 				t.Helper()
+
 				target := filepath.Join(home, "Documents", "head-target")
 				require.NoError(t, os.MkdirAll(filepath.Dir(target), 0o755))
 				require.NoError(t, os.WriteFile(
@@ -6271,6 +6665,7 @@ func TestProjectIdentityObservationSkipsSymlinkedMetadataFiles(t *testing.T) {
 			name: "config symlink",
 			build: func(t *testing.T, home, gitDir string) {
 				t.Helper()
+
 				target := filepath.Join(home, "Documents", "config-target")
 				require.NoError(t, os.MkdirAll(filepath.Dir(target), 0o755))
 				require.NoError(t, os.WriteFile(
@@ -6291,13 +6686,14 @@ func TestProjectIdentityObservationSkipsSymlinkedMetadataFiles(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			database := openTestDB(t)
 			home := t.TempDir()
 			repo := filepath.Join(home, "src", "repo")
 			gitDir := filepath.Join(repo, ".git")
 			require.NoError(t, os.MkdirAll(gitDir, 0o755))
 			tt.build(t, home, gitDir)
-			engine := NewEngine(database, EngineConfig{
+			engine := NewEngine(t.Context(), database, EngineConfig{
 				Machine: "current-machine",
 			})
 			t.Cleanup(engine.Close)
@@ -6328,6 +6724,7 @@ func TestProjectIdentityObservationSkipsSymlinkedMetadataFiles(t *testing.T) {
 // through a protected symlink would both touch the protected folder and
 // misclassify the worktree as linked.
 func TestProjectIdentityObservationSkipsSymlinkedCommondirFile(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("the probe classifier walks POSIX paths and symlinks")
 	}
@@ -6347,7 +6744,7 @@ func TestProjectIdentityObservationSkipsSymlinkedCommondirFile(t *testing.T) {
 		filepath.Join(worktree, ".git"),
 		[]byte("gitdir: "+gitStore+"\n"), 0o644,
 	))
-	engine := NewEngine(database, EngineConfig{Machine: "current-machine"})
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: "current-machine"})
 	t.Cleanup(engine.Close)
 	engine.goos = "darwin"
 	engine.homeDir = home
@@ -6373,9 +6770,10 @@ func TestProjectIdentityObservationSkipsSymlinkedCommondirFile(t *testing.T) {
 // scan_protected_paths restores full git identity for users who keep code in
 // Documents and accept the macOS prompt.
 func TestProjectIdentityObservationScansProtectedPathWhenOptedIn(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	home, cwd := protectedPathIdentityRepo(t)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		Machine: "current-machine", ScanProtectedPaths: true,
 	})
 	t.Cleanup(engine.Close)
@@ -6404,6 +6802,7 @@ func TestProjectIdentityObservationScansProtectedPathWhenOptedIn(t *testing.T) {
 // -path gate does not disturb the ordinary case: a cwd outside the guarded
 // locations still gets full git identity with the default configuration.
 func TestProjectIdentityObservationScansUnprotectedPath(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	home := t.TempDir()
 	root := filepath.Join(home, "src", "proj")
@@ -6413,7 +6812,7 @@ func TestProjectIdentityObservationScansUnprotectedPath(t *testing.T) {
 		[]byte("[remote \"origin\"]\n\turl = https://github.com/acme/src.git\n"),
 		0o644,
 	))
-	engine := NewEngine(database, EngineConfig{Machine: "current-machine"})
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: "current-machine"})
 	t.Cleanup(engine.Close)
 	engine.goos = "darwin"
 	engine.homeDir = home
@@ -6437,6 +6836,7 @@ func TestProjectIdentityObservationScansUnprotectedPath(t *testing.T) {
 }
 
 func TestProjectIdentityObservationDiscoversForLegacyLocalMachine(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(root, ".git"), 0o755))
@@ -6447,7 +6847,7 @@ func TestProjectIdentityObservationDiscoversForLegacyLocalMachine(t *testing.T) 
 	))
 	cwd := filepath.Join(root, "subdir")
 	require.NoError(t, os.Mkdir(cwd, 0o755))
-	engine := NewEngine(database, EngineConfig{Machine: "current-machine"})
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: "current-machine"})
 	t.Cleanup(engine.Close)
 
 	require.NoError(t, engine.writeProjectIdentityObservation(
@@ -6471,6 +6871,7 @@ func TestProjectIdentityObservationDiscoversForLegacyLocalMachine(t *testing.T) 
 }
 
 func TestProjectIdentitySafeLocalAbsolutePathHandlesWindowsDriveRootsByOS(t *testing.T) {
+	t.Parallel()
 	wantWindowsDriveLocal := runtime.GOOS == "windows"
 	assert.Equal(t, wantWindowsDriveLocal, safeLocalAbsolutePath(`C:\repo`))
 	assert.Equal(t, wantWindowsDriveLocal, safeLocalAbsolutePath("C:/repo"))
@@ -6494,7 +6895,7 @@ func TestProjectIdentityWriteBatchRejectsNonNativeWindowsDriveGitRemote(t *testi
 	cwd := root + "/subdir"
 	require.NoError(t, os.MkdirAll(cwd, 0o755))
 
-	e := NewEngine(database, EngineConfig{Machine: "windows-host"})
+	e := NewEngine(t.Context(), database, EngineConfig{Machine: "windows-host"})
 	written, _, failed, _ := e.writeBatch([]pendingWrite{{
 		sess: parser.ParsedSession{
 			ID:        "identity-windows",
@@ -6509,7 +6910,7 @@ func TestProjectIdentityWriteBatchRejectsNonNativeWindowsDriveGitRemote(t *testi
 	require.Equal(t, 0, failed)
 
 	observations, err := database.ListProjectIdentityObservations(
-		context.Background(), []string{"windows"},
+		t.Context(), []string{"windows"},
 	)
 	require.NoError(t, err)
 	require.Len(t, observations, 1)
@@ -6522,8 +6923,9 @@ func TestProjectIdentityWriteBatchRejectsNonNativeWindowsDriveGitRemote(t *testi
 }
 
 func TestProjectIdentityRemoteWriteSkipsLiveDiscovery(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
-	e := NewEngine(database, EngineConfig{
+	e := NewEngine(t.Context(), database, EngineConfig{
 		Machine:  "remote-host",
 		IDPrefix: "remote-host~",
 		PathRewriter: func(path string) string {
@@ -6544,7 +6946,7 @@ func TestProjectIdentityRemoteWriteSkipsLiveDiscovery(t *testing.T) {
 	require.Equal(t, 0, failed)
 
 	observations, err := database.ListProjectIdentityObservations(
-		context.Background(), []string{"remote-project"},
+		t.Context(), []string{"remote-project"},
 	)
 	require.NoError(t, err)
 	require.Len(t, observations, 1)
@@ -6555,6 +6957,7 @@ func TestProjectIdentityRemoteWriteSkipsLiveDiscovery(t *testing.T) {
 }
 
 func TestProjectIdentityIncrementalAppendPersistsObservation(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(root, ".git"), 0o755))
@@ -6564,9 +6967,9 @@ func TestProjectIdentityIncrementalAppendPersistsObservation(t *testing.T) {
 		0o644,
 	))
 
-	e := NewEngine(database, EngineConfig{Machine: "laptop"})
+	e := NewEngine(t.Context(), database, EngineConfig{Machine: "laptop"})
 	start := time.Date(2026, 7, 3, 10, 0, 0, 0, time.UTC)
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID:           "inc-identity",
 		Project:      "inc",
 		Machine:      "laptop",
@@ -6576,7 +6979,7 @@ func TestProjectIdentityIncrementalAppendPersistsObservation(t *testing.T) {
 		MessageCount: 1,
 	}))
 
-	err := e.writeIncremental(&incrementalUpdate{
+	err := e.writeIncremental(t.Context(), &incrementalUpdate{
 		sessionID: "inc-identity",
 		project:   "inc",
 		machine:   "laptop",
@@ -6595,7 +6998,7 @@ func TestProjectIdentityIncrementalAppendPersistsObservation(t *testing.T) {
 	require.NoError(t, err)
 
 	observations, err := database.ListProjectIdentityObservations(
-		context.Background(), []string{"inc"},
+		t.Context(), []string{"inc"},
 	)
 	require.NoError(t, err)
 	require.Len(t, observations, 1)
@@ -6604,6 +7007,7 @@ func TestProjectIdentityIncrementalAppendPersistsObservation(t *testing.T) {
 }
 
 func TestProjectIdentityIncrementalAppendUsesPersistedMappedProject(t *testing.T) {
+	t.Parallel()
 	const (
 		sessionID     = "mapped-incremental"
 		sourceProject = "source_project"
@@ -6619,13 +7023,14 @@ func TestProjectIdentityIncrementalAppendUsesPersistedMappedProject(t *testing.T
 		{name: "weak empty-key snapshot"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
+			t.Parallel()
+			ctx := t.Context()
 			path := filepath.Join(t.TempDir(), "incremental-identity.db")
-			database, err := db.Open(path)
+			database, err := db.Open(ctx, path)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, database.Close()) })
 			recordedAt := time.Date(2026, 7, 16, 10, 0, 0, 0, time.UTC)
-			require.NoError(t, database.UpsertSession(db.Session{
+			require.NoError(t, database.UpsertSession(ctx, db.Session{
 				ID: sessionID, Project: sourceProject, Machine: machine,
 				Agent: "claude", Cwd: root, MessageCount: 1,
 			}))
@@ -6646,9 +7051,9 @@ func TestProjectIdentityIncrementalAppendUsesPersistedMappedProject(t *testing.T
 			})
 			require.NoError(t, err)
 
-			e := NewEngine(database, EngineConfig{Machine: machine})
+			e := NewEngine(ctx, database, EngineConfig{Machine: machine})
 			t.Cleanup(e.Close)
-			require.NoError(t, e.writeIncremental(&incrementalUpdate{
+			require.NoError(t, e.writeIncremental(ctx, &incrementalUpdate{
 				sessionID: sessionID, project: sourceProject,
 				sourceProject: sourceProject, machine: machine, cwd: root,
 				msgs: []parser.ParsedMessage{{
@@ -6682,6 +7087,7 @@ func TestProjectIdentityIncrementalAppendUsesPersistedMappedProject(t *testing.T
 func TestProjectIdentityIncrementalStatePreservesExplicitSourceProject(
 	t *testing.T,
 ) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name          string
 		sourceProject string
@@ -6690,7 +7096,8 @@ func TestProjectIdentityIncrementalStatePreservesExplicitSourceProject(
 		{name: "explicit empty source"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
+			t.Parallel()
+			ctx := t.Context()
 			database := openTestDB(t)
 			root := t.TempDir()
 			path := filepath.Join(root, "session.jsonl")
@@ -6708,7 +7115,7 @@ func TestProjectIdentityIncrementalStatePreservesExplicitSourceProject(
 			)
 			require.NoError(t, err)
 
-			e := NewEngine(database, EngineConfig{Machine: "laptop"})
+			e := NewEngine(ctx, database, EngineConfig{Machine: "laptop"})
 			t.Cleanup(e.Close)
 			written, _, failed, _ := e.writeBatch(
 				[]pendingWrite{{
@@ -6731,14 +7138,14 @@ func TestProjectIdentityIncrementalStatePreservesExplicitSourceProject(
 			)
 			require.Equal(t, 0, failed)
 			require.Equal(t, 1, written)
-			incrementalInfo, found := database.GetSessionForIncremental(
+			incrementalInfo, found := database.GetSessionForIncremental(ctx,
 				path, string(parser.AgentClaude),
 			)
 			require.True(t, found)
 			assert.Equal(t, int64(len(initial)), incrementalInfo.FileSize)
 			assert.Equal(t, 1, incrementalInfo.MsgCount)
 			assert.Equal(t, db.CurrentDataVersion(),
-				database.GetSessionDataVersion("incremental-source"))
+				database.GetSessionDataVersion(ctx, "incremental-source"))
 
 			appended := []byte("appended-record\n")
 			f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
@@ -6750,23 +7157,24 @@ func TestProjectIdentityIncrementalStatePreservesExplicitSourceProject(
 			require.NoError(t, err)
 
 			result, ok := e.tryIncrementalJSONL(
-				context.Background(),
+				t.Context(),
 				parser.DiscoveredFile{Agent: parser.AgentClaude, Path: path},
 				appendedInfo,
 				parser.AgentClaude,
 				func(
 					_ string,
 					inc *db.IncrementalInfo,
-				) ([]parser.ParsedMessage, []parser.ClaudeSubagentLink, time.Time, int64, *string, error) {
+				) ([]parser.ParsedMessage, []parser.ClaudeSubagentLink, []parser.ParsedToolCallUpdate, []parser.ParsedMessageTokenUsageUpdate, time.Time, int64, *string, []byte, error) {
 					return []parser.ParsedMessage{{
 						Role: parser.RoleAssistant, Content: "appended",
 						Ordinal: inc.NextOrdinal,
-					}}, nil, appendedInfo.ModTime(), int64(len(appended)), nil, nil
+					}}, nil, nil, nil, appendedInfo.ModTime(), int64(len(appended)), nil, nil, nil
 				},
+				nil, "", nil, "",
 			)
 			require.True(t, ok)
 			require.NotNil(t, result.incremental)
-			require.NoError(t, e.writeIncremental(result.incremental))
+			require.NoError(t, e.writeIncremental(ctx, result.incremental))
 
 			persisted, err := database.GetSession(ctx, "incremental-source")
 			require.NoError(t, err)
@@ -6793,6 +7201,7 @@ func TestProjectIdentityIncrementalStatePreservesExplicitSourceProject(
 func TestProjectIdentityLegacyMappedSnapshotReparsesBeforeIncrementalAppend(
 	t *testing.T,
 ) {
+	t.Parallel()
 	const (
 		legacyDataVersion = 67
 		sessionID         = "legacy-mapped-snapshot"
@@ -6800,7 +7209,7 @@ func TestProjectIdentityLegacyMappedSnapshotReparsesBeforeIncrementalAppend(
 		targetProject     = "mapped-target"
 		machine           = "laptop"
 	)
-	ctx := context.Background()
+	ctx := t.Context()
 	database := openTestDB(t)
 	root := t.TempDir()
 	path := filepath.Join(root, "session.jsonl")
@@ -6817,7 +7226,7 @@ func TestProjectIdentityLegacyMappedSnapshotReparsesBeforeIncrementalAppend(
 		},
 	)
 	require.NoError(t, err)
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(ctx, db.Session{
 		ID: sessionID, Project: targetProject, Machine: machine,
 		Agent: "claude", Cwd: root, FirstMessage: strPtr("initial"),
 		MessageCount: 1, UserMessageCount: 1,
@@ -6834,7 +7243,7 @@ func TestProjectIdentityLegacyMappedSnapshotReparsesBeforeIncrementalAppend(
 	))
 	require.Greater(t, db.CurrentDataVersion(), legacyDataVersion,
 		"legacy target-labelled snapshots need a data-version upgrade")
-	require.NoError(t, database.SetSessionDataVersion(
+	require.NoError(t, database.SetSessionDataVersion(ctx,
 		sessionID, legacyDataVersion,
 	))
 
@@ -6847,21 +7256,22 @@ func TestProjectIdentityLegacyMappedSnapshotReparsesBeforeIncrementalAppend(
 	appendedInfo, err := os.Stat(path)
 	require.NoError(t, err)
 
-	e := NewEngine(database, EngineConfig{Machine: machine})
+	e := NewEngine(ctx, database, EngineConfig{Machine: machine})
 	t.Cleanup(e.Close)
 	parseCalled := false
 	_, ok := e.tryIncrementalJSONL(
-		context.Background(),
+		t.Context(),
 		parser.DiscoveredFile{Agent: parser.AgentClaude, Path: path},
 		appendedInfo,
 		parser.AgentClaude,
 		func(
 			_ string,
 			_ *db.IncrementalInfo,
-		) ([]parser.ParsedMessage, []parser.ClaudeSubagentLink, time.Time, int64, *string, error) {
+		) ([]parser.ParsedMessage, []parser.ClaudeSubagentLink, []parser.ParsedToolCallUpdate, []parser.ParsedMessageTokenUsageUpdate, time.Time, int64, *string, []byte, error) {
 			parseCalled = true
-			return nil, nil, time.Time{}, 0, nil, nil
+			return nil, nil, nil, nil, time.Time{}, 0, nil, nil, nil
 		},
+		nil, "", nil, "",
 	)
 	assert.False(t, ok,
 		"legacy snapshots must fall through to a source-aware full parse")
@@ -6891,7 +7301,7 @@ func TestProjectIdentityLegacyMappedSnapshotReparsesBeforeIncrementalAppend(
 	require.Equal(t, 0, failed)
 	require.Equal(t, 1, written)
 	assert.Equal(t, db.CurrentDataVersion(),
-		database.GetSessionDataVersion(sessionID))
+		database.GetSessionDataVersion(ctx, sessionID))
 	snapshots, err := database.ListSessionProjectIdentitySnapshots(ctx)
 	require.NoError(t, err)
 	require.Len(t, snapshots, 1)
@@ -6900,15 +7310,16 @@ func TestProjectIdentityLegacyMappedSnapshotReparsesBeforeIncrementalAppend(
 }
 
 func TestProjectIdentityIncrementalRemoteAppendSkipsLiveDiscovery(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
-	e := NewEngine(database, EngineConfig{
+	e := NewEngine(t.Context(), database, EngineConfig{
 		Machine:  "remote-host",
 		IDPrefix: "remote-host~",
 		PathRewriter: func(path string) string {
 			return "remote-host:" + path
 		},
 	})
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID:           "remote-host~inc-remote-identity",
 		Project:      "remote-inc",
 		Machine:      "remote-host",
@@ -6917,7 +7328,7 @@ func TestProjectIdentityIncrementalRemoteAppendSkipsLiveDiscovery(t *testing.T) 
 		MessageCount: 1,
 	}))
 
-	err := e.writeIncremental(&incrementalUpdate{
+	err := e.writeIncremental(t.Context(), &incrementalUpdate{
 		sessionID: "remote-host~inc-remote-identity",
 		project:   "remote-inc",
 		machine:   "remote-host",
@@ -6935,7 +7346,7 @@ func TestProjectIdentityIncrementalRemoteAppendSkipsLiveDiscovery(t *testing.T) 
 	require.NoError(t, err)
 
 	observations, err := database.ListProjectIdentityObservations(
-		context.Background(), []string{"remote-inc"},
+		t.Context(), []string{"remote-inc"},
 	)
 	require.NoError(t, err)
 	require.Len(t, observations, 1)
@@ -6950,6 +7361,7 @@ func TestProjectIdentityIncrementalRemoteAppendSkipsLiveDiscovery(t *testing.T) 
 // that enrichment must reach the stored message rows rather than being
 // dropped by the append-only write path.
 func TestWriteBatchAntigravityReplacesMessages(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	e := &Engine{db: database}
 
@@ -6994,7 +7406,7 @@ func TestWriteBatchAntigravityReplacesMessages(t *testing.T) {
 	require.Equal(t, 1, written)
 
 	msgs, err := database.GetMessages(
-		context.Background(), "antigravity:meta", 0, 10, true,
+		t.Context(), "antigravity:meta", 0, 10, true,
 	)
 	require.NoError(t, err, "GetMessages")
 	require.Len(t, msgs, 1)
@@ -7012,6 +7424,7 @@ func TestWriteBatchAntigravityReplacesMessages(t *testing.T) {
 // rows. The session must go through the replace path so a rewrite is
 // applied as a delete+insert, not an ordinal-greater-than append.
 func TestWriteBatchQwenPawReplacesMessages(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	e := &Engine{db: database}
 
@@ -7050,7 +7463,7 @@ func TestWriteBatchQwenPawReplacesMessages(t *testing.T) {
 	require.Equal(t, 1, written)
 
 	msgs, err := database.GetMessages(
-		context.Background(), "qwenpaw:default:rewrite", 0, 10, true,
+		t.Context(), "qwenpaw:default:rewrite", 0, 10, true,
 	)
 	require.NoError(t, err, "GetMessages")
 	require.Len(t, msgs, 1, "rewrite must replace, not append")
@@ -7059,6 +7472,7 @@ func TestWriteBatchQwenPawReplacesMessages(t *testing.T) {
 }
 
 func TestWriteBatchFailedReplacementKeepsSourceMissingSessionRetryable(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	e := &Engine{db: database}
 	path := filepath.Join(t.TempDir(), "session.json")
@@ -7100,7 +7514,7 @@ func TestWriteBatchFailedReplacementKeepsSourceMissingSessionRetryable(t *testin
 	raw, err := sql.Open("sqlite3", database.Path())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, raw.Close()) })
-	_, err = raw.Exec(`
+	_, err = raw.ExecContext(t.Context(), `
 		CREATE TRIGGER fail_retry_revival_message
 		BEFORE INSERT ON messages
 		WHEN NEW.session_id = 'qwenpaw:retry-revival'
@@ -7123,11 +7537,11 @@ func TestWriteBatchFailedReplacementKeepsSourceMissingSessionRetryable(t *testin
 	info := fakeSnapshotInfo{
 		fName: filepath.Base(path), fSize: int64(len("new content")), fMtime: 2,
 	}
-	assert.False(t, e.shouldSkipFileWithPrefix(
+	assert.False(t, e.shouldSkipFileWithPrefix(t.Context(),
 		"", "qwenpaw:retry-revival", info, "new-hash",
 	), "the failed replacement must remain eligible for an unchanged retry")
 
-	_, err = raw.Exec("DROP TRIGGER fail_retry_revival_message")
+	_, err = raw.ExecContext(t.Context(), "DROP TRIGGER fail_retry_revival_message")
 	require.NoError(t, err)
 	written, _, failed, _ = e.writeBatch(
 		[]pendingWrite{retry}, syncWriteDefault, false,
@@ -7154,6 +7568,7 @@ func TestWriteBatchFailedReplacementKeepsSourceMissingSessionRetryable(t *testin
 // than emitting a brand-new qwenpaw::<stem> session that orphans the
 // requested qwenpaw:<workspace>:<stem> row.
 func TestSyncSingleSession_QwenPawPreservesWorkspaceFromDB(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 
 	// File at an arbitrary path NOT under any configured QWENPAW_DIR.
@@ -7169,7 +7584,7 @@ func TestSyncSingleSession_QwenPawPreservesWorkspaceFromDB(t *testing.T) {
 	// Engine configured with QWENPAW_DIR pointing somewhere else
 	// entirely, so the configured-root loop cannot match.
 	otherDir := t.TempDir()
-	e := NewEngine(database, EngineConfig{
+	e := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentQwenPaw: {otherDir},
 		},
@@ -7180,7 +7595,7 @@ func TestSyncSingleSession_QwenPawPreservesWorkspaceFromDB(t *testing.T) {
 	// stored source of truth that FindSourceFile prefers.
 	const sessionID = "qwenpaw:my_ws:default_1"
 	fp := path
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID:       sessionID,
 		Project:  "my_ws",
 		Machine:  "local",
@@ -7190,7 +7605,7 @@ func TestSyncSingleSession_QwenPawPreservesWorkspaceFromDB(t *testing.T) {
 
 	require.NoError(t, e.SyncSingleSession(sessionID))
 
-	got, err := database.GetSession(context.Background(), sessionID)
+	got, err := database.GetSession(t.Context(), sessionID)
 	require.NoError(t, err)
 	require.NotNil(t, got, "original session must still exist")
 	assert.Equal(t, "my_ws", got.Project,
@@ -7198,7 +7613,7 @@ func TestSyncSingleSession_QwenPawPreservesWorkspaceFromDB(t *testing.T) {
 
 	// No empty-workspace orphan should have been written.
 	orphan, err := database.GetSession(
-		context.Background(), "qwenpaw::default_1",
+		t.Context(), "qwenpaw::default_1",
 	)
 	require.NoError(t, err)
 	assert.Nil(t, orphan,
@@ -7210,11 +7625,12 @@ func TestSyncSingleSession_QwenPawPreservesWorkspaceFromDB(t *testing.T) {
 // .db file's size/mtime are unchanged, so the skip check must consult
 // the sidecar set or the session never reparses.
 func TestProcessAntigravityWALOnlyUpdateNotSkipped(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	root := t.TempDir()
-	e := NewEngine(database, EngineConfig{
+	e := NewEngine(ctx, database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentAntigravity: {root},
 		},
@@ -7228,8 +7644,8 @@ func TestProcessAntigravityWALOnlyUpdateNotSkipped(t *testing.T) {
 	)
 	sqlDB, err := sql.Open("sqlite3", dbPath)
 	require.NoError(t, err)
-	_, err = sqlDB.Exec(
-		`CREATE TABLE steps (idx integer, step_type integer, ` +
+	_, err = sqlDB.ExecContext(ctx,
+		`CREATE TABLE steps (idx integer, step_type integer, `+
 			`step_payload blob, PRIMARY KEY (idx))`,
 	)
 	require.NoError(t, err)
@@ -7271,7 +7687,7 @@ func TestProcessAntigravityWALOnlyUpdateNotSkipped(t *testing.T) {
 
 	// WAL-only update: the main .db is untouched.
 	walPath := dbPath + "-wal"
-	require.NoError(t, os.WriteFile(walPath, []byte("wal bytes"), 0o644))
+	require.NoError(t, os.WriteFile(walPath, []byte(strings.Repeat("w", 4096)), 0o644))
 	info, err := os.Stat(dbPath)
 	require.NoError(t, err)
 	walTime := info.ModTime().Add(5 * time.Second)
@@ -7281,71 +7697,13 @@ func TestProcessAntigravityWALOnlyUpdateNotSkipped(t *testing.T) {
 	assert.False(t, res.skip, "WAL-only update must trigger a reparse")
 }
 
-func TestProcessVibeMetaOnlyUpdateNotSkipped(t *testing.T) {
-	database := openTestDB(t)
-	ctx := context.Background()
-
-	root := t.TempDir()
-	e := NewEngine(database, EngineConfig{
-		AgentDirs: map[parser.AgentType][]string{
-			parser.AgentVibe: {root},
-		},
-	})
-
-	sessionDir := filepath.Join(root, "session_20260616_083518_0107f266")
-	require.NoError(t, os.MkdirAll(sessionDir, 0o755))
-
-	msgPath := filepath.Join(sessionDir, "messages.jsonl")
-	require.NoError(t, os.WriteFile(
-		msgPath,
-		[]byte(`{"role":"user","content":"hi"}`+"\n"),
-		0o644,
-	))
-
-	metaPath := filepath.Join(sessionDir, "meta.json")
-	require.NoError(t, os.WriteFile(
-		metaPath,
-		[]byte(`{"session_id":"abc","title":"Original title"}`+"\n"),
-		0o644,
-	))
-
-	canonicalID := "vibe:abc"
-
-	e.SyncPaths([]string{msgPath})
-	sess, err := database.GetSession(ctx, canonicalID)
-	require.NoError(t, err)
-	require.NotNil(t, sess)
-	require.NotNil(t, sess.DisplayName)
-	assert.Equal(t, "Original title", *sess.DisplayName)
-
-	// meta.json-only update: messages.jsonl is untouched, but the title
-	// (sourced from meta.json) changes. The Vibe provider's composite
-	// fingerprint folds the sibling meta.json mtime in, so the change busts
-	// the skip cache and triggers a reparse rather than a skip.
-	info, err := os.Stat(msgPath)
-	require.NoError(t, err)
-	metaTime := info.ModTime().Add(5 * time.Second)
-	require.NoError(t, os.WriteFile(
-		metaPath,
-		[]byte(`{"session_id":"abc","title":"Renamed title"}`+"\n"),
-		0o644,
-	))
-	require.NoError(t, os.Chtimes(metaPath, metaTime, metaTime))
-
-	e.SyncPaths([]string{msgPath})
-	sess, err = database.GetSession(ctx, canonicalID)
-	require.NoError(t, err)
-	require.NotNil(t, sess)
-	require.NotNil(t, sess.DisplayName)
-	assert.Equal(t, "Renamed title", *sess.DisplayName)
-}
-
 func TestProcessAntigravityBrainOnlyUpdateNotSkipped(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	root := t.TempDir()
-	e := NewEngine(database, EngineConfig{
+	e := NewEngine(ctx, database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentAntigravity: {root},
 		},
@@ -7358,8 +7716,8 @@ func TestProcessAntigravityBrainOnlyUpdateNotSkipped(t *testing.T) {
 	dbPath := filepath.Join(convDir, id+".db")
 	sqlDB, err := sql.Open("sqlite3", dbPath)
 	require.NoError(t, err)
-	_, err = sqlDB.Exec(
-		`CREATE TABLE steps (idx integer, step_type integer, ` +
+	_, err = sqlDB.ExecContext(ctx,
+		`CREATE TABLE steps (idx integer, step_type integer, `+
 			`step_payload blob, PRIMARY KEY (idx))`,
 	)
 	require.NoError(t, err)
@@ -7423,6 +7781,7 @@ func TestProcessAntigravityBrainOnlyUpdateNotSkipped(t *testing.T) {
 }
 
 func TestShouldSkipFileWithIDPrefix(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 
 	// Store a session with prefixed ID and file metadata.
@@ -7437,11 +7796,11 @@ func TestShouldSkipFileWithIDPrefix(t *testing.T) {
 			int64(1700000000000000000),
 		),
 	}
-	require.NoError(t, database.UpsertSession(sess))
+	require.NoError(t, database.UpsertSession(t.Context(), sess))
 	// data_version is no longer persisted by UpsertSession;
 	// stamp it explicitly so the skip check sees a current
 	// row.
-	require.NoError(t, database.SetSessionDataVersion(
+	require.NoError(t, database.SetSessionDataVersion(t.Context(),
 		sess.ID, db.CurrentDataVersion(),
 	))
 
@@ -7450,7 +7809,7 @@ func TestShouldSkipFileWithIDPrefix(t *testing.T) {
 		db:       database,
 		idPrefix: "host~",
 	}
-	got := e.shouldSkipFile(
+	got := e.shouldSkipFile(t.Context(),
 		"abc-123",
 		fakeFileInfo{size: 1024, mtime: 1700000000000000000},
 	)
@@ -7458,7 +7817,7 @@ func TestShouldSkipFileWithIDPrefix(t *testing.T) {
 
 	// Engine WITHOUT IDPrefix should NOT find it.
 	e2 := &Engine{db: database}
-	got2 := e2.shouldSkipFile(
+	got2 := e2.shouldSkipFile(t.Context(),
 		"abc-123",
 		fakeFileInfo{size: 1024, mtime: 1700000000000000000},
 	)
@@ -7466,6 +7825,7 @@ func TestShouldSkipFileWithIDPrefix(t *testing.T) {
 }
 
 func TestShouldSkipCodexReparsesStaleProject(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	path := filepath.Join(t.TempDir(), "rollout-2026-06-21T18-59-38-abc.jsonl")
 	require.NoError(t, os.WriteFile(path, []byte("{}\n"), 0o600))
@@ -7481,8 +7841,8 @@ func TestShouldSkipCodexReparsesStaleProject(t *testing.T) {
 		FileSize:  int64Ptr(info.Size()),
 		FileMtime: int64Ptr(info.ModTime().UnixNano()),
 	}
-	require.NoError(t, database.UpsertSession(sess))
-	require.NoError(t, database.SetSessionDataVersion(
+	require.NoError(t, database.UpsertSession(t.Context(), sess))
+	require.NoError(t, database.SetSessionDataVersion(t.Context(),
 		sess.ID, db.CurrentDataVersion(),
 	))
 
@@ -7494,7 +7854,7 @@ func TestShouldSkipCodexReparsesStaleProject(t *testing.T) {
 		},
 	}
 
-	assert.False(t, e.shouldSkipCodexFingerprint(
+	assert.False(t, e.shouldSkipCodexFingerprint(t.Context(),
 		parser.AgentCodex, path, parser.SourceFingerprint{
 			Size:    info.Size(),
 			MTimeNS: info.ModTime().UnixNano(),
@@ -7503,6 +7863,7 @@ func TestShouldSkipCodexReparsesStaleProject(t *testing.T) {
 }
 
 func TestProcessFileSkipCacheReparsesStaleCodexProject(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	path := filepath.Join(root, "rollout-2026-06-21T18-59-38-abc.jsonl")
@@ -7528,32 +7889,34 @@ func TestProcessFileSkipCacheReparsesStaleCodexProject(t *testing.T) {
 		FileSize:  int64Ptr(info.Size()),
 		FileMtime: int64Ptr(info.ModTime().UnixNano()),
 	}
-	require.NoError(t, database.UpsertSession(sess))
-	require.NoError(t, database.SetSessionDataVersion(
+	require.NoError(t, database.UpsertSession(t.Context(), sess))
+	require.NoError(t, database.SetSessionDataVersion(t.Context(),
 		sess.ID, db.CurrentDataVersion(),
 	))
 
-	e := &Engine{
+	e := withTestSources(&Engine{
 		db:        database,
 		idPrefix:  "host~",
 		skipCache: map[string]int64{path: info.ModTime().UnixNano()},
-		agentDirs: map[parser.AgentType][]string{
-			parser.AgentCodex: {root},
-		},
-		providerFactories: providerFactoryMap(parser.ProviderFactories()),
 		providerMigrationModes: map[parser.AgentType]parser.ProviderMigrationMode{
 			parser.AgentCodex: parser.ProviderMigrationProviderAuthoritative,
 		},
 		pathRewriter: func(path string) string {
 			return "host:" + path
 		},
-	}
+	}, &engineSources{
+		agentDirs: map[parser.AgentType][]string{
+			parser.AgentCodex: {root},
+		},
+		providerFactories: providerFactoryMap(parser.ProviderFactories()),
+	})
 
-	res := e.processFile(context.Background(), parser.DiscoveredFile{
+	res := e.processFile(t.Context(), parser.DiscoveredFile{
 		Agent:   parser.AgentCodex,
 		Path:    path,
 		Machine: "host",
 	})
+	t.Cleanup(res.releaseStaged)
 	require.NoError(t, res.err)
 	require.False(t, res.skip,
 		"remote skip cache must not hide stale generated roborev CI projects")
@@ -7562,6 +7925,7 @@ func TestProcessFileSkipCacheReparsesStaleCodexProject(t *testing.T) {
 }
 
 func TestProcessFileSkipCacheReparsesStaleCodexDataVersion(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	path := filepath.Join(root, "rollout-2026-06-21T18-59-38-abc.jsonl")
@@ -7587,31 +7951,34 @@ func TestProcessFileSkipCacheReparsesStaleCodexDataVersion(t *testing.T) {
 		FileSize:  int64Ptr(info.Size()),
 		FileMtime: int64Ptr(info.ModTime().UnixNano()),
 	}
-	require.NoError(t, database.UpsertSession(sess))
-	require.NoError(t, database.SetSessionDataVersion(
+	require.NoError(t, database.UpsertSession(t.Context(), sess))
+	require.NoError(t, database.SetSessionDataVersion(t.Context(),
 		sess.ID, db.CurrentDataVersion()-1,
 	))
 
-	e := &Engine{
+	e := withTestSources(&Engine{
 		db:        database,
 		idPrefix:  "host~",
 		skipCache: map[string]int64{path: info.ModTime().UnixNano()},
-		agentDirs: map[parser.AgentType][]string{
-			parser.AgentCodex: {root},
-		},
-		providerFactories: providerFactoryMap(parser.ProviderFactories()),
 		providerMigrationModes: map[parser.AgentType]parser.ProviderMigrationMode{
 			parser.AgentCodex: parser.ProviderMigrationProviderAuthoritative,
 		},
 		pathRewriter: func(path string) string {
 			return "host:" + path
 		},
-	}
+	}, &engineSources{
+		agentDirs: map[parser.AgentType][]string{
+			parser.AgentCodex: {root},
+		},
+		providerFactories: providerFactoryMap(parser.ProviderFactories()),
+	})
 
-	res := e.processFile(context.Background(), parser.DiscoveredFile{
+	res := e.processFile(t.Context(), parser.DiscoveredFile{
 		Agent: parser.AgentCodex,
 		Path:  path,
 	})
+	defer res.releaseStaged()
+	defer res.retentionLease.Release()
 	require.NoError(t, res.err)
 	require.False(t, res.skip,
 		"skip cache must not hide stale parser data versions")
@@ -7619,6 +7986,7 @@ func TestProcessFileSkipCacheReparsesStaleCodexDataVersion(t *testing.T) {
 }
 
 func TestSyncPathsCodexCachedFingerprintStillRefreshesChangedTitle(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	codexDir := filepath.Join(root, "sessions")
@@ -7648,16 +8016,16 @@ func TestSyncPathsCodexCachedFingerprintStillRefreshesChangedTitle(t *testing.T)
 	require.NoError(t, os.Chtimes(path, transcriptTime, transcriptTime))
 	require.NoError(t, os.Chtimes(indexPath, indexTime, indexTime))
 
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentCodex: {codexDir},
 		},
 		Machine: "local",
 	})
-	engine.SyncAll(context.Background(), nil)
+	engine.SyncAll(t.Context(), nil)
 
 	before, err := database.GetSessionFull(
-		context.Background(), "codex:"+uuid,
+		t.Context(), "codex:"+uuid,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, before)
@@ -7680,14 +8048,14 @@ func TestSyncPathsCodexCachedFingerprintStillRefreshesChangedTitle(t *testing.T)
 	engine.SyncPaths([]string{path})
 
 	after, err := database.GetSessionFull(
-		context.Background(), "codex:"+uuid,
+		t.Context(), "codex:"+uuid,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, after)
 	require.NotNil(t, after.SessionName)
 	assert.Equal(t, "Renamed title", *after.SessionName)
 	assert.False(t, after.LastWriteIncremental)
-	msgs, err := database.GetAllMessages(context.Background(), "codex:"+uuid)
+	msgs, err := database.GetAllMessages(t.Context(), "codex:"+uuid)
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
 	assert.Equal(t, "preserve this message", msgs[0].Content)
@@ -7697,20 +8065,21 @@ func cacheCodexProviderFingerprint(
 	t *testing.T, engine *Engine, path string,
 ) (string, int64) {
 	t.Helper()
-	factory, ok := engine.providerFactories[parser.AgentCodex]
+
+	factory, ok := engine.sources().providerFactories[parser.AgentCodex]
 	require.True(t, ok)
 	provider := factory.NewProvider(parser.ProviderConfig{
-		Roots:        engine.agentDirs[parser.AgentCodex],
+		Roots:        engine.sources().agentDirs[parser.AgentCodex],
 		Machine:      engine.machine,
 		PathRewriter: engine.pathRewriter,
 	})
 	file := parser.DiscoveredFile{Agent: parser.AgentCodex, Path: path}
 	source, found, err := engine.providerSourceForDiscoveredFile(
-		context.Background(), provider, file,
+		t.Context(), provider, file,
 	)
 	require.NoError(t, err)
 	require.True(t, found)
-	fingerprint, err := provider.Fingerprint(context.Background(), source)
+	fingerprint, err := provider.Fingerprint(t.Context(), source)
 	require.NoError(t, err)
 	key := providerProcessCacheKey(
 		file,
@@ -7723,6 +8092,7 @@ func cacheCodexProviderFingerprint(
 }
 
 func TestSyncPathsCodexCachedFailureWithoutStoredSessionStaysSkipped(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	codexDir := filepath.Join(root, "sessions")
@@ -7742,7 +8112,7 @@ func TestSyncPathsCodexCachedFailureWithoutStoredSessionStaysSkipped(t *testing.
 			"user", "this source must stay suppressed", "2024-01-01T10:00:01Z",
 		),
 	)), 0o600))
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentCodex: {codexDir},
 		},
@@ -7753,7 +8123,7 @@ func TestSyncPathsCodexCachedFailureWithoutStoredSessionStaysSkipped(t *testing.
 
 	engine.SyncPaths([]string{path})
 
-	sess, err := database.GetSessionFull(context.Background(), "codex:"+uuid)
+	sess, err := database.GetSessionFull(t.Context(), "codex:"+uuid)
 	require.NoError(t, err)
 	assert.Nil(t, sess,
 		"a cached failure without stored state must not be reparsed")
@@ -7762,6 +8132,7 @@ func TestSyncPathsCodexCachedFailureWithoutStoredSessionStaysSkipped(t *testing.
 }
 
 func TestSyncPathsCodexCachedTitleRefreshUsesRewrittenDBPath(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	codexDir := filepath.Join(root, "sessions")
@@ -7791,7 +8162,7 @@ func TestSyncPathsCodexCachedTitleRefreshUsesRewrittenDBPath(t *testing.T) {
 	require.NoError(t, os.Chtimes(path, transcriptTime, transcriptTime))
 	require.NoError(t, os.Chtimes(indexPath, indexTime, indexTime))
 
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentCodex: {codexDir},
 		},
@@ -7804,10 +8175,10 @@ func TestSyncPathsCodexCachedTitleRefreshUsesRewrittenDBPath(t *testing.T) {
 			return "remote:" + candidate
 		},
 	})
-	engine.SyncAll(context.Background(), nil)
+	engine.SyncAll(t.Context(), nil)
 
 	const sessionID = "remote~codex:" + uuid
-	before, err := database.GetSessionFull(context.Background(), sessionID)
+	before, err := database.GetSessionFull(t.Context(), sessionID)
 	require.NoError(t, err)
 	require.NotNil(t, before)
 	require.NotNil(t, before.FilePath)
@@ -7830,7 +8201,7 @@ func TestSyncPathsCodexCachedTitleRefreshUsesRewrittenDBPath(t *testing.T) {
 
 	engine.SyncPaths([]string{path})
 
-	after, err := database.GetSessionFull(context.Background(), sessionID)
+	after, err := database.GetSessionFull(t.Context(), sessionID)
 	require.NoError(t, err)
 	require.NotNil(t, after)
 	require.NotNil(t, after.SessionName)
@@ -7838,13 +8209,14 @@ func TestSyncPathsCodexCachedTitleRefreshUsesRewrittenDBPath(t *testing.T) {
 	assert.Equal(t, "Renamed title", *after.SessionName)
 	assert.Equal(t, logicalPath, *after.FilePath)
 	assert.False(t, after.LastWriteIncremental)
-	msgs, err := database.GetAllMessages(context.Background(), sessionID)
+	msgs, err := database.GetAllMessages(t.Context(), sessionID)
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
 	assert.Equal(t, "preserve rewritten session", msgs[0].Content)
 }
 
 func TestProcessFileCodexDBFreshSkipIsNotCached(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	path := filepath.Join(root, "rollout-2026-06-21T18-59-38-abc.jsonl")
@@ -7873,39 +8245,48 @@ func TestProcessFileCodexDBFreshSkipIsNotCached(t *testing.T) {
 		FileMtime: int64Ptr(info.ModTime().UnixNano()),
 		FileHash:  &fileHash,
 	}
-	require.NoError(t, database.UpsertSession(sess))
-	require.NoError(t, database.SetSessionDataVersion(
+	require.NoError(t, database.UpsertSession(t.Context(), sess))
+	require.NoError(t, database.SetSessionDataVersion(t.Context(),
 		sess.ID, db.CurrentDataVersion(),
 	))
 
-	e := &Engine{
+	e := withTestSources(&Engine{
 		db:        database,
 		idPrefix:  "host~",
 		skipCache: map[string]int64{},
-		agentDirs: map[parser.AgentType][]string{
-			parser.AgentCodex: {root},
-		},
-		providerFactories: providerFactoryMap(parser.ProviderFactories()),
 		providerMigrationModes: map[parser.AgentType]parser.ProviderMigrationMode{
 			parser.AgentCodex: parser.ProviderMigrationProviderAuthoritative,
 		},
 		pathRewriter: func(path string) string {
 			return "host:" + path
 		},
-	}
-
-	res := e.processFile(context.Background(), parser.DiscoveredFile{
-		Agent:   parser.AgentCodex,
-		Path:    path,
-		Machine: "host",
+	}, &engineSources{
+		agentDirs: map[parser.AgentType][]string{
+			parser.AgentCodex: {root},
+		},
+		providerFactories: providerFactoryMap(parser.ProviderFactories()),
 	})
-	require.NoError(t, res.err)
-	require.True(t, res.skip)
-	assert.True(t, res.noCacheSkip)
-	assert.Empty(t, e.SnapshotSkipCache())
+
+	// Missing optimization state must not force an unchanged remote source
+	// through a full parse. Preserve the database freshness skip without
+	// caching it, since remote sources must be content-verified again.
+	stats := e.SyncAll(t.Context(), nil)
+	require.Zero(t, stats.Failed)
+	require.Zero(t, stats.Synced)
+	_, cpOK, cpErr := database.GetParserCheckpoint(t.Context(), "host~codex:abc")
+	require.NoError(t, cpErr)
+	require.False(t, cpOK, "an unchanged source must not rebuild its checkpoint")
+
+	stats = e.SyncAll(t.Context(), nil)
+	require.Zero(t, stats.Failed)
+	require.Zero(t, stats.Synced,
+		"the second sync must skip the fresh session")
+	assert.Empty(t, e.SnapshotSkipCache(),
+		"the fresh skip must not be cached")
 }
 
 func TestClassifyCodexIndexPathSkipsMissingTranscript(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	codexDir := filepath.Join(root, "sessions")
@@ -7917,7 +8298,7 @@ func TestClassifyCodexIndexPathSkipsMissingTranscript(t *testing.T) {
 		"2026", "06", "11",
 		"rollout-2026-06-11T12-44-06-"+uuid+".jsonl",
 	)
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID:          "codex:" + uuid,
 		Project:     "agentsview",
 		Machine:     "local",
@@ -7929,19 +8310,20 @@ func TestClassifyCodexIndexPathSkipsMissingTranscript(t *testing.T) {
 		`{"id":"`+uuid+`","thread_name":"New title",`+
 			`"updated_at":"2026-06-11T17:34:20Z"}`+"\n",
 	), 0o644))
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentCodex: {codexDir},
 		},
 		Machine: "local",
 	})
 
-	files := engine.classifyCodexIndexPath(indexPath)
+	files := engine.classifyCodexIndexPath(t.Context(), indexPath)
 
 	assert.Empty(t, files)
 }
 
 func TestProcessCodexAppendedStaleProjectDoesFullReparse(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	path := filepath.Join(root, "rollout-2026-06-21T18-59-38-abc.jsonl")
@@ -7971,11 +8353,11 @@ func TestProcessCodexAppendedStaleProjectDoesFullReparse(t *testing.T) {
 		FileMtime:        int64Ptr(info.ModTime().UnixNano()),
 		NextOrdinal:      1,
 	}
-	require.NoError(t, database.UpsertSession(sess))
-	require.NoError(t, database.SetSessionDataVersion(
+	require.NoError(t, database.UpsertSession(t.Context(), sess))
+	require.NoError(t, database.SetSessionDataVersion(t.Context(),
 		sess.ID, db.CurrentDataVersion(),
 	))
-	require.NoError(t, database.InsertMessages([]db.Message{
+	require.NoError(t, database.InsertMessages(t.Context(), []db.Message{
 		{
 			SessionID: "host~codex:abc",
 			Ordinal:   0,
@@ -7992,25 +8374,27 @@ func TestProcessCodexAppendedStaleProjectDoesFullReparse(t *testing.T) {
 	require.NoError(t, err, "append codex fixture")
 	require.NoError(t, f.Close(), "close codex fixture")
 
-	e := &Engine{
+	e := withTestSources(&Engine{
 		db:       database,
 		idPrefix: "host~",
-		agentDirs: map[parser.AgentType][]string{
-			parser.AgentCodex: {root},
-		},
-		providerFactories: providerFactoryMap(parser.ProviderFactories()),
 		providerMigrationModes: map[parser.AgentType]parser.ProviderMigrationMode{
 			parser.AgentCodex: parser.ProviderMigrationProviderAuthoritative,
 		},
 		pathRewriter: func(path string) string {
 			return "host:" + path
 		},
-	}
+	}, &engineSources{
+		agentDirs: map[parser.AgentType][]string{
+			parser.AgentCodex: {root},
+		},
+		providerFactories: providerFactoryMap(parser.ProviderFactories()),
+	})
 
-	res := e.processFile(context.Background(), parser.DiscoveredFile{
+	res := e.processFile(t.Context(), parser.DiscoveredFile{
 		Agent: parser.AgentCodex,
 		Path:  path,
 	})
+	t.Cleanup(res.releaseStaged)
 	require.NoError(t, res.err)
 	require.Nil(t, res.incremental,
 		"stale project metadata must force full parse even when file appended")
@@ -8019,6 +8403,7 @@ func TestProcessCodexAppendedStaleProjectDoesFullReparse(t *testing.T) {
 }
 
 func TestProcessCodexAppendedStaleProjectCarriesForceReplace(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	path := filepath.Join(root, "rollout-2026-06-21T18-59-38-abc.jsonl")
@@ -8054,11 +8439,11 @@ func TestProcessCodexAppendedStaleProjectCarriesForceReplace(t *testing.T) {
 		FileMtime:        int64Ptr(info.ModTime().UnixNano()),
 		NextOrdinal:      2,
 	}
-	require.NoError(t, database.UpsertSession(sess))
-	require.NoError(t, database.SetSessionDataVersion(
+	require.NoError(t, database.UpsertSession(t.Context(), sess))
+	require.NoError(t, database.SetSessionDataVersion(t.Context(),
 		sess.ID, db.CurrentDataVersion(),
 	))
-	require.NoError(t, database.InsertMessages([]db.Message{
+	require.NoError(t, database.InsertMessages(t.Context(), []db.Message{
 		{
 			SessionID: "host~codex:abc",
 			Ordinal:   0,
@@ -8087,25 +8472,27 @@ func TestProcessCodexAppendedStaleProjectCarriesForceReplace(t *testing.T) {
 	require.NoError(t, err, "append codex fixture")
 	require.NoError(t, f.Close(), "close codex fixture")
 
-	e := &Engine{
+	e := withTestSources(&Engine{
 		db:       database,
 		idPrefix: "host~",
-		agentDirs: map[parser.AgentType][]string{
-			parser.AgentCodex: {root},
-		},
-		providerFactories: providerFactoryMap(parser.ProviderFactories()),
 		providerMigrationModes: map[parser.AgentType]parser.ProviderMigrationMode{
 			parser.AgentCodex: parser.ProviderMigrationProviderAuthoritative,
 		},
 		pathRewriter: func(path string) string {
 			return "host:" + path
 		},
-	}
+	}, &engineSources{
+		agentDirs: map[parser.AgentType][]string{
+			parser.AgentCodex: {root},
+		},
+		providerFactories: providerFactoryMap(parser.ProviderFactories()),
+	})
 
-	res := e.processFile(context.Background(), parser.DiscoveredFile{
+	res := e.processFile(t.Context(), parser.DiscoveredFile{
 		Agent: parser.AgentCodex,
 		Path:  path,
 	})
+	t.Cleanup(res.releaseStaged)
 	require.NoError(t, res.err)
 	require.Nil(t, res.incremental,
 		"stale project metadata must force full parse even when file appended")
@@ -8121,6 +8508,7 @@ type incrementalRequestRecorder struct {
 }
 
 func TestStampProviderFileIdentityPreservesProviderSnapshotIdentity(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	path := filepath.Join(root, "session.jsonl")
 	require.NoError(t, os.WriteFile(path, []byte("old snapshot\n"), 0o600))
@@ -8150,7 +8538,8 @@ func TestStampProviderFileIdentityPreservesProviderSnapshotIdentity(t *testing.T
 		Def: parser.AgentDef{Type: parser.AgentCodex},
 		Caps: parser.Capabilities{Source: parser.SourceCapabilities{
 			IncrementalAppend: parser.CapabilitySupported,
-		}}}
+		}},
+	}
 	results := []parser.ParseResult{
 		{Session: parser.ParsedSession{File: parser.FileInfo{
 			Path: path, Inode: authoritativeInode, Device: authoritativeDevice,
@@ -8171,6 +8560,7 @@ func TestStampProviderFileIdentityPreservesProviderSnapshotIdentity(t *testing.T
 }
 
 func TestProviderProcessCacheKeyCodexIncludesContentHash(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "session.jsonl")
 	file := parser.DiscoveredFile{Path: path, Agent: parser.AgentCodex}
 	source := parser.SourceRef{
@@ -8189,12 +8579,8 @@ func TestProviderProcessCacheKeyCodexIncludesContentHash(t *testing.T) {
 		FingerprintHashInCacheKey: true,
 	})
 
-	assert.Equal(t,
-		path+"?agent=codex?source_hash=first-content-hash", first,
-	)
-	assert.Equal(t,
-		path+"?agent=codex?source_hash=second-content-hash", second,
-	)
+	assert.Equal(t, path+"?agent=codex?source_hash=first-content-hash", first)
+	assert.Equal(t, path+"?agent=codex?source_hash=second-content-hash", second)
 	assert.NotEqual(t, first, second,
 		"same-stat content rewrites must not reuse a rowless skip entry")
 
@@ -8209,6 +8595,7 @@ func TestProviderProcessCacheKeyCodexIncludesContentHash(t *testing.T) {
 }
 
 func TestProviderProcessCacheKeyOmnigentContainerIncludesDataVersion(t *testing.T) {
+	t.Parallel()
 	container := filepath.Join(t.TempDir(), "chat.db")
 	fingerprint := parser.SourceFingerprint{
 		Key: container, Hash: "container-content-hash",
@@ -8238,7 +8625,7 @@ func TestProviderProcessCacheKeyOmnigentContainerIncludesDataVersion(t *testing.
 
 	legacy := container + "?agent=omnigent?source_hash=container-content-hash"
 	assert.Equal(t,
-		legacy+"&data_version="+strconv.Itoa(db.CurrentDataVersion()),
+		legacy+"&data_version="+strconv.Itoa(db.AgentDataVersion(parser.AgentOmnigent)),
 		containerKey,
 		"whole-container cache identity must include the parser data version",
 	)
@@ -8266,6 +8653,7 @@ func (p *incrementalRequestRecorder) ParseIncremental(
 }
 
 func TestTryProviderIncrementalAppendPassesPersistedSessionID(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	path := filepath.Join(
@@ -8276,7 +8664,7 @@ func TestTryProviderIncrementalAppendPassesPersistedSessionID(t *testing.T) {
 	require.NoError(t, err)
 
 	const persistedID = "remote~codex:abc"
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID:               persistedID,
 		Project:          "project",
 		Machine:          "remote",
@@ -8289,10 +8677,10 @@ func TestTryProviderIncrementalAppendPassesPersistedSessionID(t *testing.T) {
 		FileMtime:        int64Ptr(info.ModTime().UnixNano()),
 		NextOrdinal:      1,
 	}))
-	require.NoError(t, database.SetSessionDataVersion(
+	require.NoError(t, database.SetSessionDataVersion(t.Context(),
 		persistedID, db.CurrentDataVersion(),
 	))
-	require.NoError(t, database.InsertMessages([]db.Message{{
+	require.NoError(t, database.InsertMessages(t.Context(), []db.Message{{
 		SessionID: persistedID,
 		Ordinal:   0,
 		Role:      "user",
@@ -8306,7 +8694,8 @@ func TestTryProviderIncrementalAppendPassesPersistedSessionID(t *testing.T) {
 		},
 		Caps: parser.Capabilities{Source: parser.SourceCapabilities{
 			IncrementalAppend: parser.CapabilitySupported,
-		}}}
+		}},
+	}
 	e := &Engine{
 		db:       database,
 		idPrefix: "remote~",
@@ -8317,7 +8706,7 @@ func TestTryProviderIncrementalAppendPassesPersistedSessionID(t *testing.T) {
 		FingerprintKey: path,
 	}
 	result, applied := e.tryProviderIncrementalAppend(
-		context.Background(),
+		t.Context(),
 		provider,
 		source,
 		parser.DiscoveredFile{Agent: parser.AgentCodex, Path: path},
@@ -8326,6 +8715,7 @@ func TestTryProviderIncrementalAppendPassesPersistedSessionID(t *testing.T) {
 			Size:    info.Size(),
 			MTimeNS: info.ModTime().UnixNano(),
 		},
+		nil, "", nil, nil,
 	)
 
 	require.True(t, applied)
@@ -8336,8 +8726,9 @@ func TestTryProviderIncrementalAppendPassesPersistedSessionID(t *testing.T) {
 }
 
 func TestCollectAndBatchPrefixesParserExcludedIDs(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	raw := db.Session{
 		ID:      "probe",
@@ -8351,8 +8742,8 @@ func TestCollectAndBatchPrefixesParserExcludedIDs(t *testing.T) {
 		Machine: "host",
 		Agent:   "claude",
 	}
-	require.NoError(t, database.UpsertSession(raw))
-	require.NoError(t, database.UpsertSession(prefixed))
+	require.NoError(t, database.UpsertSession(ctx, raw))
+	require.NoError(t, database.UpsertSession(ctx, prefixed))
 
 	results := make(chan syncJob, 1)
 	results <- syncJob{
@@ -8376,16 +8767,17 @@ func TestCollectAndBatchPrefixesParserExcludedIDs(t *testing.T) {
 }
 
 func TestCollectAndBatchClearsDanglingParentAfterParserExclusion(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	parentID := "excluded-spawner"
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID: parentID, Project: "project", Machine: "local", Agent: "claude",
 	}))
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID: "child", Project: "project", Machine: "local", Agent: "claude",
 		ParentSessionID: &parentID, RelationshipType: "subagent",
 	}))
-	require.NoError(t, database.InsertMessages([]db.Message{{
+	require.NoError(t, database.InsertMessages(t.Context(), []db.Message{{
 		SessionID: parentID, Ordinal: 0, Role: "assistant",
 		Content: "spawn child", HasToolUse: true,
 		ToolCalls: []db.ToolCall{{
@@ -8417,8 +8809,9 @@ func TestCollectAndBatchClearsDanglingParentAfterParserExclusion(t *testing.T) {
 }
 
 func TestCollectAndBatchCompletesPostWriteLinksAfterCancellation(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
-	engine := NewEngine(database, EngineConfig{Machine: "local"})
+	engine := NewEngine(t.Context(), database, EngineConfig{Machine: "local"})
 	t.Cleanup(engine.Close)
 
 	for _, session := range []db.Session{
@@ -8426,23 +8819,27 @@ func TestCollectAndBatchCompletesPostWriteLinksAfterCancellation(t *testing.T) {
 		{ID: "repair-parent", Project: "project", Machine: "local", Agent: "zencoder"},
 		{ID: "repair-child", Project: "project", Machine: "local", Agent: "zencoder"},
 	} {
-		require.NoError(t, database.UpsertSession(session))
+		require.NoError(t, database.UpsertSession(t.Context(), session))
 	}
-	require.NoError(t, database.InsertMessages([]db.Message{
-		{SessionID: "link-parent", Ordinal: 0, Role: "assistant",
+	require.NoError(t, database.InsertMessages(t.Context(), []db.Message{
+		{
+			SessionID: "link-parent", Ordinal: 0, Role: "assistant",
 			Content: "spawn link child", HasToolUse: true,
 			ToolCalls: []db.ToolCall{{
 				ToolUseID: "link-call", ToolName: "Task", Category: "Task",
 				SubagentSessionID: "link-child",
-			}}},
-		{SessionID: "repair-parent", Ordinal: 0, Role: "assistant",
+			}},
+		},
+		{
+			SessionID: "repair-parent", Ordinal: 0, Role: "assistant",
 			Content: "spawn repair child", HasToolUse: true,
 			ToolCalls: []db.ToolCall{{
 				ToolUseID: "repair-call", ToolName: "Task", Category: "Task",
 				SubagentSessionID: "repair-child",
-			}}},
+			}},
+		},
 	}))
-	require.NoError(t, database.QueueSubagentParentRepairs([]string{"repair-child"}))
+	require.NoError(t, database.QueueSubagentParentRepairs(t.Context(), []string{"repair-child"}))
 
 	sourcePath := filepath.Join(t.TempDir(), "link-child.jsonl")
 	results := make(chan syncJob, 1)
@@ -8477,13 +8874,14 @@ func TestCollectAndBatchCompletesPostWriteLinksAfterCancellation(t *testing.T) {
 	require.NotNil(t, repaired.ParentSessionID)
 	assert.Equal(t, "repair-parent", *repaired.ParentSessionID)
 	var queued int
-	require.NoError(t, database.Reader().QueryRow(
+	require.NoError(t, database.Reader().QueryRow(t.Context(),
 		"SELECT count(*) FROM subagent_parent_repair_queue",
 	).Scan(&queued))
 	assert.Zero(t, queued)
 }
 
 func TestShouldSkipByPathWithRewriter(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 
 	// Store a session with rewritten file path.
@@ -8498,8 +8896,8 @@ func TestShouldSkipByPathWithRewriter(t *testing.T) {
 			int64(1700000000000000000),
 		),
 	}
-	require.NoError(t, database.UpsertSession(sess))
-	require.NoError(t, database.SetSessionDataVersion(
+	require.NoError(t, database.UpsertSession(t.Context(), sess))
+	require.NoError(t, database.SetSessionDataVersion(t.Context(),
 		sess.ID, db.CurrentDataVersion(),
 	))
 
@@ -8512,7 +8910,7 @@ func TestShouldSkipByPathWithRewriter(t *testing.T) {
 		db:           database,
 		pathRewriter: rewriter,
 	}
-	got := e.shouldSkipByPath(
+	got := e.shouldSkipByPath(t.Context(),
 		"/remote/codex/abc.jsonl",
 		fakeFileInfo{size: 2048, mtime: 1700000000000000000},
 	)
@@ -8520,7 +8918,7 @@ func TestShouldSkipByPathWithRewriter(t *testing.T) {
 
 	// Without rewriter, lookup misses.
 	e2 := &Engine{db: database}
-	got2 := e2.shouldSkipByPath(
+	got2 := e2.shouldSkipByPath(t.Context(),
 		"/remote/codex/abc.jsonl",
 		fakeFileInfo{size: 2048, mtime: 1700000000000000000},
 	)
@@ -8550,19 +8948,20 @@ func newAiderProviderTestEngine(
 	forceParse bool,
 ) *Engine {
 	root := filepath.Dir(filepath.Dir(path))
-	return &Engine{
+	return withTestSources(&Engine{
 		db:         database,
 		machine:    "local",
 		forceParse: forceParse,
 		skipCache:  make(map[string]int64),
+		providerMigrationModes: map[parser.AgentType]parser.ProviderMigrationMode{
+			parser.AgentAider: parser.ProviderMigrationProviderAuthoritative,
+		},
+	}, &engineSources{
 		agentDirs: map[parser.AgentType][]string{
 			parser.AgentAider: {root},
 		},
 		providerFactories: providerFactoryMap(parser.ProviderFactories()),
-		providerMigrationModes: map[parser.AgentType]parser.ProviderMigrationMode{
-			parser.AgentAider: parser.ProviderMigrationProviderAuthoritative,
-		},
-	}
+	})
 }
 
 func persistAiderProviderResults(
@@ -8587,8 +8986,8 @@ func persistAiderProviderResults(
 		if mutate != nil {
 			mutate(i, &row, &dataVersion)
 		}
-		require.NoError(t, database.UpsertSession(row))
-		require.NoError(t, database.SetSessionDataVersion(row.ID, dataVersion))
+		require.NoError(t, database.UpsertSession(t.Context(), row))
+		require.NoError(t, database.SetSessionDataVersion(t.Context(), row.ID, dataVersion))
 	}
 }
 
@@ -8599,12 +8998,13 @@ func persistAiderProviderResults(
 // (the per-run skip that the legacy aiderFileUnchanged provided, now handled by
 // dropUnchangedSharedSQLiteResults), while a forced parse re-emits them all.
 func TestProcessFileAiderProviderFanOut(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	path := writeAiderHistory(t)
 	file := parser.DiscoveredFile{Agent: parser.AgentAider, Path: path}
 
 	res := newAiderProviderTestEngine(database, path, false).
-		processFile(context.Background(), file)
+		processFile(t.Context(), file)
 	require.NoError(t, res.err)
 	require.True(t, res.forceReplace,
 		"aider fan-out must force-replace stored runs")
@@ -8621,25 +9021,26 @@ func TestProcessFileAiderProviderFanOut(t *testing.T) {
 	persistAiderProviderResults(t, database, res.results, nil)
 
 	again := newAiderProviderTestEngine(database, path, false).
-		processFile(context.Background(), file)
+		processFile(t.Context(), file)
 	require.NoError(t, again.err)
 	assert.Empty(t, again.results,
 		"an unchanged aider history must drop every already-current run")
 
 	forced := newAiderProviderTestEngine(database, path, true).
-		processFile(context.Background(), file)
+		processFile(t.Context(), file)
 	require.NoError(t, forced.err)
 	assert.Len(t, forced.results, 2,
 		"a forced parse must re-emit every content-bearing run")
 }
 
 func TestProcessFileAiderProviderSameMtimeContentChangeIgnoresSkipCache(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	path := writeAiderHistory(t)
 	file := parser.DiscoveredFile{Agent: parser.AgentAider, Path: path}
 
 	initial := newAiderProviderTestEngine(database, path, false).
-		processFile(context.Background(), file)
+		processFile(t.Context(), file)
 	require.NoError(t, initial.err)
 	require.Len(t, initial.results, 2)
 	persistAiderProviderResults(t, database, initial.results, nil)
@@ -8654,7 +9055,7 @@ func TestProcessFileAiderProviderSameMtimeContentChangeIgnoresSkipCache(t *testi
 
 	engine := newAiderProviderTestEngine(database, path, false)
 	engine.cacheSkip(path, initial.mtime)
-	after := engine.processFile(context.Background(), file)
+	after := engine.processFile(t.Context(), file)
 	require.NoError(t, after.err)
 	assert.False(t, after.skip,
 		"a stale mtime-only skip cache entry must not bypass Aider hashing")
@@ -8663,6 +9064,7 @@ func TestProcessFileAiderProviderSameMtimeContentChangeIgnoresSkipCache(t *testi
 }
 
 func TestProcessFileAiderProviderSkipCacheDoesNotHidePartialOrStaleRows(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name      string
 		mutate    func(index int, session *db.Session, dataVersion *int)
@@ -8697,11 +9099,12 @@ func TestProcessFileAiderProviderSkipCacheDoesNotHidePartialOrStaleRows(t *testi
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			database := openTestDB(t)
 			path := writeAiderHistory(t)
 			file := parser.DiscoveredFile{Agent: parser.AgentAider, Path: path}
 			initial := newAiderProviderTestEngine(database, path, false).
-				processFile(context.Background(), file)
+				processFile(t.Context(), file)
 			require.NoError(t, initial.err)
 			require.Len(t, initial.results, 2)
 
@@ -8713,7 +9116,7 @@ func TestProcessFileAiderProviderSkipCacheDoesNotHidePartialOrStaleRows(t *testi
 
 			engine := newAiderProviderTestEngine(database, path, false)
 			engine.cacheSkip(path, initial.mtime)
-			after := engine.processFile(context.Background(), file)
+			after := engine.processFile(t.Context(), file)
 			require.NoError(t, after.err)
 			assert.False(t, after.skip,
 				"a generic skip cache entry must not hide %s", tt.name)
@@ -8723,13 +9126,14 @@ func TestProcessFileAiderProviderSkipCacheDoesNotHidePartialOrStaleRows(t *testi
 }
 
 func TestFindSourceFileProviderAuthoritativePrefersProviderOverStoredPath(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	root := t.TempDir()
 	stalePath := filepath.Join(root, "stale.jsonl")
 	currentPath := filepath.Join(root, "current.jsonl")
 	require.NoError(t, os.WriteFile(stalePath, []byte("{}\n"), 0o644))
 	require.NoError(t, os.WriteFile(currentPath, []byte("{}\n"), 0o644))
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID:       "cowork:lookup",
 		Project:  "project",
 		Machine:  "local",
@@ -8756,20 +9160,21 @@ func TestFindSourceFileProviderAuthoritativePrefersProviderOverStoredPath(t *tes
 			FingerprintKey: currentPath,
 		},
 	}
-	engine := &Engine{
+	engine := withTestSources(&Engine{
 		db: database,
+		providerMigrationModes: map[parser.AgentType]parser.ProviderMigrationMode{
+			parser.AgentCowork: parser.ProviderMigrationProviderAuthoritative,
+		},
+	}, &engineSources{
 		agentDirs: map[parser.AgentType][]string{
 			parser.AgentCowork: {root},
 		},
 		providerFactories: providerFactoryMap([]parser.ProviderFactory{
 			lookupSourceFactory{provider: provider},
 		}),
-		providerMigrationModes: map[parser.AgentType]parser.ProviderMigrationMode{
-			parser.AgentCowork: parser.ProviderMigrationProviderAuthoritative,
-		},
-	}
+	})
 
-	got := engine.FindSourceFile("cowork:lookup")
+	got := engine.FindSourceFile(t.Context(), "cowork:lookup")
 
 	assert.Equal(t, currentPath, got)
 	require.Len(t, provider.findRequests, 1)
@@ -8785,6 +9190,7 @@ func TestFindSourceFileProviderAuthoritativePrefersProviderOverStoredPath(t *tes
 // so parse-diff missing-run and parse-error reporting keys on the on-disk
 // file rather than the run-scoped virtual path.
 func TestStripVirtualSourceSuffixAider(t *testing.T) {
+	t.Parallel()
 	historyPath := "/home/user/myrepo/" + parser.AiderHistoryFileName()
 	virtual := parser.AiderVirtualPath(historyPath, 3)
 	assert.Equal(t, historyPath, stripVirtualSourceSuffix(virtual),
@@ -8842,24 +9248,8 @@ func (p *lookupSourceProvider) Parse(
 	return parser.ParseOutcome{}, nil
 }
 
-func TestToDBSessionStoresSessionName(t *testing.T) {
-	pw := pendingWrite{sess: parser.ParsedSession{
-		ID:           "commandcode:test",
-		Project:      "sample_project",
-		Machine:      "local",
-		Agent:        parser.AgentCommandCode,
-		SessionName:  "Startup investigation",
-		FirstMessage: "Inspect server logs",
-	}}
-
-	got := toDBSession(pw)
-	require.NotNil(t, got.SessionName)
-	assert.Equal(t, "Startup investigation", *got.SessionName)
-	require.NotNil(t, got.FirstMessage)
-	assert.Equal(t, "Inspect server logs", *got.FirstMessage)
-}
-
 func TestBlockedCategorySet(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name  string
 		input []string
@@ -8875,6 +9265,7 @@ func TestBlockedCategorySet(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			m := blockedCategorySet(tt.input)
 			got := m[tt.check]
 			assert.Equal(t, tt.want, got,
@@ -8967,7 +9358,61 @@ func TestOpenCodeLegacyArchiveLooksIncomplete(t *testing.T) {
 	})
 }
 
+func TestOpenCodeUsageOnlyArchiveLooksIncomplete(t *testing.T) {
+	t.Parallel()
+	t.Run("sparse stored ordinals detect a missing usage row", func(t *testing.T) {
+		t.Parallel()
+		stored := []db.Message{
+			{Ordinal: 1, Role: "assistant", Model: "model-a"},
+			{
+				Ordinal: 3, Role: "assistant", Model: "model-a",
+				TokenUsage: []byte(`{"input_tokens":300,"output_tokens":200}`),
+			},
+		}
+		parsed := []db.Message{
+			{Ordinal: 0, Role: "user"},
+			{Ordinal: 1, Role: "assistant", Model: "model-a"},
+		}
+
+		require.True(t, openCodeUsageOnlyArchiveLooksIncomplete(parsed, stored),
+			"a different row count cannot hide a missing stored ordinal")
+	})
+
+	t.Run("stored usage counters cannot regress", func(t *testing.T) {
+		t.Parallel()
+		stored := []db.Message{{
+			Ordinal: 3, Role: "assistant", Model: "model-a",
+			TokenUsage: []byte(`{"input_tokens":300,"output_tokens":200}`),
+		}}
+		parsed := []db.Message{{
+			Ordinal: 3, Role: "assistant", Model: "model-a",
+			TokenUsage: []byte(`{"input_tokens":300,"output_tokens":20}`),
+		}}
+
+		require.True(t, openCodeUsageOnlyArchiveLooksIncomplete(parsed, stored),
+			"a partial token payload cannot replace complete stored usage")
+	})
+
+	t.Run("stable source identity survives ordinal shifts", func(t *testing.T) {
+		t.Parallel()
+		stored := []db.Message{{
+			Ordinal: 1, Role: "assistant", SourceUUID: "message-a",
+			Model:      "model-a",
+			TokenUsage: []byte(`{"input_tokens":300,"output_tokens":200}`),
+		}}
+		parsed := []db.Message{{
+			Ordinal: 0, Role: "assistant", SourceUUID: "message-a",
+			Model:      "model-a",
+			TokenUsage: []byte(`{"input_tokens":300,"output_tokens":200}`),
+		}}
+
+		require.False(t, openCodeUsageOnlyArchiveLooksIncomplete(parsed, stored),
+			"the same complete source row may move when an earlier row disappears")
+	})
+}
+
 func TestVisualStudioCopilotArchiveDecisionMergesNewRowsWithArchiveOnlyRows(t *testing.T) {
+	t.Parallel()
 	stored := []db.Message{
 		{
 			Ordinal:       0,
@@ -9020,8 +9465,9 @@ func TestVisualStudioCopilotArchiveDecisionMergesNewRowsWithArchiveOnlyRows(t *t
 // totals must be re-derived from the clamped rows -- while a legitimately
 // large sum over many messages (above the per-message bound) is preserved.
 func TestPrepareSessionWriteReclampsMessageDerivedTokenTotals(t *testing.T) {
+	t.Parallel()
 	d := openTestDB(t)
-	e := NewEngine(d, EngineConfig{Machine: "test-machine"})
+	e := NewEngine(t.Context(), d, EngineConfig{Machine: "test-machine"})
 	ts := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 
 	msgs := []parser.ParsedMessage{
@@ -9114,8 +9560,9 @@ func TestPrepareSessionWriteReclampsMessageDerivedTokenTotals(t *testing.T) {
 // must be re-derived from the clamped events rather than left at the raw
 // inflated value.
 func TestPrepareSessionWriteReclampsEventDerivedTokenTotals(t *testing.T) {
+	t.Parallel()
 	d := openTestDB(t)
-	e := NewEngine(d, EngineConfig{Machine: "test-machine"})
+	e := NewEngine(t.Context(), d, EngineConfig{Machine: "test-machine"})
 	ts := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 
 	// Per-message rows carry no tokens; the tokens live in usage events.
@@ -9162,8 +9609,9 @@ func TestPrepareSessionWriteReclampsEventDerivedTokenTotals(t *testing.T) {
 }
 
 func TestPrepareSessionWritePreservesSummaryUsageEventTokenTotals(t *testing.T) {
+	t.Parallel()
 	d := openTestDB(t)
-	e := NewEngine(d, EngineConfig{Machine: "test-machine"})
+	e := NewEngine(t.Context(), d, EngineConfig{Machine: "test-machine"})
 	ts := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 
 	rawTotal := maxPlausibleTokens + 500_000
@@ -9213,8 +9661,9 @@ func TestPrepareSessionWritePreservesSummaryUsageEventTokenTotals(t *testing.T) 
 // usage_events row, so the event-derived peak must be re-derived from the
 // clamped components rather than left at the raw inflated value.
 func TestPrepareSessionWriteReclampsEventDerivedCacheContext(t *testing.T) {
+	t.Parallel()
 	d := openTestDB(t)
-	e := NewEngine(d, EngineConfig{Machine: "test-machine"})
+	e := NewEngine(t.Context(), d, EngineConfig{Machine: "test-machine"})
 	ts := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 
 	msgs := []parser.ParsedMessage{
@@ -9272,8 +9721,9 @@ func TestPrepareSessionWriteReclampsEventDerivedCacheContext(t *testing.T) {
 // A mix of a negative (corrupt) event and an over-bound event must still be
 // recognized as event-derived and re-derived from the clamped rows.
 func TestPrepareSessionWriteReclampsEventDerivedMixedSignTokens(t *testing.T) {
+	t.Parallel()
 	d := openTestDB(t)
-	e := NewEngine(d, EngineConfig{Machine: "test-machine"})
+	e := NewEngine(t.Context(), d, EngineConfig{Machine: "test-machine"})
 	ts := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 
 	msgs := []parser.ParsedMessage{
@@ -9326,6 +9776,7 @@ func TestPrepareSessionWriteReclampsEventDerivedMixedSignTokens(t *testing.T) {
 // Stored rows are sanitized and length-adjusted on write, so the reconcile must
 // measure the parsed side the same way rather than against its raw length.
 func TestVisualStudioCopilotArchiveCompareUsesSanitizedParsed(t *testing.T) {
+	t.Parallel()
 	stored := db.Message{
 		Role:          "assistant",
 		Content:       "complete answer",
@@ -9338,8 +9789,7 @@ func TestVisualStudioCopilotArchiveCompareUsesSanitizedParsed(t *testing.T) {
 		"raw length must look long enough to expose the bug")
 	truncated := db.Message{Role: "assistant", Content: raw, ContentLength: len(raw)}
 
-	assert.True(t,
-		visualStudioCopilotMessageLooksIncomplete(truncated, stored),
+	assert.True(t, visualStudioCopilotMessageLooksIncomplete(truncated, stored),
 		"truncated reparse padded with control bytes must be incomplete")
 
 	// A reparse that differs only by stripped control bytes is neither
@@ -9350,15 +9800,14 @@ func TestVisualStudioCopilotArchiveCompareUsesSanitizedParsed(t *testing.T) {
 		Content:       "complete\x07 answer",
 		ContentLength: len("complete\x07 answer"),
 	}
-	assert.False(t,
-		visualStudioCopilotMessageLooksIncomplete(withControl, stored),
+	assert.False(t, visualStudioCopilotMessageLooksIncomplete(withControl, stored),
 		"stripped-control reparse of equal text is not incomplete")
-	assert.False(t,
-		visualStudioCopilotMessageHasArchiveUpdate(withControl, stored),
+	assert.False(t, visualStudioCopilotMessageHasArchiveUpdate(withControl, stored),
 		"stripped-control reparse of equal text is not an archive update")
 }
 
 func TestVisualStudioCopilotArchiveDecisionMatchesTimestampShiftedToolCall(t *testing.T) {
+	t.Parallel()
 	stored := []db.Message{
 		{
 			Ordinal:       0,
@@ -9413,6 +9862,7 @@ func TestVisualStudioCopilotArchiveDecisionMatchesTimestampShiftedToolCall(t *te
 }
 
 func TestVisualStudioCopilotArchiveDecisionMergesOnlyTimestampShiftedToolCall(t *testing.T) {
+	t.Parallel()
 	stored := []db.Message{{
 		Ordinal:       0,
 		Role:          "assistant",
@@ -9444,6 +9894,7 @@ func TestVisualStudioCopilotArchiveDecisionMergesOnlyTimestampShiftedToolCall(t 
 }
 
 func TestVisualStudioCopilotArchiveDecisionMatchesTimestampShiftedUserPrompt(t *testing.T) {
+	t.Parallel()
 	stored := []db.Message{
 		{
 			Ordinal:       0,
@@ -9513,15 +9964,15 @@ func newEngineFixture(t *testing.T) *engineFixture {
 		db:        openTestDB(t),
 		claudeDir: t.TempDir(),
 	}
-	fx.engineWithEmitter(nil)
+	fx.engineWithEmitter(t.Context(), nil)
 	return fx
 }
 
 // engineWithEmitter builds a new *Engine wired to the fixture's
 // db and claude dir, using em as the Emitter (nil for no
 // emitter).
-func (fx *engineFixture) engineWithEmitter(em Emitter) {
-	fx.engine = NewEngine(fx.db, EngineConfig{
+func (fx *engineFixture) engineWithEmitter(ctx context.Context, em Emitter) {
+	fx.engine = NewEngine(ctx, fx.db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentClaude: {fx.claudeDir},
 		},
@@ -9575,12 +10026,13 @@ func (fx *engineFixture) sessionIDFor(
 }
 
 func TestEngine_SyncAllEmitsWhenSessionsChange(t *testing.T) {
+	t.Parallel()
 	fx := newEngineFixture(t)
 	em := &fakeEmitter{}
-	fx.engineWithEmitter(em)
+	fx.engineWithEmitter(t.Context(), em)
 
 	fx.writeClaudeSession(t, "proj", "s1.jsonl", "hello")
-	stats := fx.engine.SyncAll(context.Background(), nil)
+	stats := fx.engine.SyncAll(t.Context(), nil)
 	require.NotZero(t, stats.Synced, "expected Synced > 0")
 	got := em.got()
 	require.Len(t, got, 1, "expected 1 emission, got %v", got)
@@ -9588,17 +10040,19 @@ func TestEngine_SyncAllEmitsWhenSessionsChange(t *testing.T) {
 }
 
 func TestEngine_SyncAllDoesNotEmitOnEmptyRun(t *testing.T) {
+	t.Parallel()
 	fx := newEngineFixture(t)
 	em := &fakeEmitter{}
-	fx.engineWithEmitter(em)
+	fx.engineWithEmitter(t.Context(), em)
 
 	// No session files — sync finds nothing.
-	stats := fx.engine.SyncAll(context.Background(), nil)
+	stats := fx.engine.SyncAll(t.Context(), nil)
 	require.Zero(t, stats.Synced)
 	assert.Empty(t, em.got(), "expected no emissions")
 }
 
 func TestEngine_ReconcileWatchRootsClearsCurrentProgress(t *testing.T) {
+	t.Parallel()
 	fx := newEngineFixture(t)
 	fx.writeClaudeSession(t, "proj", "s1.jsonl", "hello")
 
@@ -9614,121 +10068,127 @@ func TestEngine_ReconcileWatchRootsClearsCurrentProgress(t *testing.T) {
 
 func requireStalledCurrentProgress(t *testing.T, engine *Engine) Progress {
 	t.Helper()
-	var progress Progress
-	require.Eventually(t, func() bool {
-		current, active := engine.CurrentProgress()
-		if !active || !current.Stalled {
-			return false
-		}
-		progress = current
-		return true
-	}, time.Second, time.Millisecond,
+	synctest.Sleep(time.Millisecond)
+	progress, active := engine.CurrentProgress()
+	require.True(t, active, "active progress did not age into the stalled state")
+	require.True(t, progress.Stalled,
 		"active progress did not age into the stalled state")
 	return progress
 }
 
 func TestEngine_ReconcileWatchRootsReportsProgressBeforeDiscoveryReturns(t *testing.T) {
-	const agent parser.AgentType = "blocked-discovery"
-	root := t.TempDir()
-	started := make(chan struct{}, 1)
-	release := make(chan struct{}, 1)
-	defer func() {
-		select {
-		case release <- struct{}{}:
-		default:
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const agent parser.AgentType = "blocked-discovery"
+		root := t.TempDir()
+		started := make(chan struct{}, 1)
+		release := make(chan struct{}, 1)
+		defer func() {
+			select {
+			case release <- struct{}{}:
+			default:
+			}
+		}()
+		provider := &directStreamingProvider{
+			Def: parser.AgentDef{Type: agent, FileBased: true},
+			Caps: parser.Capabilities{Source: parser.SourceCapabilities{
+				DiscoverSources:    parser.CapabilitySupported,
+				StreamingDiscovery: parser.CapabilitySupported,
+				WatchSources:       parser.CapabilitySupported,
+			}},
+			discoverStarted: started,
+			discoverRelease: release,
 		}
-	}()
-	provider := &directStreamingProvider{
-		Def: parser.AgentDef{Type: agent, FileBased: true},
-		Caps: parser.Capabilities{Source: parser.SourceCapabilities{
-			DiscoverSources:    parser.CapabilitySupported,
-			StreamingDiscovery: parser.CapabilitySupported,
-			WatchSources:       parser.CapabilitySupported,
-		}},
-		discoverStarted: started,
-		discoverRelease: release,
-	}
-	engine := NewEngine(openTestDB(t), EngineConfig{
-		AgentDirs:          map[parser.AgentType][]string{agent: {root}},
-		Machine:            "local",
-		ProgressStallAfter: time.Nanosecond,
-		ProviderFactories: []parser.ProviderFactory{
-			directStreamingFactory{provider: provider},
-		},
-		ProviderMigrationModes: map[parser.AgentType]parser.ProviderMigrationMode{
-			agent: parser.ProviderMigrationProviderAuthoritative,
-		},
+		engine := NewEngine(t.Context(), openTestDB(t), EngineConfig{
+			AgentDirs:          map[parser.AgentType][]string{agent: {root}},
+			Machine:            "local",
+			ProgressStallAfter: time.Nanosecond,
+			ProviderFactories: []parser.ProviderFactory{
+				directStreamingFactory{provider: provider},
+			},
+			ProviderMigrationModes: map[parser.AgentType]parser.ProviderMigrationMode{
+				agent: parser.ProviderMigrationProviderAuthoritative,
+			},
+		})
+		t.Cleanup(engine.Close)
+		done := make(chan error, 1)
+		go func() {
+			done <- engine.ReconcileWatchRoots(t.Context(), []string{root}, false)
+		}()
+		synctest.Wait()
+		select {
+		case <-started:
+		default:
+			require.FailNow(t, "reconciliation did not enter discovery")
+		}
+
+		progress := requireStalledCurrentProgress(t, engine)
+		assert.Equal(t, PhaseDiscovering, progress.Phase)
+
+		release <- struct{}{}
+		synctest.Wait()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		default:
+			require.FailNow(t, "reconciliation did not finish after discovery resumed")
+		}
 	})
-	t.Cleanup(engine.Close)
-	done := make(chan error, 1)
-	go func() {
-		done <- engine.ReconcileWatchRoots(t.Context(), []string{root}, false)
-	}()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		require.FailNow(t, "reconciliation did not enter discovery")
-	}
-
-	progress := requireStalledCurrentProgress(t, engine)
-	assert.Equal(t, PhaseDiscovering, progress.Phase)
-
-	release <- struct{}{}
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		require.FailNow(t, "reconciliation did not finish after discovery resumed")
-	}
 }
 
 func TestEngine_SyncPathsReportsProgressBeforeChangedPathStatReturns(t *testing.T) {
-	fx := newEngineFixture(t)
-	path := fx.writeClaudeSession(t, "proj", "blocked-stat.jsonl", "hello")
-	fx.engine.progressStallAfter = time.Nanosecond
-	started := make(chan struct{}, 1)
-	release := make(chan struct{}, 1)
-	defer func() {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		fx := newEngineFixture(t)
+		path := fx.writeClaudeSession(t, "proj", "blocked-stat.jsonl", "hello")
+		fx.engine.progressStallAfter = time.Nanosecond
+		started := make(chan struct{}, 1)
+		release := make(chan struct{}, 1)
+		defer func() {
+			select {
+			case release <- struct{}{}:
+			default:
+			}
+		}()
+		realLstat := fx.engine.lstat
+		var calls atomic.Int32
+		fx.engine.lstat = func(got string) (os.FileInfo, error) {
+			if calls.Add(1) == 1 {
+				assert.Equal(t, path, got)
+				started <- struct{}{}
+				<-release
+			}
+			return realLstat(got)
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- fx.engine.SyncPathsContext(t.Context(), []string{path})
+		}()
+		synctest.Wait()
 		select {
-		case release <- struct{}{}:
+		case <-started:
 		default:
+			require.FailNow(t, "changed-path sync did not enter source stat")
 		}
-	}()
-	realLstat := fx.engine.lstat
-	var calls atomic.Int32
-	fx.engine.lstat = func(got string) (os.FileInfo, error) {
-		if calls.Add(1) == 1 {
-			assert.Equal(t, path, got)
-			started <- struct{}{}
-			<-release
+
+		progress := requireStalledCurrentProgress(t, fx.engine)
+		assert.Equal(t, PhaseDiscovering, progress.Phase)
+
+		release <- struct{}{}
+		synctest.Wait()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		default:
+			require.FailNow(t, "changed-path sync did not finish after stat resumed")
 		}
-		return realLstat(got)
-	}
-	done := make(chan error, 1)
-	go func() {
-		done <- fx.engine.SyncPathsContext(t.Context(), []string{path})
-	}()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		require.FailNow(t, "changed-path sync did not enter source stat")
-	}
-
-	progress := requireStalledCurrentProgress(t, fx.engine)
-	assert.Equal(t, PhaseDiscovering, progress.Phase)
-
-	release <- struct{}{}
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		require.FailNow(t, "changed-path sync did not finish after stat resumed")
-	}
-	_, active := fx.engine.CurrentProgress()
-	assert.False(t, active)
+		_, active := fx.engine.CurrentProgress()
+		assert.False(t, active)
+	})
 }
 
 func TestEngine_CoordinatedSyncClearsProgressBeforePostSyncWork(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		run  func(*Engine, func() error) error
@@ -9759,6 +10219,7 @@ func TestEngine_CoordinatedSyncClearsProgressBeforePostSyncWork(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			fx := newEngineFixture(t)
 			fx.writeClaudeSession(t, "proj", "post-sync.jsonl", "hello")
 			workCalled := false
@@ -9778,43 +10239,48 @@ func TestEngine_CoordinatedSyncClearsProgressBeforePostSyncWork(t *testing.T) {
 }
 
 func TestEngine_TryRunExclusiveRejectsBusySyncWithoutRunningWork(t *testing.T) {
-	engine := NewEngine(openTestDB(t), EngineConfig{Machine: "local"})
-	t.Cleanup(engine.Close)
-	entered := make(chan struct{})
-	release := make(chan struct{}, 1)
-	defer func() {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		engine := NewEngine(t.Context(), openTestDB(t), EngineConfig{Machine: "local"})
+		t.Cleanup(engine.Close)
+		entered := make(chan struct{})
+		release := make(chan struct{}, 1)
+		defer func() {
+			select {
+			case release <- struct{}{}:
+			default:
+			}
+		}()
+		done := make(chan error, 1)
+		go func() {
+			done <- engine.RunExclusive(func() error {
+				close(entered)
+				<-release
+				return nil
+			})
+		}()
+		synctest.Wait()
 		select {
-		case release <- struct{}{}:
+		case <-entered:
 		default:
+			require.FailNow(t, "first exclusive sync did not acquire the lock")
 		}
-	}()
-	done := make(chan error, 1)
-	go func() {
-		done <- engine.RunExclusive(func() error {
-			close(entered)
-			<-release
+
+		workRan := false
+		err := engine.TryRunExclusive(func() error {
+			workRan = true
 			return nil
 		})
-	}()
-	select {
-	case <-entered:
-	case <-time.After(time.Second):
-		require.FailNow(t, "first exclusive sync did not acquire the lock")
-	}
 
-	workRan := false
-	err := engine.TryRunExclusive(func() error {
-		workRan = true
-		return nil
+		require.ErrorIs(t, err, ErrSyncInProgress)
+		assert.False(t, workRan)
+		release <- struct{}{}
+		require.NoError(t, <-done)
 	})
-
-	require.ErrorIs(t, err, ErrSyncInProgress)
-	assert.False(t, workRan)
-	release <- struct{}{}
-	require.NoError(t, <-done)
 }
 
 func TestEngine_ZeroSyncedSuccessfulResyncEmits(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		run  func(*testing.T, *Engine) (SyncStats, error)
@@ -9822,22 +10288,24 @@ func TestEngine_ZeroSyncedSuccessfulResyncEmits(t *testing.T) {
 		{
 			name: "direct resync",
 			run: func(_ *testing.T, engine *Engine) (SyncStats, error) {
-				return engine.ResyncAll(context.Background(), nil), nil
+				return engine.ResyncAll(t.Context(), nil), nil
 			},
 		},
 		{
 			name: "direct resync with options",
 			run: func(_ *testing.T, engine *Engine) (SyncStats, error) {
 				return engine.ResyncAllWithOptions(
-					context.Background(), nil, RebuildOptions{},
+					t.Context(), nil, RebuildOptions{},
 				)
 			},
 		},
 		{
 			name: "coordinated full sync",
 			run: func(t *testing.T, engine *Engine) (SyncStats, error) {
+				t.Helper()
+
 				return engine.SyncThenRun(
-					context.Background(), true, nil,
+					t.Context(), true, nil,
 					func(forceFull bool) error {
 						assert.True(t, forceFull)
 						return nil
@@ -9848,8 +10316,10 @@ func TestEngine_ZeroSyncedSuccessfulResyncEmits(t *testing.T) {
 		{
 			name: "coordinated full rebuild",
 			run: func(t *testing.T, engine *Engine) (SyncStats, error) {
+				t.Helper()
+
 				return engine.SyncThenRunWithRebuild(
-					context.Background(), true, nil,
+					t.Context(), true, nil,
 					func() (RebuildOptions, RebuildCleanup, error) {
 						return RebuildOptions{}, nil, nil
 					},
@@ -9873,9 +10343,10 @@ func TestEngine_ZeroSyncedSuccessfulResyncEmits(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			fx := newEngineFixture(t)
 			em := &fakeEmitter{}
-			fx.engineWithEmitter(em)
+			fx.engineWithEmitter(t.Context(), em)
 
 			stats, err := tt.run(t, fx.engine)
 
@@ -9904,6 +10375,7 @@ func (c *recordingRebuildCommitter) Close() error {
 }
 
 func TestRebuildCommitRunsAfterSwapBeforePostRebuildWork(t *testing.T) {
+	t.Parallel()
 	fx := newEngineFixture(t)
 	var events []string
 	cleanup := &recordingRebuildCommitter{events: &events}
@@ -9925,6 +10397,7 @@ func TestRebuildCommitRunsAfterSwapBeforePostRebuildWork(t *testing.T) {
 }
 
 func TestRebuildCommitFailurePreventsPostRebuildWork(t *testing.T) {
+	t.Parallel()
 	fx := newEngineFixture(t)
 	var events []string
 	sentinel := errors.New("commit sentinel")
@@ -9946,9 +10419,10 @@ func TestRebuildCommitFailurePreventsPostRebuildWork(t *testing.T) {
 }
 
 func TestEngine_SyncPathsEmitsWhenSessionsChange(t *testing.T) {
+	t.Parallel()
 	fx := newEngineFixture(t)
 	em := &fakeEmitter{}
-	fx.engineWithEmitter(em)
+	fx.engineWithEmitter(t.Context(), em)
 
 	path := fx.writeClaudeSession(t, "proj", "s1.jsonl", "hello")
 	fx.engine.SyncPaths([]string{path})
@@ -9971,6 +10445,7 @@ func (f emitterFunc) Emit(scope string) { f(scope) }
 // released, TryLock returns true. No goroutines, no wall-clock
 // timeouts — deterministic under load.
 func TestEngine_SyncPathsEmitsAfterSyncMuReleased(t *testing.T) {
+	t.Parallel()
 	fx := newEngineFixture(t)
 
 	var acquired atomic.Bool
@@ -9980,7 +10455,7 @@ func TestEngine_SyncPathsEmitsAfterSyncMuReleased(t *testing.T) {
 			acquired.Store(true)
 		}
 	})
-	fx.engineWithEmitter(em)
+	fx.engineWithEmitter(t.Context(), em)
 
 	path := fx.writeClaudeSession(t, "proj", "s1.jsonl", "hello")
 	fx.engine.SyncPaths([]string{path})
@@ -9990,11 +10465,12 @@ func TestEngine_SyncPathsEmitsAfterSyncMuReleased(t *testing.T) {
 }
 
 func TestEngine_SyncAllForceParseRestoresModeBeforeQueuedSync(t *testing.T) {
+	t.Parallel()
 	fx := newEngineFixture(t)
 	firstEmitting := make(chan struct{})
 	releaseFirstEmitter := make(chan struct{})
 	var emitOnce gosync.Once
-	fx.engineWithEmitter(emitterFunc(func(string) {
+	fx.engineWithEmitter(t.Context(), emitterFunc(func(string) {
 		emitOnce.Do(func() {
 			close(firstEmitting)
 			<-releaseFirstEmitter
@@ -10033,9 +10509,10 @@ func TestEngine_SyncAllForceParseRestoresModeBeforeQueuedSync(t *testing.T) {
 }
 
 func TestEngine_SyncPathsDoesNotEmitOnNoMatches(t *testing.T) {
+	t.Parallel()
 	fx := newEngineFixture(t)
 	em := &fakeEmitter{}
-	fx.engineWithEmitter(em)
+	fx.engineWithEmitter(t.Context(), em)
 
 	// Path doesn't match any known session pattern — classifyPaths
 	// returns zero files and SyncPaths returns early.
@@ -10047,13 +10524,14 @@ func TestEngine_SyncPathsDoesNotEmitOnNoMatches(t *testing.T) {
 func TestEngine_ClassifyOnePathClaudeStatPermissionErrorStillClassifies(
 	t *testing.T,
 ) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("permission semantics differ on Windows")
 	}
 
 	db := openTestDB(t)
 	claudeDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentClaude: {claudeDir},
 		},
@@ -10080,9 +10558,10 @@ func TestEngine_ClassifyOnePathClaudeStatPermissionErrorStillClassifies(
 }
 
 func TestEngine_ClassifyPathsDedupesOpenCodeChildPaths(t *testing.T) {
+	t.Parallel()
 	db := openTestDB(t)
 	opencodeDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentOpenCode: {opencodeDir},
 		},
@@ -10121,9 +10600,10 @@ func TestEngine_ClassifyPathsDedupesOpenCodeChildPaths(t *testing.T) {
 func TestEngine_ClassifyPathsOpenCodeRemovedMessageDir(
 	t *testing.T,
 ) {
+	t.Parallel()
 	db := openTestDB(t)
 	opencodeDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentOpenCode: {opencodeDir},
 		},
@@ -10161,9 +10641,10 @@ func TestEngine_ClassifyPathsOpenCodeRemovedMessageDir(
 func TestEngine_ClassifyPathsOpenCodeSQLiteWALFile(
 	t *testing.T,
 ) {
+	t.Parallel()
 	db := openTestDB(t)
 	opencodeDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentOpenCode: {opencodeDir},
 		},
@@ -10179,8 +10660,7 @@ func TestEngine_ClassifyPathsOpenCodeSQLiteWALFile(
 
 	files := requireClassifyPaths(t, engine, []string{walPath})
 	require.Len(t, files, 1)
-	assert.Equal(t,
-		parser.OpenCodeSQLiteVirtualPath(dbPath, "ses_wal"),
+	assert.Equal(t, parser.OpenCodeSQLiteVirtualPath(dbPath, "ses_wal"),
 		files[0].Path,
 	)
 	assert.Equal(t, parser.AgentOpenCode, files[0].Agent)
@@ -10192,10 +10672,11 @@ func TestEngine_ClassifyPathsOpenCodeSQLiteWALFile(
 // process rather than using a synthetic sidecar that SQLite cannot read.
 func seedOpenCodeSQLiteWALSession(t *testing.T, dbPath, sessionID string) {
 	t.Helper()
+
 	d, err := sql.Open("sqlite3", dbPath)
 	require.NoError(t, err, "open opencode db")
 	t.Cleanup(func() { d.Close() })
-	_, err = d.Exec(`
+	_, err = d.ExecContext(t.Context(), `
 		CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL);
 		CREATE TABLE session (
 			id TEXT PRIMARY KEY,
@@ -10221,15 +10702,15 @@ func seedOpenCodeSQLiteWALSession(t *testing.T, dbPath, sessionID string) {
 	`)
 	require.NoError(t, err, "create opencode schema")
 	var journalMode string
-	require.NoError(t, d.QueryRow("PRAGMA journal_mode=WAL").Scan(&journalMode))
+	require.NoError(t, d.QueryRowContext(t.Context(), "PRAGMA journal_mode=WAL").Scan(&journalMode))
 	require.Equal(t, "wal", journalMode)
-	_, err = d.Exec("PRAGMA wal_autocheckpoint=0")
+	_, err = d.ExecContext(t.Context(), "PRAGMA wal_autocheckpoint=0")
 	require.NoError(t, err, "disable WAL autocheckpoint")
-	_, err = d.Exec(
+	_, err = d.ExecContext(t.Context(),
 		"INSERT INTO project (id, worktree) VALUES ('prj_1', '/home/user/code/app')",
 	)
 	require.NoError(t, err, "insert project")
-	_, err = d.Exec(
+	_, err = d.ExecContext(t.Context(),
 		`INSERT INTO session (id, project_id, time_created, time_updated)
 		 VALUES (?, 'prj_1', 1, 2)`,
 		sessionID,
@@ -10240,9 +10721,10 @@ func seedOpenCodeSQLiteWALSession(t *testing.T, dbPath, sessionID string) {
 func TestEngine_ClassifyPathsOpenCodeRemovedMessageFile(
 	t *testing.T,
 ) {
+	t.Parallel()
 	db := openTestDB(t)
 	opencodeDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentOpenCode: {opencodeDir},
 		},
@@ -10280,6 +10762,7 @@ func TestEngine_ClassifyPathsOpenCodeRemovedMessageFile(
 func TestEngine_ClassifyPathsOpenCodeFamilyRemovedSessionFile(
 	t *testing.T,
 ) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name          string
 		agent         parser.AgentType
@@ -10290,9 +10773,10 @@ func TestEngine_ClassifyPathsOpenCodeFamilyRemovedSessionFile(
 		{name: "mimocode", agent: parser.AgentMiMoCode, sessionSubdir: "session_diff"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			db := openTestDB(t)
 			root := t.TempDir()
-			engine := NewEngine(db, EngineConfig{
+			engine := NewEngine(t.Context(), db, EngineConfig{
 				AgentDirs: map[parser.AgentType][]string{
 					tc.agent: {root},
 				},
@@ -10303,12 +10787,11 @@ func TestEngine_ClassifyPathsOpenCodeFamilyRemovedSessionFile(
 				root, "storage", tc.sessionSubdir, "global",
 				"ses_removed.json",
 			)
-			require.NoError(
-				t, os.MkdirAll(filepath.Dir(sessionPath), 0o755),
+			require.NoError(t,
+				os.MkdirAll(filepath.Dir(sessionPath), 0o755),
 				"MkdirAll(%q)", sessionPath,
 			)
-			require.NoError(
-				t,
+			require.NoError(t,
 				os.WriteFile(
 					sessionPath,
 					[]byte(`{"id":"ses_removed","directory":"/tmp/proj","time":{"created":1,"updated":2}}`),
@@ -10327,6 +10810,7 @@ func TestEngine_ClassifyPathsOpenCodeFamilyRemovedSessionFile(
 func TestEngine_ClassifyPathsProviderRemoveKeepsDeletedSQLiteSources(
 	t *testing.T,
 ) {
+	t.Parallel()
 	tests := []struct {
 		name  string
 		agent parser.AgentType
@@ -10350,9 +10834,10 @@ func TestEngine_ClassifyPathsProviderRemoveKeepsDeletedSQLiteSources(
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			db := openTestDB(t)
 			root := t.TempDir()
-			engine := NewEngine(db, EngineConfig{
+			engine := NewEngine(t.Context(), db, EngineConfig{
 				AgentDirs: map[parser.AgentType][]string{
 					tt.agent: {root},
 				},
@@ -10373,6 +10858,7 @@ func TestEngine_ClassifyPathsProviderRemoveKeepsDeletedSQLiteSources(
 func TestEngine_ProcessFileProviderDeletedSQLiteSourcesDoNotFail(
 	t *testing.T,
 ) {
+	t.Parallel()
 	tests := []struct {
 		name  string
 		agent parser.AgentType
@@ -10396,9 +10882,10 @@ func TestEngine_ProcessFileProviderDeletedSQLiteSourcesDoNotFail(
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			db := openTestDB(t)
 			root := t.TempDir()
-			engine := NewEngine(db, EngineConfig{
+			engine := NewEngine(t.Context(), db, EngineConfig{
 				AgentDirs: map[parser.AgentType][]string{
 					tt.agent: {root},
 				},
@@ -10407,7 +10894,7 @@ func TestEngine_ProcessFileProviderDeletedSQLiteSourcesDoNotFail(
 			dbPath := tt.path(root)
 			require.NoFileExists(t, dbPath)
 
-			res := engine.processFile(context.Background(), parser.DiscoveredFile{
+			res := engine.processFile(t.Context(), parser.DiscoveredFile{
 				Path:       dbPath,
 				Agent:      tt.agent,
 				ForceParse: true,
@@ -10422,9 +10909,10 @@ func TestEngine_ProcessFileProviderDeletedSQLiteSourcesDoNotFail(
 func TestEngine_ClassifyPathsOpenCodeRemovedPartDir(
 	t *testing.T,
 ) {
+	t.Parallel()
 	db := openTestDB(t)
 	opencodeDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentOpenCode: {opencodeDir},
 		},
@@ -10463,9 +10951,10 @@ func TestEngine_ClassifyPathsOpenCodeRemovedPartDir(
 func TestEngine_ClassifyPathsOpenCodeRemovedPartFile(
 	t *testing.T,
 ) {
+	t.Parallel()
 	db := openTestDB(t)
 	opencodeDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentOpenCode: {opencodeDir},
 		},
@@ -10507,6 +10996,7 @@ func TestEngine_ClassifyPathsOpenCodeRemovedPartFile(
 // pointed the watcher at the wrong path, leaving live sync broken
 // even after the classifier branch is reachable.
 func TestEngine_ClassifyPathsQwenPawRejectsColon(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		// ":" is invalid in Windows filenames, so colon-bearing
 		// workspace/subdir/stem paths cannot be created there.
@@ -10514,7 +11004,7 @@ func TestEngine_ClassifyPathsQwenPawRejectsColon(t *testing.T) {
 	}
 	db := openTestDB(t)
 	qwenpawDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentQwenPaw: {qwenpawDir},
 		},
@@ -10551,9 +11041,10 @@ func TestEngine_ClassifyPathsQwenPawRejectsColon(t *testing.T) {
 }
 
 func TestEngine_ClassifyPathsQwenSession(t *testing.T) {
+	t.Parallel()
 	db := openTestDB(t)
 	qwenDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentQwen: {qwenDir},
 		},
@@ -10592,9 +11083,10 @@ func TestEngine_ClassifyPathsQwenSession(t *testing.T) {
 }
 
 func TestEngine_ClassifyPathsDeepSeekTUISession(t *testing.T) {
+	t.Parallel()
 	db := openTestDB(t)
 	deepSeekDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentDeepSeekTUI: {deepSeekDir},
 		},
@@ -10629,9 +11121,10 @@ func TestEngine_ClassifyPathsDeepSeekTUISession(t *testing.T) {
 }
 
 func TestEngine_ClassifyPathsCommandCodeSession(t *testing.T) {
+	t.Parallel()
 	db := openTestDB(t)
 	commandCodeDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentCommandCode: {commandCodeDir},
 		},
@@ -10677,9 +11170,10 @@ func TestEngine_ClassifyPathsCommandCodeSession(t *testing.T) {
 }
 
 func TestEngine_ClassifyPathsQClawSession(t *testing.T) {
+	t.Parallel()
 	db := openTestDB(t)
 	qclawDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentQClaw: {qclawDir},
 		},
@@ -10711,9 +11205,10 @@ func TestEngine_ClassifyPathsQClawSession(t *testing.T) {
 }
 
 func TestEngine_ClassifyPathsQClawArchivedSession(t *testing.T) {
+	t.Parallel()
 	db := openTestDB(t)
 	qclawDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentQClaw: {qclawDir},
 		},
@@ -10743,9 +11238,10 @@ func TestEngine_ClassifyPathsQClawArchivedSession(t *testing.T) {
 }
 
 func TestEngine_ClassifyOnePathReasonixProjectBareMeta(t *testing.T) {
+	t.Parallel()
 	db := openTestDB(t)
 	reasonixDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentReasonix: {reasonixDir},
 		},
@@ -10767,9 +11263,10 @@ func TestEngine_ClassifyOnePathReasonixProjectBareMeta(t *testing.T) {
 }
 
 func TestEngine_ClassifyOnePathReasonixDeletedMeta(t *testing.T) {
+	t.Parallel()
 	db := openTestDB(t)
 	reasonixDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentReasonix: {reasonixDir},
 		},
@@ -10790,9 +11287,10 @@ func TestEngine_ClassifyOnePathReasonixDeletedMeta(t *testing.T) {
 }
 
 func TestEngine_ClassifyOnePathReasonixDeletedTranscriptIgnored(t *testing.T) {
+	t.Parallel()
 	db := openTestDB(t)
 	reasonixDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentReasonix: {reasonixDir},
 		},
@@ -10808,9 +11306,10 @@ func TestEngine_ClassifyOnePathReasonixDeletedTranscriptIgnored(t *testing.T) {
 }
 
 func TestEngine_SyncPathsReasonixMetadataOnlySessionFieldUpdate(t *testing.T) {
+	t.Parallel()
 	db := openTestDB(t)
 	reasonixDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentReasonix: {reasonixDir},
 		},
@@ -10837,7 +11336,7 @@ func TestEngine_SyncPathsReasonixMetadataOnlySessionFieldUpdate(t *testing.T) {
 
 	engine.SyncPaths([]string{sessionPath})
 
-	got, err := db.GetSessionFull(context.Background(), "reasonix:session-123")
+	got, err := db.GetSessionFull(t.Context(), "reasonix:session-123")
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.NotNil(t, got.DisplayName)
@@ -10862,7 +11361,7 @@ func TestEngine_SyncPathsReasonixMetadataOnlySessionFieldUpdate(t *testing.T) {
 
 	engine.SyncPaths([]string{metaPath})
 
-	got, err = db.GetSessionFull(context.Background(), "reasonix:session-123")
+	got, err = db.GetSessionFull(t.Context(), "reasonix:session-123")
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.NotNil(t, got.DisplayName)
@@ -10874,9 +11373,10 @@ func TestEngine_SyncPathsReasonixMetadataOnlySessionFieldUpdate(t *testing.T) {
 }
 
 func TestEngine_SyncPathsReasonixDeletedMetadataClearsSessionFields(t *testing.T) {
+	t.Parallel()
 	db := openTestDB(t)
 	reasonixDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentReasonix: {reasonixDir},
 		},
@@ -10907,19 +11407,20 @@ func TestEngine_SyncPathsReasonixDeletedMetadataClearsSessionFields(t *testing.T
 	require.NoError(t, os.Remove(metaPath))
 	engine.SyncPaths([]string{metaPath})
 
-	got, err := db.GetSessionFull(context.Background(), "reasonix:session-123")
+	got, err := db.GetSessionFull(t.Context(), "reasonix:session-123")
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Nil(t, got.DisplayName)
 	assert.Nil(t, got.SessionName)
-	assert.Equal(t, "", got.Cwd)
-	assert.Equal(t, "", got.Project)
+	assert.Empty(t, got.Cwd)
+	assert.Empty(t, got.Project)
 }
 
 func TestEngine_SyncSingleSessionReasonixDeletedMetadataClearsProject(t *testing.T) {
+	t.Parallel()
 	db := openTestDB(t)
 	reasonixDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentReasonix: {reasonixDir},
 		},
@@ -10947,14 +11448,14 @@ func TestEngine_SyncSingleSessionReasonixDeletedMetadataClearsProject(t *testing
 
 	engine.SyncPaths([]string{sessionPath})
 
-	got, err := db.GetSessionFull(context.Background(), "reasonix:session-123")
+	got, err := db.GetSessionFull(t.Context(), "reasonix:session-123")
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, "my_app", got.Project)
 
 	require.NoError(t, os.Remove(metaPath))
-	require.NoError(t, db.Update(func(tx *sql.Tx) error {
-		_, err := tx.Exec(
+	require.NoError(t, db.Update(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(),
 			"UPDATE sessions SET file_mtime = NULL WHERE id = ?",
 			"reasonix:session-123",
 		)
@@ -10963,16 +11464,17 @@ func TestEngine_SyncSingleSessionReasonixDeletedMetadataClearsProject(t *testing
 
 	require.NoError(t, engine.SyncSingleSession("reasonix:session-123"))
 
-	got, err = db.GetSessionFull(context.Background(), "reasonix:session-123")
+	got, err = db.GetSessionFull(t.Context(), "reasonix:session-123")
 	require.NoError(t, err)
 	require.NotNil(t, got)
-	assert.Equal(t, "", got.Project)
+	assert.Empty(t, got.Project)
 }
 
 func TestEngine_SyncPathsReasonixMalformedMetadataPreservesSessionFields(t *testing.T) {
+	t.Parallel()
 	db := openTestDB(t)
 	reasonixDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentReasonix: {reasonixDir},
 		},
@@ -11006,7 +11508,7 @@ func TestEngine_SyncPathsReasonixMalformedMetadataPreservesSessionFields(t *test
 
 	engine.SyncPaths([]string{metaPath})
 
-	got, err := db.GetSessionFull(context.Background(), "reasonix:session-123")
+	got, err := db.GetSessionFull(t.Context(), "reasonix:session-123")
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.NotNil(t, got.DisplayName)
@@ -11018,9 +11520,10 @@ func TestEngine_SyncPathsReasonixMalformedMetadataPreservesSessionFields(t *test
 }
 
 func TestEngine_SyncPathsReasonixMalformedMetadataRecoveryUpdatesSession(t *testing.T) {
+	t.Parallel()
 	db := openTestDB(t)
 	reasonixDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentReasonix: {reasonixDir},
 		},
@@ -11070,7 +11573,7 @@ func TestEngine_SyncPathsReasonixMalformedMetadataRecoveryUpdatesSession(t *test
 
 	engine.SyncPaths([]string{metaPath})
 
-	got, err := db.GetSessionFull(context.Background(), "reasonix:session-123")
+	got, err := db.GetSessionFull(t.Context(), "reasonix:session-123")
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.NotNil(t, got.DisplayName)
@@ -11082,9 +11585,10 @@ func TestEngine_SyncPathsReasonixMalformedMetadataRecoveryUpdatesSession(t *test
 }
 
 func TestEngine_SyncPathsReasonixProjectLayoutMetadataProjectUpdate(t *testing.T) {
+	t.Parallel()
 	db := openTestDB(t)
 	reasonixDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentReasonix: {reasonixDir},
 		},
@@ -11112,7 +11616,7 @@ func TestEngine_SyncPathsReasonixProjectLayoutMetadataProjectUpdate(t *testing.T
 
 	engine.SyncPaths([]string{sessionPath})
 
-	got, err := db.GetSessionFull(context.Background(), "reasonix:session-123")
+	got, err := db.GetSessionFull(t.Context(), "reasonix:session-123")
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, "my_app", got.Project)
@@ -11131,16 +11635,17 @@ func TestEngine_SyncPathsReasonixProjectLayoutMetadataProjectUpdate(t *testing.T
 
 	engine.SyncPaths([]string{metaPath})
 
-	got, err = db.GetSessionFull(context.Background(), "reasonix:session-123")
+	got, err = db.GetSessionFull(t.Context(), "reasonix:session-123")
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, "renamed_app", got.Project)
 }
 
 func TestEngine_SyncSingleSessionReasonixProjectLayoutPreservesProject(t *testing.T) {
+	t.Parallel()
 	db := openTestDB(t)
 	reasonixDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentReasonix: {reasonixDir},
 		},
@@ -11159,13 +11664,13 @@ func TestEngine_SyncSingleSessionReasonixProjectLayoutPreservesProject(t *testin
 
 	engine.SyncPaths([]string{sessionPath})
 
-	got, err := db.GetSessionFull(context.Background(), "reasonix:session-123")
+	got, err := db.GetSessionFull(t.Context(), "reasonix:session-123")
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, "layout-name", got.Project)
 
-	require.NoError(t, db.Update(func(tx *sql.Tx) error {
-		_, err := tx.Exec(
+	require.NoError(t, db.Update(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(),
 			"UPDATE sessions SET file_mtime = NULL WHERE id = ?",
 			"reasonix:session-123",
 		)
@@ -11174,16 +11679,17 @@ func TestEngine_SyncSingleSessionReasonixProjectLayoutPreservesProject(t *testin
 
 	require.NoError(t, engine.SyncSingleSession("reasonix:session-123"))
 
-	got, err = db.GetSessionFull(context.Background(), "reasonix:session-123")
+	got, err = db.GetSessionFull(t.Context(), "reasonix:session-123")
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, "layout-name", got.Project)
 }
 
 func TestEngine_SyncPathsReasonixPersistsToolResultContent(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	reasonixDir := t.TempDir()
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentReasonix: {reasonixDir},
 		},
@@ -11203,7 +11709,7 @@ func TestEngine_SyncPathsReasonixPersistsToolResultContent(t *testing.T) {
 
 	engine.SyncPaths([]string{sessionPath})
 
-	msgs, err := database.GetAllMessages(context.Background(), "reasonix:tool-result")
+	msgs, err := database.GetAllMessages(t.Context(), "reasonix:tool-result")
 	require.NoError(t, err)
 	require.Len(t, msgs, 2)
 	require.Len(t, msgs[1].ToolCalls, 1)
@@ -11211,10 +11717,65 @@ func TestEngine_SyncPathsReasonixPersistsToolResultContent(t *testing.T) {
 	assert.Equal(t, len("file contents here"), msgs[1].ToolCalls[0].ResultContentLength)
 }
 
+func TestSyncAllReparsesCursorLegacyToolResultsFromVersion101(t *testing.T) {
+	t.Parallel()
+	database := openTestDB(t)
+	root := t.TempDir()
+	engine := NewEngine(t.Context(), database, EngineConfig{
+		AgentDirs: map[parser.AgentType][]string{
+			parser.AgentCursor: {root},
+		},
+		Machine:                           "local",
+		DisableFilesystemProjectDiscovery: true,
+	})
+	t.Cleanup(engine.Close)
+	const sessionID = "cursor:11111111-2222-4333-8444-555555555555"
+	path := filepath.Join(root, "project-a", "agent-transcripts",
+		"11111111-2222-4333-8444-555555555555.txt")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, []byte(
+		"assistant:\n[Tool call] Shell\n  command=ls\n"+
+			"[Tool result]\n  file1.go\n",
+	), 0o644))
+	stats := engine.SyncAll(t.Context(), nil)
+	require.Zero(t, stats.Failed)
+	before, err := database.GetAllMessages(t.Context(), sessionID)
+	require.NoError(t, err)
+	require.Len(t, before, 1)
+	require.Len(t, before[0].ToolCalls, 1)
+
+	// Reproduce the archived output of the parser at data version 101,
+	// preserving the source fingerprint and leaving the file unchanged.
+	require.NoError(t, database.Update(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), "DELETE FROM tool_result_events WHERE session_id = ?", sessionID)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(t.Context(), `UPDATE tool_calls
+			SET result_content = '', result_content_length = 0
+			WHERE session_id = ?`, sessionID)
+		return err
+	}))
+	require.NoError(t, database.SetSessionDataVersion(t.Context(), sessionID, 101))
+
+	stats = engine.SyncAll(t.Context(), nil)
+	require.Zero(t, stats.Failed)
+	assert.False(t, stats.Aborted)
+	messages, err := database.GetAllMessages(t.Context(), sessionID)
+	require.NoError(t, err)
+	require.Len(t, messages, 1)
+	require.Len(t, messages[0].ToolCalls, 1)
+	call := messages[0].ToolCalls[0]
+	require.Len(t, call.ResultEvents, 1)
+	assert.Equal(t, "file1.go", call.ResultEvents[0].Content)
+	assert.Equal(t, "file1.go", call.ResultContent)
+}
+
 func TestEngine_SyncSingleSessionEmitsOnSuccess(t *testing.T) {
+	t.Parallel()
 	fx := newEngineFixture(t)
 	em := &fakeEmitter{}
-	fx.engineWithEmitter(em)
+	fx.engineWithEmitter(t.Context(), em)
 
 	path := fx.writeClaudeSession(t, "proj", "s1.jsonl", "hello")
 	// Seed DB first so SyncSingleSession has something to find.
@@ -11234,6 +11795,7 @@ func TestEngine_SyncSingleSessionEmitsOnSuccess(t *testing.T) {
 }
 
 func TestToDBSessionTerminationStatus(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		in   parser.TerminationStatus
@@ -11247,6 +11809,7 @@ func TestToDBSessionTerminationStatus(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			pw := pendingWrite{
 				sess: parser.ParsedSession{
 					ID:                "s1",
@@ -11273,6 +11836,7 @@ func TestToDBSessionTerminationStatus(t *testing.T) {
 }
 
 func TestToDBSessionCarriesSessionName(t *testing.T) {
+	t.Parallel()
 	pw := pendingWrite{sess: parser.ParsedSession{
 		ID:          "s1",
 		Project:     "p",
@@ -11300,6 +11864,7 @@ func TestToDBSessionCarriesSessionName(t *testing.T) {
 // path, so SyncAllSince's mtime filter cannot drop unchanged Visual Studio
 // conversations and re-syncs every one of them on each poll.
 func TestDiscoveredFileMtimeVisualStudioCopilotResolvesVirtualPath(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	tracePath := filepath.Join(
 		dir, "20260612T194439_257709a3_VSGitHubCopilot_traces.jsonl",
@@ -11311,7 +11876,7 @@ func TestDiscoveredFileMtimeVisualStudioCopilotResolvesVirtualPath(t *testing.T)
 	virtual := parser.VisualStudioCopilotVirtualPath(
 		tracePath, "4a8f63f6-7626-4416-a874-fc7bd2c3f005",
 	)
-	mtime, err := discoveredFileMtime(parser.DiscoveredFile{
+	mtime, err := discoveredFileMtime(t.Context(), parser.DiscoveredFile{
 		Path:  virtual,
 		Agent: parser.AgentVSCopilot,
 	})
@@ -11327,6 +11892,7 @@ func TestDiscoveredFileMtimeVisualStudioCopilotResolvesVirtualPath(t *testing.T)
 // full sync of the same file would blank it (an incremental-vs-full
 // parity divergence).
 func TestWriteIncrementalBlanksImplausibleEndedAt(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		endedAt time.Time
@@ -11335,10 +11901,11 @@ func TestWriteIncrementalBlanksImplausibleEndedAt(t *testing.T) {
 		{name: "far future", endedAt: time.Date(2999, 1, 1, 0, 0, 0, 0, time.UTC)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			database := openTestDB(t)
 			// writeIncremental needs the signal scheduler, so build
 			// via NewEngine rather than a bare struct literal.
-			e := NewEngine(database, EngineConfig{})
+			e := NewEngine(t.Context(), database, EngineConfig{})
 
 			plausibleEnd := time.Date(2026, 6, 20, 10, 0, 0, 0, time.UTC)
 			start := plausibleEnd.Add(-time.Hour)
@@ -11363,13 +11930,13 @@ func TestWriteIncrementalBlanksImplausibleEndedAt(t *testing.T) {
 			)
 			require.Equal(t, 0, failed, "initial session write must not fail")
 
-			before, err := database.GetSessionFull(context.Background(), "inc-ts")
+			before, err := database.GetSessionFull(t.Context(), "inc-ts")
 			require.NoError(t, err)
 			require.NotNil(t, before)
 			require.NotNil(t, before.EndedAt, "baseline ended_at must be set")
 			wantEnd := *before.EndedAt
 
-			err = e.writeIncremental(&incrementalUpdate{
+			err = e.writeIncremental(t.Context(), &incrementalUpdate{
 				sessionID: "inc-ts",
 				msgs: []parser.ParsedMessage{{
 					Role:      parser.RoleAssistant,
@@ -11385,7 +11952,7 @@ func TestWriteIncrementalBlanksImplausibleEndedAt(t *testing.T) {
 			})
 			require.NoError(t, err, "writeIncremental")
 
-			after, err := database.GetSessionFull(context.Background(), "inc-ts")
+			after, err := database.GetSessionFull(t.Context(), "inc-ts")
 			require.NoError(t, err)
 			require.NotNil(t, after)
 			require.NotNil(t, after.EndedAt,
@@ -11407,10 +11974,11 @@ func TestWriteIncrementalBlanksImplausibleEndedAt(t *testing.T) {
 // TestWriteIncrementalBlanksImplausibleEndedAt: a plausible appended
 // ended_at must still update the column.
 func TestWriteIncrementalKeepsPlausibleEndedAt(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	// writeIncremental needs the signal scheduler, so build via
 	// NewEngine rather than a bare struct literal.
-	e := NewEngine(database, EngineConfig{})
+	e := NewEngine(t.Context(), database, EngineConfig{})
 
 	start := time.Date(2026, 6, 20, 10, 0, 0, 0, time.UTC)
 	firstEnd := start.Add(time.Hour)
@@ -11436,7 +12004,7 @@ func TestWriteIncrementalKeepsPlausibleEndedAt(t *testing.T) {
 	require.Equal(t, 0, failed, "initial session write must not fail")
 
 	newEnd := start.Add(2 * time.Hour)
-	err := e.writeIncremental(&incrementalUpdate{
+	err := e.writeIncremental(t.Context(), &incrementalUpdate{
 		sessionID: "inc-ts-ok",
 		msgs: []parser.ParsedMessage{{
 			Role:      parser.RoleAssistant,
@@ -11452,7 +12020,7 @@ func TestWriteIncrementalKeepsPlausibleEndedAt(t *testing.T) {
 	})
 	require.NoError(t, err, "writeIncremental")
 
-	after, err := database.GetSessionFull(context.Background(), "inc-ts-ok")
+	after, err := database.GetSessionFull(t.Context(), "inc-ts-ok")
 	require.NoError(t, err)
 	require.NotNil(t, after)
 	require.NotNil(t, after.EndedAt)
@@ -11464,13 +12032,20 @@ func TestWriteIncrementalKeepsPlausibleEndedAt(t *testing.T) {
 }
 
 func TestConvertToolCallsFilePathAndCallIndex(t *testing.T) {
+	t.Parallel()
 	parsed := []parser.ParsedToolCall{
-		{ToolName: "Edit", Category: "Edit", ToolUseID: "a",
-			InputJSON: `{"file_path":"/x.go"}`}, // resolved from JSON
-		{ToolName: "Write", Category: "Write", ToolUseID: "b",
-			InputJSON: "raw diff not json", FilePath: "/native.go"}, // native wins
-		{ToolName: "Bash", Category: "Bash", ToolUseID: "c",
-			InputJSON: `{"command":"ls"}`}, // no path
+		{
+			ToolName: "Edit", Category: "Edit", ToolUseID: "a",
+			InputJSON: `{"file_path":"/x.go"}`,
+		}, // resolved from JSON
+		{
+			ToolName: "Write", Category: "Write", ToolUseID: "b",
+			InputJSON: "raw diff not json", FilePath: "/native.go",
+		}, // native wins
+		{
+			ToolName: "Bash", Category: "Bash", ToolUseID: "c",
+			InputJSON: `{"command":"ls"}`,
+		}, // no path
 	}
 	got := convertToolCalls("sess-1", parsed)
 	require.Len(t, got, 3)
@@ -11478,7 +12053,7 @@ func TestConvertToolCallsFilePathAndCallIndex(t *testing.T) {
 	assert.Equal(t, 0, got[0].CallIndex)
 	assert.Equal(t, "/native.go", got[1].FilePath)
 	assert.Equal(t, 1, got[1].CallIndex)
-	assert.Equal(t, "", got[2].FilePath)
+	assert.Empty(t, got[2].FilePath)
 	assert.Equal(t, 2, got[2].CallIndex)
 }
 
@@ -11513,6 +12088,7 @@ func writeCodexIndexForTest(
 // below the watermark is invisible to an mtime comparison.
 func seedCodexRenameCase(t *testing.T, database *db.DB) codexRenameFixture {
 	t.Helper()
+
 	root := t.TempDir()
 	const uuid = "11111111-2222-3333-4444-555555555555"
 	sessDir := filepath.Join(root, "sessions", "2026", "06", "21")
@@ -11548,8 +12124,8 @@ func seedCodexRenameCase(t *testing.T, database *db.DB) codexRenameFixture {
 		FileSize:    int64Ptr(info.Size()),
 		FileMtime:   int64Ptr(effectiveMtime),
 	}
-	require.NoError(t, database.UpsertSession(sess))
-	require.NoError(t, database.SetSessionDataVersion(
+	require.NoError(t, database.UpsertSession(t.Context(), sess))
+	require.NoError(t, database.SetSessionDataVersion(t.Context(),
 		sess.ID, db.CurrentDataVersion(),
 	))
 
@@ -11573,11 +12149,12 @@ func seedCodexRenameCase(t *testing.T, database *db.DB) codexRenameFixture {
 // the stored session_name directly. It must report a change for a renamed title
 // while staying quiet for an unchanged one.
 func TestCodexIndexSessionNameChangedDetectsTitleRenameBelowStoredMtime(t *testing.T) {
+	t.Parallel()
 	database := openTestDB(t)
 	f := seedCodexRenameCase(t, database)
 
 	// Control: nothing changed -> no rename reported, so the caller may skip.
-	assert.False(t, f.e.codexIndexSessionNameChanged(f.path),
+	assert.False(t, f.e.codexIndexSessionNameChanged(t.Context(), f.path),
 		"unchanged title must not report a change")
 
 	// Title-only rename whose index mtime lands at or below the stored
@@ -11592,7 +12169,7 @@ func TestCodexIndexSessionNameChangedDetectsTitleRenameBelowStoredMtime(t *testi
 		parser.LookupCodexThreadName(f.path, f.uuid),
 		"live index must report the renamed title")
 
-	assert.True(t, f.e.codexIndexSessionNameChanged(f.path),
+	assert.True(t, f.e.codexIndexSessionNameChanged(t.Context(), f.path),
 		"title-only rename at or below stored watermark must report a change")
 }
 
@@ -11604,34 +12181,37 @@ func TestCodexIndexSessionNameChangedDetectsTitleRenameBelowStoredMtime(t *testi
 // forever — the full parse preserves the stored title, so the check could
 // never converge.
 func TestCodexIndexSessionNameChangedIgnoresAbsentIndexEntry(t *testing.T) {
+	t.Parallel()
 	t.Run("index file removed", func(t *testing.T) {
+		t.Parallel()
 		database := openTestDB(t)
 		f := seedCodexRenameCase(t, database)
 		idxPath := filepath.Join(f.root, parser.CodexSessionIndexFilename)
 		require.NoError(t, os.Remove(idxPath))
 
-		assert.False(t, f.e.codexIndexSessionNameChanged(f.path),
+		assert.False(t, f.e.codexIndexSessionNameChanged(t.Context(), f.path),
 			"a missing index must not report a stored title as renamed")
 	})
 
 	t.Run("index has no entry for this session", func(t *testing.T) {
+		t.Parallel()
 		database := openTestDB(t)
 		f := seedCodexRenameCase(t, database)
 		writeCodexIndexForTest(t, f.root,
 			"99999999-8888-7777-6666-555555555555", "Other Session",
 			time.Unix(0, f.effectiveMtime))
 
-		assert.False(t, f.e.codexIndexSessionNameChanged(f.path),
+		assert.False(t, f.e.codexIndexSessionNameChanged(t.Context(), f.path),
 			"an index without this session's entry must not report a rename")
 	})
 }
 
 func TestCodexStoredNameDiffersPreservesMissingSemantics(t *testing.T) {
 	database := openTestDB(t)
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID: "codex:null-name", Project: "p", Machine: "host", Agent: "codex",
 	}))
-	require.NoError(t, database.UpsertSession(db.Session{
+	require.NoError(t, database.UpsertSession(t.Context(), db.Session{
 		ID: "codex:stored-name", Project: "p", Machine: "host", Agent: "codex",
 		SessionName: strPtr("Stored Title"),
 	}))
@@ -11669,7 +12249,7 @@ func TestCodexStoredNameDiffersPreservesMissingSemantics(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, e.codexStoredNameDiffersBySessionID(
-				tt.sessionID, tt.indexTitle, tt.missingDiffers,
+				t.Context(), tt.sessionID, tt.indexTitle, tt.missingDiffers,
 			))
 		})
 	}
@@ -11678,9 +12258,10 @@ func TestCodexStoredNameDiffersPreservesMissingSemantics(t *testing.T) {
 func TestEngine_ClassifyPathsProviderRemoveSkipsMissingGeminiSource(
 	t *testing.T,
 ) {
+	t.Parallel()
 	db := openTestDB(t)
 	geminiDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentGemini: {geminiDir},
 		},
@@ -11700,9 +12281,10 @@ func TestEngine_ClassifyPathsProviderRemoveSkipsMissingGeminiSource(
 func TestEngine_ClassifyPathsProviderSidecarKeepsExistingGeminiSources(
 	t *testing.T,
 ) {
+	t.Parallel()
 	db := openTestDB(t)
 	geminiDir := t.TempDir()
-	engine := NewEngine(db, EngineConfig{
+	engine := NewEngine(t.Context(), db, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentGemini: {geminiDir},
 		},
@@ -11770,4 +12352,221 @@ func TestProviderChangedPathForceParseGeminiMetadata(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestProviderChangedPathForceParseHermesStateEvent(t *testing.T) {
+	t.Parallel()
+	home := filepath.Join("root", "profile#one")
+	stateDB := filepath.Join(home, "state.db")
+	tests := []struct {
+		name       string
+		sourcePath string
+		eventPath  string
+		eventKind  string
+		want       bool
+	}{
+		{
+			name:       "orphan transcript under a directory named with # is not forced",
+			sourcePath: filepath.Join(home, "sessions", "orphan.jsonl"),
+			eventPath:  stateDB,
+			eventKind:  "write",
+			want:       false,
+		},
+		{
+			// A transcript event resolves to the session's state.db member
+			// when the database owns that session.
+			name:       "transcript event resolving to its state.db member stays forced",
+			sourcePath: stateDB + "#member",
+			eventPath:  filepath.Join(home, "sessions", "member.jsonl"),
+			eventKind:  "write",
+			want:       true,
+		},
+		{
+			name:       "orphan transcript remove keeps the force",
+			sourcePath: filepath.Join(home, "sessions", "orphan.jsonl"),
+			eventPath:  stateDB,
+			eventKind:  "remove",
+			want:       true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := providerChangedPathForceParse(
+				parser.AgentHermes, tt.sourcePath, tt.eventPath, tt.eventKind,
+				parser.ProviderMigrationProviderAuthoritative,
+			)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestOpenCodeUsageOnlyArchiveRejectsOrdinalReuse(t *testing.T) {
+	t.Parallel()
+	// A source that lost a message and gained a later one can present a new
+	// row at the vanished ordinal with larger token counts. Identity comes
+	// from the storage message ID, so the replacement does not match.
+	stored := []db.Message{{
+		Ordinal: 3, Role: "assistant", SourceUUID: "msg_lost",
+		Model:      "model-a",
+		TokenUsage: []byte(`{"input_tokens":300,"output_tokens":200}`),
+	}}
+	parsed := []db.Message{{
+		Ordinal: 3, Role: "assistant", SourceUUID: "msg_new",
+		Model:      "model-a",
+		TokenUsage: []byte(`{"input_tokens":500,"output_tokens":400}`),
+	}}
+
+	require.True(t, openCodeUsageOnlyArchiveLooksIncomplete(parsed, stored),
+		"a different message at the same ordinal cannot replace stored usage")
+}
+
+func TestOpenCodeUsageOnlyArchiveRejectsReplacedSubagentLink(t *testing.T) {
+	t.Parallel()
+	stored := []db.Message{{
+		Ordinal: 3, Role: "assistant", SourceUUID: "msg_a", Model: "model-a",
+		ToolCalls: []db.ToolCall{{
+			ToolName: "subagent", Category: "Task",
+			ToolUseID: "call-1", SubagentSessionID: "child-1",
+		}},
+	}}
+	parsed := []db.Message{{
+		Ordinal: 3, Role: "assistant", SourceUUID: "msg_a", Model: "model-a",
+		ToolCalls: []db.ToolCall{{
+			ToolName: "subagent", Category: "Task",
+			ToolUseID: "call-2", SubagentSessionID: "child-2",
+		}},
+	}}
+
+	require.True(t, openCodeUsageOnlyArchiveLooksIncomplete(parsed, stored),
+		"a same-count replacement cannot drop a retained delegation link")
+}
+
+func TestOpenCodeUsageOnlyPreservesModelWithoutTokens(t *testing.T) {
+	t.Parallel()
+	stored := []db.Message{{Role: "assistant", Ordinal: 0, SourceUUID: "message-a", Model: "model-a"}}
+	parsed := []db.Message{{Role: "assistant", Ordinal: 0, SourceUUID: "message-a"}}
+	assert.True(t, openCodeUsageOnlyArchiveLooksIncomplete(parsed, stored))
+	parsed[0].Model = "model-b"
+	assert.False(t, openCodeUsageOnlyArchiveLooksIncomplete(parsed, stored), "a complete model correction remains allowed")
+}
+
+func TestReconcileWatchRootsAfterConstructorCancellation(t *testing.T) {
+	t.Parallel()
+	database := openTestDB(t)
+	root := t.TempDir()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	engine := NewEngine(ctx, database, EngineConfig{
+		AgentDirs: map[parser.AgentType][]string{parser.AgentClaude: {root}},
+		Machine:   "local",
+	})
+	t.Cleanup(engine.Close)
+	cancel()
+	require.NoError(t, engine.ReconcileWatchRoots(t.Context(), []string{root}, false))
+	assert.True(t, engine.LastReconciliationResult().Complete)
+}
+
+func TestProviderStoredFreshnessDecision(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                         string
+		agent                        parser.AgentType
+		mtime                        int64
+		required, changedHash, stale bool
+		project                      string
+		want                         bool
+		wantReads                    int32
+	}{
+		{name: "optional hash with matching stats", agent: parser.AgentVibe, mtime: 100, want: true},
+		{name: "stat mismatch rejects before hash", agent: parser.AgentOpenCode, mtime: 200, required: true},
+		{name: "required matching hash", agent: parser.AgentOpenCode, mtime: 100, required: true, want: true, wantReads: 1},
+		{name: "required changed hash", agent: parser.AgentOpenCode, mtime: 100, required: true, changedHash: true, wantReads: 1},
+		{name: "hash overrides shared stat", agent: parser.AgentHermes, mtime: 200, want: true, wantReads: 1},
+		{name: "stale data version", agent: parser.AgentVibe, mtime: 100, stale: true},
+		{name: "project needs reparse", agent: parser.AgentVibe, mtime: 100, project: "_home_user_app"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			archive := openTestDB(t)
+			const path = "/data/source"
+			stored := db.VirtualContainerMemberFreshness{Agent: string(tc.agent), Project: "app", MTimeNS: 100, Hash: "digest", DataVersion: db.CurrentDataVersion()}
+			if tc.project != "" {
+				stored.Project = tc.project
+			}
+			if tc.stale {
+				stored.DataVersion = 0
+			}
+			require.NoError(t, archive.Update(t.Context(), func(tx *sql.Tx) error {
+				_, err := tx.ExecContext(t.Context(), `INSERT INTO sessions
+					(id, project, agent, file_path, file_size, file_mtime, file_hash, data_version)
+					VALUES ('session', ?, ?, ?, 0, ?, ?, ?)`, stored.Project, stored.Agent, path, stored.MTimeNS, stored.Hash, stored.DataVersion)
+				return err
+			}))
+			reads := countSessionFileHashReads(t, archive)
+			fp := parser.SourceFingerprint{MTimeNS: tc.mtime, Hash: "digest"}
+			if tc.changedHash {
+				fp.Hash = "changed"
+			}
+			e := &Engine{db: archive}
+			unchanged := e.providerSourceUnchangedInDB(t.Context(), parser.SourceRef{Provider: tc.agent, DisplayPath: path}, fp,
+				parser.ProviderSyncSemantics{FingerprintHashRequiredForFreshness: tc.required}, nil)
+			assert.Equal(t, tc.want, unchanged)
+			assert.Equal(t, tc.wantReads > 0, reads.Load() > 0,
+				"whether the freshness check reads the stored hash")
+		})
+	}
+}
+
+// countSessionFileHashReads counts statement compilations that read
+// sessions.file_hash. Serving readers cache prepared statements, so repeated
+// executions of the same SQL count once: use it to tell whether a path reads
+// the hash at all, not how many times it runs a query.
+func countSessionFileHashReads(t *testing.T, archive *db.DB) *atomic.Int32 {
+	t.Helper()
+	reads := &atomic.Int32{}
+	reader := archive.Reader().(interface {
+		Conn(context.Context) (*sql.Conn, error)
+	})
+	conn, err := reader.Conn(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, conn.Raw(func(raw any) error {
+		raw.(interface {
+			RegisterAuthorizer(func(int, string, string, string) int)
+		}).RegisterAuthorizer(func(op int, table, column, _ string) int {
+			if op == sqlite3.SQLITE_READ && table == "sessions" && column == "file_hash" {
+				reads.Add(1)
+			}
+			return sqlite3.SQLITE_OK
+		})
+		return nil
+	}))
+	require.NoError(t, conn.Close())
+	return reads
+}
+
+func TestDBBackedProcessingFailureCountsWithoutLosingDiscovery(t *testing.T) {
+	t.Parallel()
+	const agent parser.AgentType = "baseline-db-backed"
+	root := t.TempDir()
+	path := filepath.Join(root, "failed.db")
+	provider := &baselineDBBackedProvider{
+		Def:         parser.AgentDef{Type: agent},
+		Caps:        parser.Capabilities{Source: parser.SourceCapabilities{StreamingDiscovery: parser.CapabilitySupported}},
+		sources:     []parser.SourceRef{{Provider: agent, Key: path, DisplayPath: path, FingerprintKey: path}},
+		parseErrKey: path, fingerprintCalls: make(map[string]int), parseCalls: make(map[string]int),
+	}
+	engine := NewEngine(t.Context(), openTestDB(t), EngineConfig{
+		AgentDirs: map[parser.AgentType][]string{agent: {root}}, Machine: "local",
+		ProviderFactories: []parser.ProviderFactory{baselineDBBackedFactory{provider: provider}},
+	})
+	t.Cleanup(engine.Close)
+	stats := SyncStats{}
+	aborted := engine.syncProviderDBBackedAgent(t.Context(), agent, string(agent), syncWriteDefault, false, newRootSyncScope([]string{root}), &stats, func(int, int) {})
+	require.False(t, aborted)
+	require.Equal(t, 1, stats.Failed)
+	require.Equal(t, 1, stats.providerFailures)
+	require.True(t, stats.AuthoritativeDiscoveryComplete())
+	stats.providerFailures++
+	require.False(t, stats.AuthoritativeDiscoveryComplete())
 }

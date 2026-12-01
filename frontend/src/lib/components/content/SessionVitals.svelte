@@ -1,45 +1,75 @@
 <!-- ABOUTME: Session Vital Signs panel — replaces ActivityMinimap on the right column. -->
 <script lang="ts">
+  import { errorTelemetry } from "../../utils/error-telemetry.js";
   import { onDestroy } from "svelte";
-  import { CopyButton, Tooltip } from "@kenn-io/kit-ui";
+  import { Chip, CopyButton, overlayScrollbars, Tooltip } from "@kenn-io/kit-ui";
   import { sessionTiming } from "../../stores/sessionTiming.svelte.js";
   import { liveTick } from "../../stores/liveTick.svelte.js";
-  import { fetchSessionTiming } from "../../api/timing.js";
+  import { getApiV1SessionsByIdTiming as fetchSessionTiming } from "../../api/generated/sessions/sessions.js";
   import { isAbortError } from "../../api/runtime.js";
   import { formatDuration } from "../../utils/duration.js";
   import { categoryToken } from "../../utils/categoryToken.js";
+  import { activityToken, type ActivityKind } from "../../utils/activityToken.js";
+  import { callsHaveTiming, turnHasCategory } from "../../utils/timing.js";
   import { displayToolName } from "../../utils/toolDisplay.js";
   import { ui } from "../../stores/ui.svelte.js";
   import { m } from "../../i18n/index.js";
-  import { formatNumber } from "../../utils/format.js";
+  import { formatNumber, formatCount } from "../../utils/format.js";
   import type {
-    CallTiming,
-    SessionTiming,
-    TurnTiming,
-  } from "../../api/types/timing.js";
+    DbCallTiming as CallTiming,
+    DbSessionTiming as SessionTiming,
+    DbTurnActivity as TurnActivity,
+    DbTurnTiming as TurnTiming,
+  } from "../../api/generated/index.js";
   import ActivityLane from "./ActivityLane.svelte";
   import RecallPanel from "./RecallPanel.svelte";
   import CallRow from "./CallRow.svelte";
   import CallGroup from "./CallGroup.svelte";
   import SubagentCalls from "./SubagentCalls.svelte";
-  import { ChevronRightIcon, XIcon } from "../../icons.js";
+  import { ChevronRightIcon, GitPullRequestIcon, XIcon } from "../../icons.js";
+  import { displayPRLinks } from "../../utils/prLinks.js";
   import { LatestRead } from "../../utils/latest-read.js";
   import type { Session } from "../../api/types/core.js";
 
   interface Props {
     sessionId: string;
     session: Session | undefined;
+    /** Called when a label chip is clicked; chips are static without it. */
+    onFilterLabel?: (label: string) => void;
   }
 
-  let { sessionId, session }: Props = $props();
+  let { sessionId, session, onFilterLabel }: Props = $props();
+
+  let prLinks = $derived(displayPRLinks(session?.pr_links));
+  let labels = $derived(session?.labels ?? []);
 
   $effect(() => {
     void sessionTiming.load(sessionId);
   });
 
   let timing = $derived(sessionTiming.timing);
+  let measuredCategories = $derived(new Set(
+    timing?.turns.flatMap((turn) => turn.calls)
+      .filter((call) => call.duration_ms != null)
+      .map((call) => call.category),
+  ));
+  let measuredRows = $derived(timing?.by_category.filter((cat) => measuredCategories.has(cat.category)) ?? []);
+  let showCallTiming = $derived(!!timing && callsHaveTiming(timing));
+  let toolTimeMeasured = $derived(timing?.tool_call_count === 0 || measuredCategories.size > 0);
+  let activityKinds: { kind: ActivityKind; label: string }[] = $derived([
+    { kind: "tool", label: m.session_vitals_activity_tool() },
+    { kind: "unattributed", label: m.session_vitals_activity_unattributed() },
+  ]);
 
   let categoryFilter = $state<string | null>(null);
+
+  // The panel stays mounted across sessions. A filter belongs to the session
+  // it was set on; carried over, it could dim a session whose Time spent
+  // section (and its clear control) is hidden.
+  $effect.pre(() => {
+    void sessionId;
+    categoryFilter = null;
+  });
 
   function toggleCategory(cat: string) {
     categoryFilter = categoryFilter === cat ? null : cat;
@@ -109,7 +139,7 @@
       nextPending.add(sid);
       pendingSubagentIds = nextPending;
       try {
-        const t = await fetchSessionTiming(sid, signal);
+        const t = await fetchSessionTiming({ id: sid }, { signal });
         if (
           !t ||
           ownerSessionId !== sessionId ||
@@ -168,12 +198,39 @@
     );
   }
 
-  /** Wall-clock elapsed for the running tail turn, recomputed on
-   *  each `liveTick.now`. Returns 0 when no turn is running. */
   function liveElapsedFor(turn: TurnTiming): number {
     const start = new Date(turn.started_at).getTime();
     if (Number.isNaN(start)) return 0;
     return Math.max(0, liveTick.now - start);
+  }
+
+  function activityDuration(activity: TurnActivity): number {
+    if (!activity.running) return activity.duration_ms;
+    const start = new Date(activity.started_at).getTime();
+    if (Number.isNaN(start)) return activity.duration_ms;
+    return Math.max(activity.duration_ms, liveTick.now - start, 0);
+  }
+
+  function activityValue(
+    activity: TurnActivity,
+    kind: ActivityKind,
+    durationMs: number,
+  ): number {
+    if (kind !== "unattributed") return activity[`${kind}_ms`];
+    return Math.max(
+      0,
+      durationMs - activity.tool_ms,
+    );
+  }
+
+  function activityTotal(kind: ActivityKind): number {
+    if (!timing || timing.activity.length === 0) {
+      return timing?.activity_totals[`${kind}_ms`] ?? 0;
+    }
+    return timing.activity.reduce((total, activity) => {
+      const durationMs = activityDuration(activity);
+      return total + activityValue(activity, kind, durationMs);
+    }, 0);
   }
 
   function turnForCall(call: CallTiming): TurnTiming | undefined {
@@ -188,18 +245,7 @@
     if (turn) ui.scrollToOrdinal(turn.ordinal);
   }
 
-  // Bar width for one call, scaled against the longest call duration
-  // in the supplied session's scope. The slowest call fills the bar;
-  // everything else is relative to it, so call-vs-call comparisons are
-  // legible even in long sessions where any single call is a tiny
-  // fraction of total wall-clock. Parallel siblings (duration_ms ==
-  // null) use the parent turn's duration both when computing the max
-  // and when scaling each row, so a turn whose only signal lives at
-  // the group level still contributes meaningfully.
-  //
-  // The max is memoized per SessionTiming reference: callBarPct runs
-  // once per rendered row, and recomputing the max each time would
-  // be O(n²) across the call list.
+  // Cache the largest measured call once per timing snapshot.
   const maxCallMsCache = new WeakMap<SessionTiming, number>();
 
   function maxCallMs(t: SessionTiming): number {
@@ -207,9 +253,8 @@
     if (cached !== undefined) return cached;
     let max = 0;
     for (const turn of t.turns) {
-      const turnFallback = turn.duration_ms ?? 0;
       for (const call of turn.calls) {
-        const d = call.duration_ms ?? turnFallback;
+        const d = call.duration_ms ?? 0;
         if (d > max) max = d;
       }
     }
@@ -220,27 +265,10 @@
   function callBarPct(c: CallTiming, t: SessionTiming): number {
     const maxMs = maxCallMs(t);
     if (maxMs <= 0) return 0;
-    let dur = c.duration_ms;
-    if (dur == null) {
-      const turn = t.turns.find((tt) => tt.calls.includes(c));
-      dur = turn?.duration_ms ?? 0;
-    }
+    const dur = c.duration_ms ?? 0;
     if (dur <= 0) return 0;
     const pct = (dur / maxMs) * 100;
     return Math.min(100, Math.max(pct, 4));
-  }
-
-  function turnHeaderBarPct(
-    turn: TurnTiming,
-    t: SessionTiming,
-  ): number {
-    if (turn.duration_ms == null || t.total_duration_ms <= 0) {
-      return 0;
-    }
-    return Math.min(
-      100,
-      (turn.duration_ms / t.total_duration_ms) * 100,
-    );
   }
 
   // Timeline-lane geometry. Both endpoints are in epoch-ms; the duration
@@ -280,17 +308,16 @@
     return `${turn.primary_category} · ${dur}`;
   }
 
+  let titlebarEl = $state<HTMLElement>();
+
   function scrollToTurn(turn: TurnTiming) {
     ui.scrollToOrdinal(turn.ordinal);
   }
 </script>
 
-<div class="vital">
-  <header class="vital-titlebar">
-    <div>
-      <div class="vital-title">{m.session_vitals_title()}</div>
-      <div class="vital-subtitle">{m.session_vitals_subtitle()}</div>
-    </div>
+<div class="vital" {@attach overlayScrollbars({ axis: "y", insetTop: titlebarEl })}>
+  <header class="vital-titlebar" bind:this={titlebarEl}>
+    <div class="vital-title">{m.session_vitals_title()}</div>
     <button
       type="button"
       class="vital-close"
@@ -369,18 +396,73 @@
               />
             {/if}
           </div>
+          {#if prLinks.length > 0}
+            <div class="context-row">
+              <div class="context-text">
+                <div class="context-label">
+                  {m.session_vitals_pull_requests()}
+                </div>
+                <ul class="context-list">
+                  {#each prLinks as link (link.href)}
+                    <li>
+                      <a
+                        class="context-value context-link"
+                        href={link.href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={m.session_vitals_open_pull_request({ pr: link.label })}
+                      >
+                        <GitPullRequestIcon size="11" strokeWidth="2" aria-hidden="true" />
+                        <bdi dir="ltr">{link.label}</bdi>
+                      </a>
+                    </li>
+                  {/each}
+                </ul>
+              </div>
+            </div>
+          {/if}
+          {#if labels.length > 0}
+            <div class="context-row">
+              <div class="context-text">
+                <div class="context-label">
+                  {m.session_vitals_labels()}
+                </div>
+                <div class="context-chips">
+                  {#each labels as label (label)}
+                    {#if onFilterLabel}
+                      <Chip
+                        size="xs"
+                        tone="neutral"
+                        uppercase={false}
+                        interactive
+                        title={m.session_vitals_filter_by_label({ label })}
+                        onclick={() => onFilterLabel(label)}
+                      >{label}</Chip>
+                    {:else}
+                      <Chip
+                        size="xs"
+                        tone="neutral"
+                        uppercase={false}
+                        title={label}
+                      >{label}</Chip>
+                    {/if}
+                  {/each}
+                </div>
+              </div>
+            </div>
+          {/if}
         </div>
       {/if}
       {#if timing}
         <div class="stat-grid">
           <div>
             <div class="lbl">{m.session_vitals_tool_calls()}</div>
-            <div class="val">{timing.tool_call_count}</div>
+            <div class="val">{formatCount(timing.tool_call_count)}</div>
           </div>
           <div>
             <div class="lbl">{m.session_vitals_tool_time()}</div>
-            <div class="val" class:live={timing.running}>
-              {formatDuration(timing.tool_duration_ms)}{timing.running ? "+" : ""}
+            <div class="val" class:unmeasured={!toolTimeMeasured}>
+              {toolTimeMeasured ? formatDuration(timing.tool_duration_ms) : m.session_vitals_not_measured()}
             </div>
           </div>
           <div>
@@ -396,16 +478,16 @@
                 {displayToolName(slowest)} · {formatDuration(slowest.duration_ms ?? 0)}
               </button>
             {:else}
-              <div class="val slow">—</div>
+              <div class="val empty">—</div>
             {/if}
           </div>
           <div>
             <div class="lbl">{m.session_vitals_turns()}</div>
-            <div class="val">{timing.turn_count}</div>
+            <div class="val">{formatCount(timing.turn_count)}</div>
           </div>
           <div>
             <div class="lbl">{m.session_vitals_subagents()}</div>
-            <div class="val">{timing.subagent_count}</div>
+            <div class="val">{formatCount(timing.subagent_count)}</div>
           </div>
         </div>
       {/if}
@@ -415,7 +497,45 @@
   <RecallPanel {sessionId} />
 
   {#if timing}
-    {#if timing.by_category.length > 0}
+    <section class="v-section activity-section">
+      <header class="v-h">
+        <span>{m.session_vitals_activity()}</span>
+      </header>
+      <p class="activity-hint">{m.session_vitals_activity_hint()}</p>
+      <div class="activity-totals">
+        {#each activityKinds as { kind, label } (kind)}
+          <span>
+            <span class="legend-dot" style="background: {activityToken(kind)};"></span>
+            {label} · {kind === "tool" && !toolTimeMeasured ? m.session_vitals_not_measured() : formatDuration(activityTotal(kind))}
+          </span>
+        {/each}
+      </div>
+      {#each timing.activity as activity, index (activity.message_id)}
+        {@const durationMs = activityDuration(activity)}
+        <button
+          type="button"
+          class="agg-row activity-row"
+          data-activity-ordinal={activity.ordinal}
+          aria-label={m.session_vitals_activity_turn({ ordinal: formatNumber(index + 1), duration: formatDuration(durationMs) })}
+          onclick={() => ui.scrollToOrdinal(activity.ordinal)}
+        >
+          <span class="agg-name">{formatNumber(index + 1)}</span>
+          <span class="activity-track">
+            {#each activityKinds as { kind, label } (kind)}
+              {@const valueMs = activityValue(activity, kind, durationMs)}
+              <span
+                data-activity-kind={kind}
+                title={`${label} · ${formatDuration(valueMs)}`}
+                style="width: {(valueMs / Math.max(durationMs, 1)) * 100}%; background: {activityToken(kind)};"
+              ></span>
+            {/each}
+          </span>
+          <span class="agg-val">{formatDuration(durationMs)}</span>
+        </button>
+      {/each}
+    </section>
+
+    {#if measuredRows.length > 0}
       <section class="v-section">
         <header class="v-h">
           <span>{m.session_vitals_time_spent()}</span>
@@ -430,11 +550,12 @@
                 <XIcon size="10" strokeWidth="2.4" aria-hidden="true" />
               </span>
             </button>
-          {:else}
-            <span class="v-meta">{m.session_vitals_completed_turns_hint()}</span>
           {/if}
         </header>
-        {#each timing.by_category as cat (cat.category)}
+        {#if !categoryFilter}
+          <p class="v-hint">{m.session_vitals_completed_turns_hint()}</p>
+        {/if}
+        {#each measuredRows as cat (cat.category)}
           {@const isActive = categoryFilter === cat.category}
           {@const isDimmed = categoryFilter !== null && !isActive}
           <button
@@ -462,8 +583,8 @@
       <section class="v-section">
         <header class="v-h">
           <span>{m.session_vitals_timeline()}</span>
-          <span class="v-meta">{m.session_vitals_click_marks_to_scroll()}</span>
         </header>
+        <p class="v-hint">{m.session_vitals_click_marks_to_scroll()}</p>
 
         <div class="lane-row">
           <span class="lane-label">{m.session_vitals_turns()}</span>
@@ -473,7 +594,7 @@
               <button
                 class="lane-mark"
                 class:live={isLive}
-                class:dimmed={categoryFilter !== null && t.primary_category !== categoryFilter}
+                class:dimmed={categoryFilter !== null && !turnHasCategory(t, categoryFilter)}
                 style="left: {turnLeftPct(t)}%; width: {turnWidthPct(t)}%; {isLive
                   ? ''
                   : `background: ${categoryToken(t.primary_category)};`}"
@@ -498,7 +619,7 @@
           >
             <span class="lane-label">{cat.category}</span>
             <span class="lane-track">
-              {#each timing.turns.filter((tt) => tt.primary_category === cat.category) as t (t.message_id)}
+              {#each timing.turns.filter((tt) => turnHasCategory(tt, cat.category)) as t (t.message_id)}
                 {@const isLive = t.duration_ms == null}
                 <button
                   class="lane-mark"
@@ -565,28 +686,30 @@
             <span class="v-meta">
               {m.session_vitals_calls_summary({
                 count: timing.tool_call_count,
-                countLabel: formatNumber(timing.tool_call_count),
+                countLabel: formatCount(timing.tool_call_count),
                 runningCount: timing.running ? 1 : 0,
               })}
             </span>
           </button>
         </header>
         {#if ui.vitalsCallsExpanded}
-          <div class="scale-axis">
-            <span>0</span>
-            <span>{formatDuration(timing.total_duration_ms / 4)}</span>
-            <span>{formatDuration(timing.total_duration_ms / 2)}</span>
-            <span
-              >{formatDuration(
-                (3 * timing.total_duration_ms) / 4,
-              )}</span
-            >
-            <span class:now={timing.running}
-              >{timing.running
-                ? m.session_vitals_now()
-                : formatDuration(timing.total_duration_ms)}</span
-            >
-          </div>
+          {#if showCallTiming}
+            <div class="scale-axis">
+              <span>0</span>
+              <span>{formatDuration(timing.total_duration_ms / 4)}</span>
+              <span>{formatDuration(timing.total_duration_ms / 2)}</span>
+              <span
+                >{formatDuration(
+                  (3 * timing.total_duration_ms) / 4,
+                )}</span
+              >
+              <span class:now={timing.running}
+                >{timing.running
+                  ? m.session_vitals_now()
+                  : formatDuration(timing.total_duration_ms)}</span
+              >
+            </div>
+          {/if}
           <div class="calls">
             {#each timing.turns as turn (turn.message_id)}
               {@const isLive =
@@ -602,6 +725,7 @@
                   isSlow={isSlowCall(call)}
                   {isLive}
                   liveDurationMs={liveElapsed}
+                  showTiming={showCallTiming}
                   dimmed={categoryFilter !== null &&
                     call.category !== categoryFilter}
                   isSubagentExpanded={!!call.subagent_session_id &&
@@ -626,14 +750,12 @@
               {:else}
                 <CallGroup
                   calls={turn.calls}
-                  groupDurationMs={turn.duration_ms}
                   barScalePct={(c) => callBarPct(c, timing)}
-                  headerBarPct={turnHeaderBarPct(turn, timing)}
                   {isLive}
                   liveDurationMs={liveElapsed}
+                  showTiming={showCallTiming}
                   isSlow={isSlowCall}
-                  dimmed={categoryFilter !== null &&
-                    turn.primary_category !== categoryFilter}
+                  dimmed={categoryFilter !== null && !turnHasCategory(turn, categoryFilter)}
                   onCallClick={() => ui.scrollToOrdinal(turn.ordinal)}
                   onSubagentExpand={(c) => {
                     void toggleSubagent(c);
@@ -659,7 +781,7 @@
       </section>
     {/if}
   {:else if sessionTiming.error}
-    <p class="v-error">{sessionTiming.error}</p>
+    <p class="v-error" {@attach errorTelemetry("session")}>{sessionTiming.error}</p>
   {/if}
 </div>
 
@@ -692,13 +814,6 @@
     line-height: 1.2;
   }
 
-  .vital-subtitle {
-    color: var(--text-muted);
-    font-size: 10px;
-    line-height: 1.2;
-    margin-top: 1px;
-  }
-
   .vital-close {
     width: 26px;
     height: 26px;
@@ -725,26 +840,45 @@
     padding: 12px 14px 14px;
     border-bottom: 1px solid var(--border-muted);
   }
-  .v-section:last-child { border-bottom: 0; }
+  .v-section:last-of-type { border-bottom: 0; }
 
   .v-h {
     color: var(--text-muted);
-    font-size: 9px;
+    font-size: 10.5px;
     text-transform: uppercase;
-    letter-spacing: 0.6px;
+    letter-spacing: 0.05em;
     margin-bottom: 9px;
-    font-weight: 500;
+    font-weight: 600;
     display: flex;
     justify-content: space-between;
-    align-items: center;
+    align-items: baseline;
+    gap: 12px;
+  }
+  .v-h > span:first-child {
+    white-space: nowrap;
   }
 
   .v-meta {
     color: var(--text-muted);
-    font-size: 9px;
-    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 400;
+    font-family: var(--font-sans);
+    font-variant-numeric: tabular-nums;
     text-transform: none;
     letter-spacing: 0;
+    text-align: right;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* A section hint gets its own line under the heading and wraps, so the
+     whole instruction stays readable in the narrow panel. */
+  .v-hint {
+    margin: -4px 0 8px;
+    color: var(--text-muted);
+    font-size: 11px;
+    line-height: 1.4;
   }
   .v-meta.live {
     color: var(--running-fg);
@@ -757,7 +891,6 @@
     margin-bottom: 12px;
     padding-bottom: 11px;
     border-bottom: 1px solid var(--border-muted);
-    font-family: var(--font-mono);
   }
 
   .context-row {
@@ -777,18 +910,20 @@
     opacity: 1;
   }
 
+  /* Labels and values read as sans text: the repository, worktree, and
+     pull requests share one face with the counts below them, so the value
+     column does not switch between mono and sans. */
   .context-label {
     color: var(--text-muted);
-    font-size: 9px;
-    margin-bottom: 2px;
-    text-transform: uppercase;
-    letter-spacing: 0.4px;
+    font-size: 11px;
+    margin-bottom: 1px;
   }
 
   .context-value {
     overflow: hidden;
     color: var(--text-primary);
-    font-size: 10px;
+    font-family: var(--font-sans);
+    font-size: 12px;
     line-height: 1.35;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -801,6 +936,47 @@
 
   .context-tooltip {
     min-width: 0;
+  }
+
+  .context-list {
+    display: grid;
+    gap: 2px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .context-link {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--accent-blue);
+    text-decoration: none;
+  }
+
+  .context-link :global(svg) {
+    flex-shrink: 0;
+  }
+
+  .context-link bdi {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .context-link:hover,
+  .context-link:focus-visible {
+    text-decoration: underline;
+  }
+
+  .context-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .context-chips :global(.kit-chip) {
+    max-width: 100%;
   }
 
   .context-tooltip :global(.kit-tooltip-trigger) {
@@ -818,21 +994,33 @@
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: var(--space-4);
-    font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 12px;
   }
   .stat-grid .lbl {
     color: var(--text-muted);
-    font-size: 9px;
-    margin-bottom: 2px;
-    text-transform: uppercase;
-    letter-spacing: 0.4px;
+    font-size: 11px;
+    margin-bottom: 1px;
   }
-  .stat-grid .val { color: var(--text-primary); }
+  /* The label strings are lowercase; show them in sentence case. */
+  .stat-grid .lbl::first-letter,
+  .context-label::first-letter {
+    text-transform: uppercase;
+  }
+  /* Values share one face: the UI sans with tabular figures. Monospace
+     stays for identifiers and paths (repository, worktree, tool names). */
+  .stat-grid .val {
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-variant-numeric: tabular-nums;
+  }
   .stat-grid .val.slow { color: var(--slow-fg); }
-  .stat-grid .val.live {
-    color: var(--running-fg);
-    animation: duration-pulse 1.6s ease-in-out infinite;
+  .stat-grid .val.empty { color: var(--text-muted); }
+  /* "Not measured" is an absence, not a reading: muted sans text, so it
+     does not pass for a value. */
+  .stat-grid .val.unmeasured {
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-weight: 400;
   }
   .stat-grid .val-link {
     background: transparent;
@@ -860,10 +1048,10 @@
   /* Time spent — aggregate rows */
   .agg-row {
     display: grid;
-    grid-template-columns: 48px 1fr 56px;
+    grid-template-columns: 52px 1fr auto;
     align-items: center;
     gap: 8px;
-    font-size: 10px;
+    font-size: 11px;
     margin-bottom: 5px;
     cursor: pointer;
     padding: 2px 4px;
@@ -890,7 +1078,10 @@
   .agg-name {
     font-family: var(--font-mono);
     color: var(--text-primary);
-    font-size: 9px;
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .agg-bar {
     height: 7px;
@@ -905,10 +1096,43 @@
     border-radius: 1px;
   }
   .agg-val {
-    font-family: var(--font-mono);
-    font-size: 10px;
+    min-width: 56px;
+    font-family: var(--font-sans);
+    font-size: 11px;
     color: var(--text-muted);
     text-align: right;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .activity-hint {
+    color: var(--text-muted);
+    font-size: 11px;
+    line-height: 1.4;
+    margin: -4px 0 8px;
+  }
+  .activity-totals {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    margin-bottom: 8px;
+    color: var(--text-muted);
+    font-size: 10px;
+  }
+  .activity-track {
+    display: flex;
+    min-width: 0;
+    height: 8px;
+    overflow: hidden;
+    border-radius: 1px;
+    background: var(--bg-inset);
+  }
+  .activity-track > span {
+    height: 100%;
+  }
+  .activity-row:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 2px;
   }
 
   .filter-chip {

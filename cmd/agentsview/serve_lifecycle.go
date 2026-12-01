@@ -4,13 +4,19 @@ package main
 
 import (
 	"context"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"go.kenn.io/agentsview/internal/apiclient"
+	"go.kenn.io/agentsview/internal/codexcloud"
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/kit/daemon"
 )
@@ -146,19 +152,24 @@ func pluralSuffix(count int) string {
 
 // runServeStatus reports whether a server owns this data dir, and where to
 // reach it. It always exits zero; the output distinguishes the states.
-func runServeStatus(cfg config.Config) {
+func runServeStatus(ctx context.Context, cfg config.Config) {
 	var readOnly *DaemonRuntime
-	if rt := FindDaemonRuntime(cfg.DataDir, cfg.AuthToken); rt != nil {
+	if rt := FindDaemonRuntime(ctx, cfg.DataDir, cfg.AuthToken); rt != nil {
 		if rt.ReadOnly {
 			readOnly = rt
 		} else {
 			for _, line := range serveStatusLines(rt) {
 				fmt.Println(line)
 			}
+			for _, line := range codexCloudStatusLines(
+				ctx, urlFromDaemonRuntime(rt), cfg.AuthToken,
+			) {
+				fmt.Println(line)
+			}
 			return
 		}
 	}
-	if rt, compatErr := findIncompatibleWritableDaemonRuntime(
+	if rt, compatErr := findIncompatibleWritableDaemonRuntime(ctx,
 		cfg.DataDir, cfg.AuthToken,
 	); rt != nil {
 		for _, line := range serveIncompatibleDaemonStatusLines(rt, compatErr) {
@@ -166,7 +177,7 @@ func runServeStatus(cfg config.Config) {
 		}
 		return
 	}
-	if IsDaemonStarting(cfg.DataDir) {
+	if IsDaemonStarting(ctx, cfg.DataDir) {
 		fmt.Println("agentsview is starting up.")
 		st := readStartupState(cfg.DataDir)
 		for _, line := range serveStartingStatusLines(st, time.Now()) {
@@ -183,7 +194,7 @@ func runServeStatus(cfg config.Config) {
 		}
 		return
 	}
-	if recs := liveDaemonRecords(cfg.DataDir); len(recs) > 0 {
+	if recs := liveDaemonRecords(ctx, cfg.DataDir); len(recs) > 0 {
 		fmt.Printf(
 			"agentsview process running (pid %d) but not responding "+
 				"to health checks.\n",
@@ -194,14 +205,81 @@ func runServeStatus(cfg config.Config) {
 	fmt.Println("No agentsview server is running.")
 }
 
+// codexCloudStatusTimeout bounds the codex-cloud status request.
+const codexCloudStatusTimeout = 5 * time.Second
+
+// codexCloudStatusLines reads the daemon's codex-cloud status rows. An
+// older daemon has no such route and adds no lines. A failure gets a plain
+// sentence; the request's own error is noise next to the daemon lines.
+func codexCloudStatusLines(ctx context.Context, baseURL, authToken string) []string {
+	unavailable := func(reason string) []string {
+		return []string{"  codex-cloud status unavailable: " + reason}
+	}
+	api, err := apiclient.NewHTTPClient(baseURL, authToken, &http.Client{Timeout: codexCloudStatusTimeout})
+	if err != nil {
+		return unavailable(fmt.Sprintf("the server address %s could not be used.", baseURL))
+	}
+	resp, err := api.GetAPIV1CodexCloudStatusWithResponse(ctx)
+	if resp == nil {
+		if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+			return unavailable(fmt.Sprintf("the server did not answer within %d seconds. It may be busy; "+
+				"run `agentsview serve status` again in a moment.", int(codexCloudStatusTimeout.Seconds())))
+		}
+		return unavailable("the server could not be reached. It may have just stopped; " +
+			"run `agentsview serve status` again to check.")
+	}
+	if resp.HTTPResponse != nil {
+		defer resp.HTTPResponse.Body.Close()
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return nil
+	case http.StatusUnauthorized:
+		if authToken == "" {
+			return unavailable("the server needs an auth token, and this command has none. " +
+				"Set auth_token in config.toml, or AGENTSVIEW_AUTH_TOKEN, to the server's token.")
+		}
+		return unavailable("the server did not accept this command's auth token. " +
+			"Check that auth_token in config.toml, or AGENTSVIEW_AUTH_TOKEN, matches the server's.")
+	default:
+		return unavailable(fmt.Sprintf("the server answered with HTTP status %d. The AgentsView log, "+
+			"debug.log in its data directory, may say why.", resp.StatusCode))
+	}
+	var rows []codexcloud.HomeStatus
+	if err := json.Unmarshal(resp.Body, &rows); err != nil {
+		return unavailable("the server's reply could not be read. " +
+			"The server may run a different AgentsView version than this command; " +
+			"after an upgrade, restart the server so both match.")
+	}
+	var lines []string
+	for _, row := range rows {
+		for _, line := range codexcloud.StatusLines(row) {
+			lines = append(lines, "  "+line)
+		}
+	}
+	return lines
+}
+
 // serveStatusLines renders the human-readable status of a discovered daemon.
 func serveStatusLines(rt *DaemonRuntime) []string {
 	lines := []string{
-		fmt.Sprintf("agentsview running at %s", urlFromDaemonRuntime(rt)),
-		fmt.Sprintf("  pid:     %d", rt.Record.PID),
+		"agentsview running at " + urlFromDaemonRuntime(rt),
 	}
+	if !rt.ReadOnly && rt.IdleTimeout != nil {
+		lifetime := "Stays running until agentsview daemon stop"
+		if *rt.IdleTimeout > 0 {
+			duration := rt.IdleTimeout.String()
+			if *rt.IdleTimeout%time.Minute == 0 {
+				duration = fmt.Sprintf("%dm", *rt.IdleTimeout/time.Minute)
+			}
+			lifetime = fmt.Sprintf("Exits after %s idle", duration)
+		}
+		lines = append(lines, "  "+lifetime)
+	}
+	lines = append(lines, fmt.Sprintf("  pid:     %d", rt.Record.PID))
 	if rt.Record.Version != "" {
-		lines = append(lines, fmt.Sprintf("  version: %s", rt.Record.Version))
+		lines = append(lines, "  version: "+rt.Record.Version)
 	}
 	if !rt.Record.StartedAt.IsZero() {
 		uptime := time.Since(rt.Record.StartedAt).Round(time.Second)
@@ -271,16 +349,14 @@ func serveIncompatibleDaemonStatusLines(
 
 // runServeStop terminates every agentsview server owning this data dir whose
 // identity it can confirm. A record is signalled only once its PID is confirmed
-// to be the recorded daemon -- either it answers the ping probe, or its process
-// start time predates the record (proving the PID was not reused by an
-// unrelated process). This keeps a hung-but-alive daemon stoppable while never
-// signalling a stale record whose PID belongs to something else.
-func runServeStop(cfg config.Config) {
-	records, _ := localWritableDaemonRecordsWithFallback(
+// to identify the recorded daemon in the caller's PID namespace. A matching
+// process identity also keeps a hung-but-alive daemon stoppable.
+func runServeStop(ctx context.Context, cfg config.Config) {
+	records, _ := localWritableDaemonRecordsWithFallback(ctx,
 		cfg.DataDir, cfg.AuthToken,
 	)
 	if len(records) == 0 {
-		if IsDaemonStarting(cfg.DataDir) {
+		if IsDaemonStarting(ctx, cfg.DataDir) {
 			fatal("serve stop: a server is starting; retry once it is ready")
 		}
 		fmt.Println("No agentsview server is running.")
@@ -311,7 +387,7 @@ func runServeStop(cfg config.Config) {
 	}
 }
 
-func stopDaemonRuntimeForUpgradeImpl(
+func stopDaemonRuntimeForUpgradeImpl(ctx context.Context,
 	cfg config.Config, rt *DaemonRuntime,
 ) error {
 	if rt == nil {
@@ -323,17 +399,37 @@ func stopDaemonRuntimeForUpgradeImpl(
 			rt.Record.PID,
 		)
 	}
+	// Reject a known port collision before taking down the incumbent. Its
+	// own bind endpoint, including a wildcard bind, is replaceable.
+	if cfg.PortExplicit && cfg.Port != 0 {
+		reusesEndpoint := cfg.Port == rt.Port && cfg.Host == rt.Host
+		if cfg.Port == rt.Port && !reusesEndpoint {
+			port := strconv.Itoa(cfg.Port)
+			requested, requestedErr := net.ResolveTCPAddr("tcp", net.JoinHostPort(cfg.Host, port))
+			incumbent, incumbentErr := net.ResolveTCPAddr("tcp", net.JoinHostPort(rt.Host, port))
+			if requestedErr == nil && incumbentErr == nil {
+				reusesEndpoint = (requested.IP.Equal(incumbent.IP) && requested.Zone == incumbent.Zone) ||
+					len(incumbent.IP) == 0 || incumbent.IP.IsUnspecified()
+			}
+		}
+		// A wider bind may also overlap an unrelated listener on the same port.
+		if !reusesEndpoint {
+			if _, err := prepareServeRuntimeConfig(ctx, cfg, serveRuntimeOptions{RequestedPort: cfg.Port}); err != nil {
+				return err
+			}
+		}
+	}
 	if err := stopDaemonProcess(rt.Record, serveStopGraceTimeout); err != nil {
 		return fmt.Errorf("stopping pid %d: %w", rt.Record.PID, err)
 	}
 	stopOrphanedCaddyChild(rt.Record)
-	return nil
+	return waitForStoppedDaemonWriter(ctx, cfg)
 }
 
-func stopWritableDaemonsForUpdate(
+func stopWritableDaemonsForUpdate(ctx context.Context,
 	cfg config.Config,
 ) (updateDaemonStopResult, error) {
-	records, _ := localWritableDaemonRecordsWithFallback(
+	records, _ := localWritableDaemonRecordsWithFallback(ctx,
 		cfg.DataDir, cfg.AuthToken,
 	)
 	var result updateDaemonStopResult
@@ -350,32 +446,28 @@ func stopWritableDaemonsForUpdate(
 		if !result.Stopped {
 			result.Host = rt.Host
 			result.Port = rt.Port
+			result.ExplicitPort = rt.ExplicitPort
 			result.RequireAuth = rt.RequireAuth
 			result.RequireAuthKnown = rt.RequireAuthKnown
 			result.NoSync = rt.NoSync
+			result.Persistent = rt.Persistent
 		}
-		if err := stopDaemonRuntimeForUpgrade(cfg, rt); err != nil {
+		if err := stopDaemonRuntimeForUpgrade(ctx, cfg, rt); err != nil {
 			return result, err
 		}
 		result.Stopped = true
 	}
-	if !result.Stopped && IsDaemonStarting(cfg.DataDir) {
-		return result, fmt.Errorf(
-			"agentsview server is starting; retry the update once it is ready",
-		)
+	if !result.Stopped && IsDaemonStarting(ctx, cfg.DataDir) {
+		return result, errors.New("agentsview server is starting; retry the update once it is ready")
 	}
 	return result, nil
 }
 
 // stopTargetConfirmed reports whether rec's live PID is safe to signal as the
-// recorded agentsview daemon. It accepts the target when the daemon answers the
-// ping probe, or, for a daemon that is alive but no longer answering, when the
-// process create time exactly matches the one recorded at startup. Either check
-// rules out a PID that an unrelated process reused after the record was
-// written.
-func stopTargetConfirmed(rec daemon.RuntimeRecord, authToken string) bool {
-	return daemonRecordPingConfirmed(rec, authToken) ||
-		processIdentityConfirmed(rec)
+// recorded agentsview daemon. A ping identifies the HTTP endpoint, but its PID
+// may identify a different process in the caller's PID namespace.
+func stopTargetConfirmed(rec daemon.RuntimeRecord, _ string) bool {
+	return processIdentityConfirmed(rec)
 }
 
 // daemonRecordPingConfirmed reports whether rec's PID answers the kit ping
@@ -398,22 +490,20 @@ func probeDaemonRecord(
 			Timeout:         500 * time.Millisecond,
 		},
 	)
-	return info, err == nil && info.PID == rec.PID
+	return info.PingInfo, err == nil && info.PID == rec.PID
 }
 
 // processIdentityConfirmed reports whether the process now holding rec.PID is
-// the same one that wrote the record, by matching the OS create time persisted
-// at startup against the live process's current create time.
+// the same one that wrote the record. Kit's v2 identity takes precedence when
+// present; older records use the persisted create time.
 func processIdentityConfirmed(rec daemon.RuntimeRecord) bool {
-	return processCreateTimeMatches(rec.PID, rec.Metadata[runtimeCreateTime])
+	return runtimeRecordIdentityState(rec) == processCreateTimeMatch
 }
 
 // processCreateTimeMatches reports whether pid's current OS create time equals
-// recordedMillis. The match is exact: the create time is fixed for a given
-// process, so a PID reused by a different process yields a different value and
-// is rejected -- there is no slack window an impostor could fall into. An empty
-// or unparseable recordedMillis (legacy, or unreadable at write time) returns
-// false.
+// recordedMillis. This is the compatibility check for startup snapshots,
+// managed children, and records without a Kit v2 identity. The match is exact.
+// An empty or unparseable recordedMillis returns false.
 func processCreateTimeMatches(pid int, recordedMillis string) bool {
 	return processCreateTimeStateForPID(
 		pid, recordedMillis,
@@ -448,7 +538,7 @@ func stopOrphanedCaddyChildWithWriter(
 	}
 	pid, err := strconv.Atoi(raw)
 	if err != nil || pid <= 0 {
-		return nil
+		return nil //nolint:nilerr // Invalid optional PID metadata cannot identify a process to stop.
 	}
 	if !daemon.ProcessAlive(pid) {
 		return nil
@@ -491,22 +581,29 @@ func caddyStopRecord(pid int, createTime string) daemon.RuntimeRecord {
 	}
 }
 
-// stopDaemonProcess signals the daemon to shut down, waits up to grace for it
-// to exit, then escalates to a forced kill. Before escalating it re-checks that
-// the live PID is still the recorded daemon, so a PID reused during the grace
-// wait is never killed. It cleans up the runtime record if the process leaves
-// one behind.
+// stopDaemonProcess confirms the local process identity before each signal,
+// asks the daemon to shut down, then escalates to a forced kill after grace.
+// It cleans up the runtime record if the process leaves one behind.
 func stopDaemonProcess(rec daemon.RuntimeRecord, grace time.Duration) error {
 	return stopDaemonProcessWithIdentity(
-		rec, grace, processCreateTimeStateForPID,
+		rec, grace, runtimeRecordIdentityState,
 	)
 }
 
 func stopDaemonProcessWithIdentity(
 	rec daemon.RuntimeRecord,
 	grace time.Duration,
-	identityStateForPID func(int, string) processCreateTimeState,
+	identityStateForRecord func(daemon.RuntimeRecord) processCreateTimeState,
 ) error {
+	switch identityStateForRecord(rec) {
+	case processCreateTimeMismatch:
+		removeRuntimeRecordFile(rec)
+		return nil
+	case processCreateTimeMatch:
+		// Only a matching local process identity authorizes the first signal.
+	default:
+		return processIdentityUnconfirmedError(rec, "before graceful shutdown")
+	}
 	proc, err := os.FindProcess(rec.PID)
 	if err != nil {
 		return fmt.Errorf("finding process: %w", err)
@@ -518,9 +615,7 @@ func stopDaemonProcessWithIdentity(
 		removeRuntimeRecordFile(rec)
 		return nil
 	}
-	identityState := identityStateForPID(
-		rec.PID, rec.Metadata[runtimeCreateTime],
-	)
+	identityState := identityStateForRecord(rec)
 	switch identityState {
 	case processCreateTimeMismatch:
 		// The PID is alive but its identity no longer matches the record: the
@@ -543,9 +638,7 @@ func stopDaemonProcessWithIdentity(
 		removeRuntimeRecordFile(rec)
 		return nil
 	}
-	identityState = identityStateForPID(
-		rec.PID, rec.Metadata[runtimeCreateTime],
-	)
+	identityState = identityStateForRecord(rec)
 	switch identityState {
 	case processCreateTimeMismatch:
 		// The daemon exited after SIGKILL and the PID was reused. The record

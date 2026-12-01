@@ -3,7 +3,8 @@ package capture
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
@@ -216,7 +217,7 @@ func runWithHooks(
 	}
 
 	streams := defaultStreams(opts.Streams)
-	child := runCaptureChild(state, opts, prepared, streams)
+	child := runCaptureChild(ctx, state, opts, prepared, streams)
 	result, reportErr := reportRun(
 		ctx, state, opts, child.execution,
 		child.preReportErr, child.preReportReason)
@@ -226,7 +227,7 @@ func runWithHooks(
 		result, reportErr)
 }
 
-func runCaptureChild(
+func runCaptureChild(ctx context.Context,
 	state *captureState,
 	opts RunOptions,
 	prepared preparedRun,
@@ -240,7 +241,7 @@ func runCaptureChild(
 	if opts.Provider == ProviderCodex {
 		marker = newCodexThreadMarker(state, prepared.limits.MaxLineBytes)
 	}
-	execution, childExitCode, started, childRunErr := runChild(
+	execution, childExitCode, started, childRunErr := runChild(ctx,
 		prepared.argv, env, prepared.childWorkDir, streams, marker)
 	state.manifest.Execution = execution
 	var preReportErr error
@@ -555,8 +556,7 @@ func finalize(
 	defer cancel()
 	persistedPaths, complete, err := state.loadPersistedSources(finalCtx)
 	if err != nil {
-		reason := reasonForError(err, ReasonIngestFailed)
-		return failureResult(state.manifest, reason, agentsViewVersion), err
+		return captureFailure(state, err, agentsViewVersion)
 	}
 	if complete {
 		return ingestCaptureResult(
@@ -641,19 +641,23 @@ func awaitQuiescentSources(
 	var previous []sourceSnapshot
 	var stableSince time.Time
 	foundRoot := state.manifest.SourceObserved
+	// searched records a completed provider-root lookup. Without one, a
+	// deadline says nothing about whether the session exists.
+	searched := false
 	missingRoot := false
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, finalizationError(foundRoot, missingRoot, err)
+			return nil, finalizationError(foundRoot, searched, missingRoot, err)
 		}
 		roots, err := locateRoot(ctx, state.manifest)
 		if err != nil {
 			if errors.Is(err, context.Canceled) ||
 				errors.Is(err, context.DeadlineExceeded) {
-				return nil, finalizationError(foundRoot, missingRoot, err)
+				return nil, finalizationError(foundRoot, searched, missingRoot, err)
 			}
 			return nil, err
 		}
+		searched = true
 		if len(roots) > 1 {
 			return nil, errorWithReason(
 				ReasonMultipleSessions,
@@ -696,18 +700,18 @@ func awaitQuiescentSources(
 		}
 		if !time.Now().Before(deadline) {
 			return nil, finalizationError(
-				foundRoot, missingRoot, context.DeadlineExceeded)
+				foundRoot, searched, missingRoot, context.DeadlineExceeded)
 		}
 		if err := waitForPoll(ctx, deadline); err != nil {
-			return nil, finalizationError(foundRoot, missingRoot, err)
+			return nil, finalizationError(foundRoot, searched, missingRoot, err)
 		}
 	}
 }
 
-func finalizationError(foundRoot, missingRoot bool, err error) error {
+func finalizationError(foundRoot, searched, missingRoot bool, err error) error {
 	reason := ReasonFinalizationTimeout
 	switch {
-	case !foundRoot:
+	case !foundRoot && searched:
 		reason = ReasonNoSession
 	case missingRoot:
 		reason = ReasonSourceUnavailable
@@ -922,11 +926,7 @@ func sessionsFinal(root *db.Session, descendants []db.Session) bool {
 }
 
 func sessionFinal(session *db.Session) bool {
-	if session == nil || session.TerminationStatus == nil {
-		return false
-	}
-	status := parser.TerminationStatus(*session.TerminationStatus)
-	return status == parser.TerminationAwaitingUser || status == parser.TerminationClean
+	return session != nil && parser.TerminationComplete(session.TerminationStatus)
 }
 
 func sessionsHaveMalformedLines(root *db.Session, descendants []db.Session) bool {
@@ -1017,7 +1017,12 @@ func applyUsageResult(
 		}
 		usage := &TokenUsage{OutputTokens: &totals.OutputTokens}
 		if complete {
-			usage.InputTokens = &totals.InputTokens
+			input := totals.InputTokens
+			if Provider(provider) == ProviderCodex {
+				// Schema v1 reports Codex cache writes as unavailable, so they stay inside input.
+				input += totals.CacheCreationTokens
+			}
+			usage.InputTokens = &input
 			usage.CacheReadInputTokens = &totals.CacheReadTokens
 			if Provider(provider) == ProviderClaude {
 				usage.CacheCreationInputTokens = &totals.CacheCreationTokens
@@ -1104,7 +1109,7 @@ func failureResult(m manifest, reason ReasonCode, agentsViewVersion string) Resu
 }
 
 func encodeResult(result Result, maxBytes int) ([]byte, error) {
-	data, err := json.MarshalIndent(result, "", "  ")
+	data, err := json.Marshal(result, jsontext.WithIndent("  "))
 	if err != nil {
 		return nil, err
 	}
@@ -1128,14 +1133,14 @@ func parseTime(value *string) *time.Time {
 	return &parsed
 }
 
-func bounded(value string, max int) string {
-	if len(value) <= max {
+func bounded(value string, maximum int) string {
+	if len(value) <= maximum {
 		return value
 	}
-	for max > 0 && !utf8.ValidString(value[:max]) {
-		max--
+	for maximum > 0 && !utf8.ValidString(value[:maximum]) {
+		maximum--
 	}
-	return value[:max]
+	return value[:maximum]
 }
 
 func executionExitCode(outcome ExecutionOutcome, childExitCode int) int {

@@ -4,7 +4,7 @@ import "strings"
 
 // MappingEvaluationRow is one prefiltered session row for governed-count
 // evaluation. SourceArchiveID must be the row's real, non-empty source
-// archive ID for mirror callers (PostgreSQL/DuckDB) — an ArchiveMappings
+// archive ID for replica callers (PostgreSQL, ClickHouse) — an ArchiveMappings
 // entry with an empty SourceArchiveID is reserved for the SQLite-local
 // caller, whose own rows legitimately carry empty provenance. A mirror row
 // with empty SourceArchiveID (lost or missing provenance) will never match
@@ -16,6 +16,7 @@ type MappingEvaluationRow struct {
 	Cwd             string
 	FilePath        string
 	SourceArchiveID string
+	ProjectAssigned bool
 }
 
 // GovernedRuleKey identifies a rule across archives.
@@ -127,6 +128,7 @@ func evaluateGovernedGroup(
 			project:  row.Project,
 			cwd:      row.Cwd,
 			filePath: row.FilePath,
+			assigned: row.ProjectAssigned,
 		}
 	}
 	applyWorktreeMappingMatchCwdFromSiblings(sessionRows,
@@ -139,6 +141,9 @@ func evaluateGovernedGroup(
 	)
 
 	for _, row := range sessionRows {
+		if row.assigned {
+			continue
+		}
 		recordGovernedRow(archiveID, mappings, row, result)
 	}
 }

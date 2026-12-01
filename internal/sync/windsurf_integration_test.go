@@ -18,9 +18,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/agentsview/internal/dbtest"
 	"go.kenn.io/agentsview/internal/parser"
+	"go.kenn.io/kit/stacktest"
 )
 
 func TestReconcileWatchRootsWindsurf300MembersUsesOneExactBoundedScan(t *testing.T) {
+	t.Parallel()
 	const members = 300
 	root := filepath.Join(t.TempDir(), "Windsurf", "User")
 	workspaceDir := filepath.Join(root, "workspaceStorage", "workspace-hash")
@@ -57,7 +59,7 @@ func TestReconcileWatchRootsWindsurf300MembersUsesOneExactBoundedScan(t *testing
 	require.NoError(t, err)
 	writeSyncWindsurfStateDB(t, dbPath, string(encoded))
 	database := dbtest.OpenTestDB(t)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentWindsurf: {root}},
 		Machine:   "local",
 	})
@@ -94,6 +96,7 @@ func TestReconcileWatchRootsWindsurf300MembersUsesOneExactBoundedScan(t *testing
 }
 
 func TestReconcileWatchRootsWindsurfTombstonesDeletedVirtualMember(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "Windsurf", "User")
 	workspaceDir := filepath.Join(root, "workspaceStorage", "workspace-hash")
 	require.NoError(t, os.MkdirAll(workspaceDir, 0o755))
@@ -106,7 +109,7 @@ func TestReconcileWatchRootsWindsurfTombstonesDeletedVirtualMember(t *testing.T)
 		"surviving-member", "deleted-member",
 	))
 	database := dbtest.OpenTestDB(t)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentWindsurf: {root}},
 		Machine:   "local",
 	})
@@ -128,6 +131,7 @@ func TestReconcileWatchRootsWindsurfTombstonesDeletedVirtualMember(t *testing.T)
 }
 
 func TestSyncPathsWindsurfTombstonesRemovedVirtualMember(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "Windsurf", "User")
 	workspaceDir := filepath.Join(root, "workspaceStorage", "workspace-hash")
 	require.NoError(t, os.MkdirAll(workspaceDir, 0o755))
@@ -140,7 +144,7 @@ func TestSyncPathsWindsurfTombstonesRemovedVirtualMember(t *testing.T) {
 		"surviving-member", "removed-member",
 	))
 	database := dbtest.OpenTestDB(t)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{parser.AgentWindsurf: {root}},
 		Machine:   "local",
 	})
@@ -239,7 +243,8 @@ func (probe *retainedOverlapProbe) waitAndRelease(t *testing.T) {
 		select {
 		case <-probe.arrived:
 		case <-time.After(30 * time.Second):
-			t.Fatal("timed out waiting for concurrent retained members")
+			stacktest.Dump(t)
+			require.FailNow(t, "timed out waiting for concurrent retained members")
 		}
 	}
 	close(probe.release)
@@ -262,6 +267,7 @@ func atomicMaxInt64(value *atomic.Int64, candidate int64) {
 }
 
 func TestReconcileWatchRootsWindsurfDiskIndexFailuresStayIncomplete(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		inject func(context.Context, error) context.Context
@@ -270,13 +276,14 @@ func TestReconcileWatchRootsWindsurfDiskIndexFailuresStayIncomplete(t *testing.T
 		{name: "cleanup", inject: parser.WithDiscoveryDiskMapCleanupError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			root := filepath.Join(t.TempDir(), "Windsurf", "User")
 			workspaceDir := filepath.Join(root, "workspaceStorage", "workspace-hash")
 			require.NoError(t, os.MkdirAll(workspaceDir, 0o755))
 			dbPath := filepath.Join(workspaceDir, "state.vscdb")
 			writeSyncWindsurfStateDB(t, dbPath, windsurfSyncPayload("fault-session", "reply"))
 			database := dbtest.OpenTestDB(t)
-			engine := NewEngine(database, EngineConfig{
+			engine := NewEngine(t.Context(), database, EngineConfig{
 				AgentDirs: map[parser.AgentType][]string{parser.AgentWindsurf: {root}},
 			})
 			defer engine.Close()
@@ -295,6 +302,7 @@ func TestReconcileWatchRootsWindsurfDiskIndexFailuresStayIncomplete(t *testing.T
 }
 
 func TestSourceMtimeWindsurfUsesProviderFingerprint(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "Windsurf", "User")
 	workspaceDir := filepath.Join(root, "workspaceStorage", "workspace-hash")
 	manifestPath := filepath.Join(workspaceDir, "workspace.json")
@@ -312,7 +320,7 @@ func TestSourceMtimeWindsurfUsesProviderFingerprint(t *testing.T) {
 		}]
 	}`)
 	database := dbtest.OpenTestDB(t)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs: map[parser.AgentType][]string{
 			parser.AgentWindsurf: {root},
 		},
@@ -320,21 +328,22 @@ func TestSourceMtimeWindsurfUsesProviderFingerprint(t *testing.T) {
 	})
 	defer engine.Close()
 
-	stats := engine.SyncAll(context.Background(), nil)
+	stats := engine.SyncAll(t.Context(), nil)
 	require.Equal(t, 1, stats.Synced)
 	virtualPath := dbPath + "#mtime-session"
-	assert.Equal(t, virtualPath, engine.FindSourceFile("windsurf:mtime-session"))
-	before := engine.SourceMtime("windsurf:mtime-session")
+	assert.Equal(t, virtualPath, engine.FindSourceFile(t.Context(), "windsurf:mtime-session"))
+	before := engine.SourceMtime(t.Context(), "windsurf:mtime-session")
 	require.NotZero(t, before)
 
 	future := time.Unix(0, before).Add(2 * time.Second)
 	require.NoError(t, os.Chtimes(manifestPath, future, future))
 
-	after := engine.SourceMtime("windsurf:mtime-session")
+	after := engine.SourceMtime(t.Context(), "windsurf:mtime-session")
 	assert.Greater(t, after, before)
 }
 
 func TestProcessFileWindsurfSameMtimeHashChangeReparses(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name      string
 		seedCache bool
@@ -344,6 +353,7 @@ func TestProcessFileWindsurfSameMtimeHashChangeReparses(t *testing.T) {
 		{name: "db freshness", freshSync: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			root := filepath.Join(t.TempDir(), "Windsurf", "User")
 			workspaceDir := filepath.Join(root, "workspaceStorage", "workspace-hash")
 			manifestPath := filepath.Join(workspaceDir, "workspace.json")
@@ -353,7 +363,7 @@ func TestProcessFileWindsurfSameMtimeHashChangeReparses(t *testing.T) {
 			writeSyncWindsurfStateDB(t, dbPath, windsurfSyncPayload("hash-session", "Alpha reply"))
 			virtualPath := dbPath + "#hash-session"
 			database := dbtest.OpenTestDB(t)
-			engine := NewEngine(database, EngineConfig{
+			engine := NewEngine(t.Context(), database, EngineConfig{
 				AgentDirs: map[parser.AgentType][]string{
 					parser.AgentWindsurf: {root},
 				},
@@ -389,7 +399,7 @@ func TestProcessFileWindsurfSameMtimeHashChangeReparses(t *testing.T) {
 			}
 			if tt.freshSync {
 				engine.Close()
-				engine = NewEngine(database, EngineConfig{
+				engine = NewEngine(t.Context(), database, EngineConfig{
 					AgentDirs: map[parser.AgentType][]string{
 						parser.AgentWindsurf: {root},
 					},
@@ -398,7 +408,7 @@ func TestProcessFileWindsurfSameMtimeHashChangeReparses(t *testing.T) {
 				defer engine.Close()
 			}
 
-			second := engine.processFile(context.Background(), parser.DiscoveredFile{
+			second := engine.processFile(t.Context(), parser.DiscoveredFile{
 				Path:  virtualPath,
 				Agent: parser.AgentWindsurf,
 			})
@@ -414,12 +424,13 @@ func TestProcessFileWindsurfSameMtimeHashChangeReparses(t *testing.T) {
 
 func writeSyncWindsurfStateDB(t *testing.T, dbPath, payload string) {
 	t.Helper()
+
 	conn, err := sql.Open("sqlite3", dbPath)
 	require.NoError(t, err)
 	defer conn.Close()
-	_, err = conn.Exec(`CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)`)
+	_, err = conn.ExecContext(t.Context(), `CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)`)
 	require.NoError(t, err)
-	_, err = conn.Exec(
+	_, err = conn.ExecContext(t.Context(),
 		`INSERT INTO ItemTable (key, value) VALUES (?, ?)`,
 		"workbench.panel.aichat.view.aichat.chatdata",
 		payload,
@@ -432,7 +443,7 @@ func updateSyncWindsurfStateDB(t *testing.T, dbPath, payload string) {
 	conn, err := sql.Open("sqlite3", dbPath)
 	require.NoError(t, err)
 	defer conn.Close()
-	_, err = conn.Exec(
+	_, err = conn.ExecContext(t.Context(),
 		`UPDATE ItemTable SET value = ? WHERE key = ?`,
 		payload,
 		"workbench.panel.aichat.view.aichat.chatdata",
@@ -446,10 +457,11 @@ func syncInitialWindsurfSession(
 	sessionID string,
 ) (int64, string) {
 	t.Helper()
-	stats := engine.SyncAll(context.Background(), nil)
+
+	stats := engine.SyncAll(t.Context(), nil)
 	require.Equal(t, 1, stats.Synced)
 	sess, err := engine.db.GetSessionFull(
-		context.Background(), "windsurf:"+sessionID,
+		t.Context(), "windsurf:"+sessionID,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, sess)

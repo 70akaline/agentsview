@@ -13,7 +13,7 @@ import (
 	"go.kenn.io/agentsview/internal/parser"
 )
 
-var findCodexS3ParentSessionURI = parser.FindCodexS3ParentSessionURI
+var findCodexS3ParentSessionObjects = parser.FindCodexS3ParentSessionObjects
 
 func s3SessionIDPrefix(machine string) string {
 	if machine == "" {
@@ -131,7 +131,14 @@ func localCodexSessionIndexPath(sessionPath string) string {
 	return ""
 }
 
+// hydrateS3CodexParent downloads every rollout of a fork's replay parent (the
+// thread's own rollout and its revert pages) next to the child, so the parser
+// can recognize replayed turns. A partial set would end the replay early, so
+// any failed download removes the files already written and leaves the parent
+// unresolved. When ctx carries a pass-scoped parent cache, children of the same
+// parent reuse one download.
 func hydrateS3CodexParent(
+	ctx context.Context,
 	tempDir, childPath, configuredRoot, childURI string,
 	p parser.S3Provider,
 ) bool {
@@ -139,39 +146,47 @@ func hydrateS3CodexParent(
 	if !resolutionNeeded {
 		return false
 	}
-	parentURI, ok := findCodexS3ParentSessionURI(
+	cache := s3CodexParentCacheFor(ctx)
+	var written []string
+	for _, parent := range findCodexS3ParentSessionObjects(
 		configuredRoot, childURI, parentID,
-	)
-	if !ok || parentURI == childURI {
-		return false
+	) {
+		if parent.URI == childURI {
+			continue
+		}
+		parentPath, ok := hydrateS3CodexParentObject(
+			ctx, cache, tempDir, parent, p,
+		)
+		if !ok {
+			for _, path := range written {
+				_ = os.Remove(path)
+			}
+			return false
+		}
+		written = append(written, parentPath)
 	}
+	return len(written) > 0
+}
+
+func hydrateS3CodexParentObject(
+	ctx context.Context, cache *s3CodexParentCache,
+	tempDir string, parent parser.S3Object, p parser.S3Provider,
+) (string, bool) {
 	relPath, err := safeS3TempRelPath(parser.DiscoveredFile{
 		Agent: parser.AgentCodex,
-		Path:  parentURI,
+		Path:  parent.URI,
 	}, p)
 	if err != nil {
-		return false
+		return "", false
 	}
-	rc, err := fetchS3Object(parentURI)
-	if err != nil {
-		return false
-	}
-	defer rc.Close()
 	parentPath := filepath.Join(tempDir, filepath.Base(relPath))
 	if err := os.MkdirAll(filepath.Dir(parentPath), 0o755); err != nil {
-		return false
+		return "", false
 	}
-	out, err := os.Create(parentPath)
-	if err != nil {
-		return false
+	if err := cache.materialize(ctx, parent, parentPath); err != nil {
+		return "", false
 	}
-	_, copyErr := io.Copy(out, rc)
-	closeErr := out.Close()
-	if copyErr != nil || closeErr != nil {
-		_ = os.Remove(parentPath)
-		return false
-	}
-	return true
+	return parentPath, true
 }
 
 // processS3Session reads a session JSONL directly from object
@@ -185,8 +200,9 @@ func (e *Engine) processS3Session(
 ) processResult {
 	idPrefix := s3SessionIDPrefix(file.Machine)
 	sourceFingerprint := s3SourceFingerprint(file)
-	sourceChanged := e.s3SourceMetadataChangedFromInfo(
-		file, p,
+	storedID, lookupErr := e.s3StoredSessionID(ctx, file, p)
+	sourceChanged := lookupErr != nil || storedID == "" || e.s3SourceMetadataChangedFromInfo(ctx,
+		file, storedID,
 		sourceInfo.Size(),
 		sourceInfo.ModTime().UnixNano(),
 		sourceFingerprint,
@@ -195,7 +211,7 @@ func (e *Engine) processS3Session(
 	case parser.AgentClaude:
 		sessionID := strings.TrimSuffix(sourceInfo.Name(), ".jsonl")
 		fullID := applyIDPrefixToID(idPrefix, sessionID)
-		primaryPath := e.db.GetSessionFilePathNotSourceMissing(fullID)
+		primaryPath := e.db.GetSessionFilePathNotSourceMissing(ctx, fullID)
 		if primaryPath == "" && !e.forceParse {
 			fresh, _ := e.claudeSourceFreshWithoutPrimary(
 				ctx, file.Path, file.Path, sourceInfo, sourceFingerprint,
@@ -204,7 +220,7 @@ func (e *Engine) processS3Session(
 				return processResult{skip: true}
 			}
 		}
-		if e.shouldSkipFileWithPrefix(
+		if e.shouldSkipFileWithPrefix(ctx,
 			idPrefix, sessionID, sourceInfo, sourceFingerprint,
 		) &&
 			primaryPath == file.Path &&
@@ -221,11 +237,11 @@ func (e *Engine) processS3Session(
 			file.Agent, strings.TrimSuffix(sourceInfo.Name(), ".jsonl"),
 		)
 		fullID := applyIDPrefixToID(idPrefix, sessionID)
-		if e.shouldSkipFileWithPrefix(
+		if e.shouldSkipFileWithPrefix(ctx,
 			idPrefix, sessionID, sourceInfo, sourceFingerprint,
 		) &&
-			e.db.GetSessionFilePathNotSourceMissing(fullID) == file.Path &&
-			e.db.GetDataVersionByAgentPath(
+			e.db.GetSessionFilePathNotSourceMissing(ctx, fullID) == file.Path &&
+			e.db.GetDataVersionByAgentPath(ctx,
 				file.Path, string(parser.AgentIcodemate),
 			) >= db.CurrentDataVersion() {
 			sess, _ := e.db.GetSession(ctx, fullID)
@@ -240,18 +256,17 @@ func (e *Engine) processS3Session(
 		); uuid != "" {
 			sessionID := "codex:" + uuid
 			fullID := applyIDPrefixToID(idPrefix, sessionID)
-			if e.shouldSkipFileWithPrefix(
+			if e.shouldSkipFileWithPrefix(ctx,
 				idPrefix, sessionID, sourceInfo, sourceFingerprint,
 			) &&
-				e.db.GetSessionFilePath(fullID) == file.Path {
+				e.db.GetSessionFilePath(ctx, fullID) == file.Path {
 				sess, _ := e.db.GetSession(ctx, fullID)
 				indexNameChanged := false
 				if sess != nil &&
 					sess.Project != "" &&
 					!parser.NeedsProjectReparse(sess.Project) {
 					var indexErr error
-					indexNameChanged, indexErr =
-						e.s3CodexIndexSessionNameChanged(file, uuid)
+					indexNameChanged, indexErr = e.s3CodexIndexSessionNameChanged(ctx, file, uuid)
 					if indexErr != nil {
 						return processResult{
 							err:         indexErr,
@@ -268,14 +283,12 @@ func (e *Engine) processS3Session(
 			}
 		}
 	default:
-		rawID := p.S3SessionID(file.Path)
-		if rawID != "" {
-			fullID := applyIDPrefixToID(idPrefix, rawID)
+		fullID := storedID
+		if fullID != "" {
 			if !e.forceParseRequested(file) && !sourceChanged &&
-				e.shouldSkipFileWithPrefix(
-					idPrefix, rawID, sourceInfo, sourceFingerprint,
-				) &&
-				e.db.GetSessionFilePath(fullID) == file.Path {
+				e.shouldSkipFileWithPrefix(ctx,
+					"", fullID, sourceInfo, sourceFingerprint,
+				) {
 				sess, _ := e.db.GetSession(ctx, fullID)
 				if sess != nil &&
 					sess.Project != "" &&
@@ -294,7 +307,8 @@ func (e *Engine) processS3Session(
 	// so acquire the retention lease that bounds the materialized-and-parsed
 	// payload just before the object is fetched and parsed. Every result from
 	// here carries the lease; releaseRetention frees it after consumption.
-	lease, err := e.retentionBudget().acquire(ctx, parseRetentionSourceBytes(file))
+	sourceBytes := e.parseRetentionSourceBytes(file)
+	lease, err := e.retentionBudget().acquire(ctx, sourceBytes)
 	if err != nil {
 		return processResult{err: err}
 	}
@@ -335,12 +349,17 @@ func (e *Engine) processS3Session(
 		}
 		hydratedToolResults = rewrote
 		sawPersistedToolResults = sawPersisted
+		if file.Agent == parser.AgentClaude {
+			if err := hydrateS3ClaudeSubagentMeta(tmp, file.Path); err != nil {
+				return processResult{err: err, noCacheSkip: true, retentionLease: lease}
+			}
+		}
 	case file.Agent == parser.AgentCodex:
 		configuredRoot := ""
 		if file.ProviderSource != nil {
 			configuredRoot = file.ProviderSource.ConfiguredRoot
 		}
-		hydrateS3CodexParent(dir, tmp, configuredRoot, file.Path, p)
+		hydrateS3CodexParent(ctx, dir, tmp, configuredRoot, file.Path, p)
 		indexPath, err := hydrateS3CodexSessionIndex(tmp, file.Path)
 		if err != nil {
 			return processResult{err: err, noCacheSkip: true, retentionLease: lease}
@@ -364,16 +383,28 @@ func (e *Engine) processS3Session(
 			retentionLease: lease,
 		}
 	}
-	res, err := e.parseMaterializedS3Source(ctx, file, dir, tmp)
+	if sizer, ok := p.(parser.ParseSourceSizer); ok && file.Agent == parser.AgentCodex {
+		sourceBytes, err = sizer.ParseSourceSize(ctx, parser.SourceRef{
+			Provider: file.Agent, Opaque: parser.MaterializedFileSource{Path: tmp},
+		})
+		if err != nil {
+			return processResult{err: err, noCacheSkip: true, retentionLease: lease}
+		}
+		// Release the download lease before acquiring a larger parse lease;
+		// several workers upgrading while holding their old leases can deadlock.
+		lease.Release()
+		lease, err = e.retentionBudget().acquire(ctx, sourceBytes)
+		if err != nil {
+			return processResult{err: err, noCacheSkip: true}
+		}
+	}
+	res, err := e.parseMaterializedS3Source(ctx, file, dir, tmp, sourceBytes)
 	if err != nil {
 		return processResult{err: err, noCacheSkip: true, retentionLease: lease}
 	}
-	// Record the real s3:// source on each parsed session rather than the
-	// transient temp path (which is deleted on return), so the stored source
-	// pointer reflects where the session actually came from.
+	// Persist object metadata instead of transient materialization metadata.
 	for i := range res.results {
 		applyIDPrefixToParsedResult(idPrefix, &res.results[i])
-		res.results[i].Session.File.Path = file.Path
 		res.results[i].Session.File.Size = sourceInfo.Size()
 		res.results[i].Session.File.Mtime = sourceInfo.ModTime().UnixNano()
 		if sourceFingerprint != "" {
@@ -393,6 +424,7 @@ func (e *Engine) processS3Session(
 	res.excludedSessionIDs = applyIDPrefixToIDs(
 		idPrefix, res.excludedSessionIDs,
 	)
+	res.sourceBytes = max(sourceBytes, 0)
 	switch file.Agent {
 	case parser.AgentClaude:
 		missing, err := e.claudeSourceMissingSessionOwnershipsForCompleteResult(
@@ -412,8 +444,7 @@ func (e *Engine) processS3Session(
 		if !e.forceParseRequested(file) &&
 			!res.suppressPresenceSweep && res.providerFailureCount == 0 &&
 			len(res.retrySessionIDs) == 0 && !res.noCacheSkip {
-			res.claudeRowlessFreshnessKey =
-				e.claudeRowlessFreshnessCacheKey(file.Path, sourceFingerprint)
+			res.claudeRowlessFreshnessKey = e.claudeRowlessFreshnessCacheKey(file.Path, sourceFingerprint)
 		}
 	case parser.AgentIcodemate:
 		if res.suppressPresenceSweep || res.providerWideFailureCount > 0 {
@@ -434,6 +465,8 @@ func (e *Engine) processS3Session(
 			}
 		}
 		res.sourceMissingMembers = missing
+	default:
+		// Other providers do not derive missing members from S3 results.
 	}
 	res.retentionLease = lease
 	return res
@@ -452,15 +485,17 @@ func (e *Engine) parseMaterializedS3Source(
 	ctx context.Context,
 	file parser.DiscoveredFile,
 	tempDir, tempPath string,
+	sourceBytes int64,
 ) (processResult, error) {
 	machine := e.machine
 	if file.Machine != "" {
 		machine = file.Machine // the s3 source machine overrides the host
 	}
-	provider, ok := parser.NewProvider(file.Agent, parser.ProviderConfig{
+	providerConfig := parser.ProviderConfig{
 		Roots:   []string{tempDir},
 		Machine: machine,
-	})
+	}
+	provider, ok := parser.NewProvider(file.Agent, providerConfig)
 	if !ok {
 		return processResult{}, fmt.Errorf(
 			"no provider for s3 agent %s", file.Agent,
@@ -474,11 +509,36 @@ func (e *Engine) parseMaterializedS3Source(
 		ProjectHint:    file.Project,
 		Opaque:         parser.MaterializedFileSource{Path: tempPath},
 	}
-	outcome, err := provider.Parse(ctx, parser.ParseRequest{
-		Source:     source,
-		Machine:    machine,
-		ForceParse: true,
-	})
+	var outcome parser.ParseOutcome
+	var err error
+	var staged processResult
+	defer func() { staged.releaseStaged() }()
+	if file.Agent == parser.AgentCodex && !e.forceParse &&
+		(sourceBytes < 0 || sourceBytes > e.stagedCodexMin) {
+		staged.staged, err = newCodexStagingSink(ctx,
+			e.stagedCodexDir, e.blockedResultCategories, max(sourceBytes, 0),
+		)
+		if err != nil {
+			return processResult{}, err
+		}
+		staged.staged.toolResultImages = e.toolResultImages
+		staged.staged.database = e.db
+		staged.staged.idPrefix = s3SessionIDPrefix(file.Machine)
+		if !strings.HasPrefix(staged.staged.idPrefix, e.idPrefix) {
+			staged.staged.idPrefix = e.idPrefix + staged.staged.idPrefix
+		}
+		staged.staged.disableSignals = e.disableSignalRecompute
+		staged.stagedGCRelease = beginStagedColdSync()
+		outcome, err = stagedCodexParseOutcome(ctx, providerConfig, source,
+			parser.SourceFingerprint{}, staged.staged,
+		)
+	} else {
+		outcome, err = provider.Parse(ctx, parser.ParseRequest{
+			Source:     source,
+			Machine:    machine,
+			ForceParse: true,
+		})
+	}
 	if err != nil {
 		return processResult{}, err
 	}
@@ -489,9 +549,15 @@ func (e *Engine) parseMaterializedS3Source(
 	providerFailureCount := providerWideFailureCount
 	retrySessionIDs := make(map[string]bool)
 	deferredCount := 0
+	var retryCauses []retryCause
 	for _, result := range outcome.Results {
 		if result.DataVersion == parser.DataVersionNeedsRetry {
 			retrySessionIDs[result.Result.Session.ID] = true
+			retryCauses = append(retryCauses, retryCause{
+				sessionID: result.Result.Session.ID,
+				path:      file.Path,
+				reason:    result.RetryReason,
+			})
 			if isCodexFormatAgent(file.Agent) {
 				deferredCount++
 			} else {
@@ -506,7 +572,7 @@ func (e *Engine) parseMaterializedS3Source(
 	// still carry ExcludedSessionIDs (a Claude /usage probe parses to no live
 	// session but excludes its ID), and the caller needs those IDs to drop the
 	// previously-archived row on resync. ForceReplace must survive too.
-	return processResult{
+	res := processResult{
 		results:                  parseOutcomeResults(outcome.Results),
 		excludedSessionIDs:       append([]string(nil), outcome.ExcludedSessionIDs...),
 		forceReplace:             outcome.ForceReplace,
@@ -516,5 +582,15 @@ func (e *Engine) parseMaterializedS3Source(
 		providerWideFailureCount: providerWideFailureCount,
 		noCacheSkip:              !providerOutcomeAllowsCleanSkipCache(outcome),
 		deferredCount:            deferredCount,
-	}, nil
+		retryCauses:              retryCauses,
+	}
+	for i := range res.results {
+		res.results[i].Session.File.Path = file.Path
+	}
+	if collisionPolicyApplies(provider) {
+		e.applyProviderFilePathPolicies(ctx, provider, file.Agent, file.Path, &res, s3SessionIDPrefix(file.Machine))
+	}
+	res.staged, res.stagedGCRelease = staged.staged, staged.stagedGCRelease
+	staged.staged, staged.stagedGCRelease = nil, nil
+	return res, nil
 }

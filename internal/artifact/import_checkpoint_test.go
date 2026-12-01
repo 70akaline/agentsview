@@ -38,6 +38,8 @@ func TestReadVerifiedImportArtifactByteBoundaries(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			body := make([]byte, tc.limit)
 			identity := Identity{
 				SHA256: hashHex(body),
@@ -76,27 +78,42 @@ func TestFutureArtifactVersionErrorsIdentifyDependencyKind(t *testing.T) {
 
 	t.Run("manifest", func(t *testing.T) {
 		_, err := decodeManifestWithLimits(
-			[]byte(`{"origin":"contract-a1b2c3","v":5}`),
+			fmt.Appendf(nil, `{"origin":"contract-a1b2c3","v":%d}`, manifestFormatVersion+1),
 			productionArtifactLimits(),
 		)
 		require.ErrorIs(t, err, errFutureArtifactVersion)
 		var future *futureArtifactVersionError
 		require.ErrorAs(t, err, &future)
 		assert.Equal(t, Kind(KindManifests), future.Kind)
-		assert.Equal(t, 5, future.Version)
+		assert.Equal(t, manifestFormatVersion+1, future.Version)
 	})
 
 	t.Run("segment", func(t *testing.T) {
+		t.Parallel()
+
 		_, err := decodeSegmentWithLimits(
-			[]byte("{\"content\":\"future\",\"ordinal\":0,\"role\":\"user\",\"v\":4}\n"),
+			[]byte(fmt.Sprintf(
+				"{\"content\":\"future\",\"ordinal\":0,\"role\":\"user\",\"v\":%d}\n",
+				messageSegmentFormatVersion+1,
+			)),
 			productionArtifactLimits(),
 		)
 		require.ErrorIs(t, err, errFutureArtifactVersion)
 		var future *futureArtifactVersionError
 		require.ErrorAs(t, err, &future)
 		assert.Equal(t, Kind(KindSegments), future.Kind)
-		assert.Equal(t, 4, future.Version)
+		assert.Equal(t, messageSegmentFormatVersion+1, future.Version)
 	})
+}
+
+func TestFutureManifestWithOtherPlanUsageShapeWaits(t *testing.T) {
+	t.Parallel()
+
+	_, err := decodeManifestWithLimits(
+		fmt.Appendf(nil, `{"origin":"contract-a1b2c3","plan_usage":[],"v":%d}`, manifestFormatVersion+1),
+		productionArtifactLimits(),
+	)
+	require.ErrorIs(t, err, errFutureArtifactVersion)
 }
 
 func TestFutureSegmentVersionPrecedesCurrentRecordLimit(t *testing.T) {
@@ -104,8 +121,9 @@ func TestFutureSegmentVersionPrecedesCurrentRecordLimit(t *testing.T) {
 
 	var body strings.Builder
 	for range productionArtifactLimits().segmentMessages + 1 {
-		body.WriteString(
-			"{\"content\":\"future\",\"ordinal\":0,\"role\":\"user\",\"v\":4}\n",
+		_, _ = fmt.Fprintf(&body,
+			"{\"content\":\"future\",\"ordinal\":0,\"role\":\"user\",\"v\":%d}\n",
+			messageSegmentFormatVersion+1,
 		)
 	}
 
@@ -116,7 +134,7 @@ func TestFutureSegmentVersionPrecedesCurrentRecordLimit(t *testing.T) {
 	var future *futureArtifactVersionError
 	require.ErrorAs(t, err, &future)
 	assert.Equal(t, Kind(KindSegments), future.Kind)
-	assert.Equal(t, 4, future.Version)
+	assert.Equal(t, messageSegmentFormatVersion+1, future.Version)
 }
 
 func TestCurrentSegmentRecordLimitPrecedesLaterRecordDecode(t *testing.T) {
@@ -152,6 +170,28 @@ func TestImportCollectionBoundaries(t *testing.T) {
 		require.NoError(t, err)
 		_, err = decodeManifestWithLimits(body, limits)
 		require.Error(t, err)
+	})
+
+	t.Run("manifest plan usage groups", func(t *testing.T) {
+		limits := productionArtifactLimits()
+		limits.planUsageGroups = 2
+		m := importTestManifest("session")
+		m.PlanUsage = &artifactPlanUsage{
+			Groups: make([]db.SessionPlanUsageGroup, 2),
+		}
+		body, err := canonicalJSON(m)
+		require.NoError(t, err)
+		decoded, err := decodeManifestWithLimits(body, limits)
+		require.NoError(t, err)
+		require.NotNil(t, decoded.PlanUsage)
+		assert.Len(t, decoded.PlanUsage.Groups, 2)
+
+		m.PlanUsage.Groups = append(m.PlanUsage.Groups, db.SessionPlanUsageGroup{})
+		body, err = canonicalJSON(m)
+		require.NoError(t, err)
+		_, err = decodeManifestWithLimits(body, limits)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "manifest plan usage group limit exceeded")
 	})
 
 	t.Run("manifest segments", func(t *testing.T) {
@@ -285,6 +325,8 @@ func TestImportCollectionBoundaries(t *testing.T) {
 	}
 	for _, tc := range aggregateTests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			limits := productionArtifactLimits()
 			tc.configure(&limits)
 			body, err := encodeSegment(tc.message(2))
@@ -339,6 +381,7 @@ func TestDecodeImportCheckpointAcceptsSemanticCurrentJSON(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			got, err := decodeImportCheckpoint(
 				[]byte(tc.body), contractOrigin, "cp-0000000007.json",
 			)
@@ -479,6 +522,7 @@ func TestDecodeImportCheckpointRejectsInvalidCurrentJSON(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			_, err := decodeImportCheckpoint(
 				[]byte(tc.body), contractOrigin, tc.file,
 			)
@@ -548,6 +592,8 @@ func TestDecodeImportCheckpointDefersExtensibleFutureJSON(t *testing.T) {
 	}
 	for _, body := range tests {
 		t.Run(body, func(t *testing.T) {
+			t.Parallel()
+
 			_, err := decodeImportCheckpoint(
 				[]byte(body), contractOrigin, "cp-0000000007.json",
 			)
@@ -644,7 +690,7 @@ func TestReadVerifiedImportArtifactPreservesOperationalReadError(t *testing.T) {
 	_, err := readVerifiedImportArtifact(
 		t.Context(), store, store.entry, checkpointDecodedLimit,
 	)
-	assert.ErrorIs(t, err, operational)
+	require.ErrorIs(t, err, operational)
 	assert.Equal(t, 1, store.opens)
 }
 

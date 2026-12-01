@@ -11,35 +11,37 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.kenn.io/agentsview/internal/db"
+	"go.kenn.io/agentsview/internal/storage"
 )
 
 func reconcilePinnedMessages(
 	ctx context.Context, tx *sql.Tx, sessionID string,
 ) error {
-	pins, err := snapshotPinnedMessages(ctx, tx, sessionID)
+	pins, err := snapshotPinnedMessages(ctx, tx, sessionID, 0)
 	if err != nil {
 		return err
 	}
 	return restorePinnedMessages(ctx, tx, sessionID, pins)
 }
 
-func TestStoreStarsAndPins(t *testing.T) {
-	pgURL := testPGURL(t)
+// curationTestSchema is the schema the curation store tests read through.
+const curationTestSchema = "agentsview_curation_test"
 
-	const schema = "agentsview_curation_test"
-	pg, err := Open(pgURL, schema, true)
+func TestStoreStarsAndPins(t *testing.T) {
+	t.Parallel()
+	const schema = curationTestSchema
+	pgURL := testPGSchemaURL(t, schema)
+	pg, err := Open(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "Open")
 	defer pg.Close()
 	defer func() {
 		_, _ = pg.ExecContext(
-			context.Background(),
+			t.Context(),
 			`DROP SCHEMA IF EXISTS `+schema+` CASCADE`,
 		)
 	}()
 
-	ctx := context.Background()
-	_, err = pg.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
-	require.NoError(t, err, "drop schema")
+	ctx := t.Context()
 	require.NoError(t, EnsureSchema(ctx, pg, schema), "EnsureSchema")
 
 	_, err = pg.ExecContext(ctx, `
@@ -70,17 +72,17 @@ func TestStoreStarsAndPins(t *testing.T) {
 			 'uuid-answer')`)
 	require.NoError(t, err, "insert messages")
 
-	store, err := NewStore(pgURL, schema, true)
+	store, err := NewStore(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "NewStore")
 	defer store.Close()
 
-	ok, err := store.StarSession("cur-star-1")
+	ok, err := store.StarSession(t.Context(), "cur-star-1")
 	require.NoError(t, err, "StarSession existing")
 	require.True(t, ok, "StarSession existing")
-	ok, err = store.StarSession("missing")
+	ok, err = store.StarSession(t.Context(), "missing")
 	require.NoError(t, err, "StarSession missing")
 	assert.False(t, ok, "StarSession missing")
-	require.NoError(t, store.BulkStarSessions(
+	require.NoError(t, store.BulkStarSessions(t.Context(),
 		[]string{"cur-star-2", "missing"},
 	), "BulkStarSessions")
 
@@ -94,21 +96,21 @@ func TestStoreStarsAndPins(t *testing.T) {
 	for _, id := range ids {
 		assert.True(t, wantStars[id], "unexpected starred id %q in %v", id, ids)
 	}
-	require.NoError(t, store.UnstarSession("cur-star-1"), "UnstarSession")
+	require.NoError(t, store.UnstarSession(t.Context(), "cur-star-1"), "UnstarSession")
 	ids, err = store.ListStarredSessionIDs(ctx)
 	require.NoError(t, err, "ListStarredSessionIDs after unstar")
 	require.Len(t, ids, 1)
 	assert.Equal(t, "cur-star-2", ids[0])
 
 	note := "keep this"
-	pinID, err := store.PinMessage("cur-pin-1", 1, &note)
+	pinID, err := store.PinMessage(t.Context(), "cur-pin-1", 1, &note)
 	require.NoError(t, err, "PinMessage")
 	require.NotZero(t, pinID, "PinMessage returned 0, want row id")
 	updatedNote := "updated"
-	pinID2, err := store.PinMessage("cur-pin-1", 1, &updatedNote)
+	pinID2, err := store.PinMessage(t.Context(), "cur-pin-1", 1, &updatedNote)
 	require.NoError(t, err, "PinMessage update")
 	assert.Equal(t, pinID, pinID2)
-	missingPin, err := store.PinMessage("cur-pin-1", 99, nil)
+	missingPin, err := store.PinMessage(t.Context(), "cur-pin-1", 99, nil)
 	require.NoError(t, err, "PinMessage missing message")
 	assert.Zero(t, missingPin)
 
@@ -130,27 +132,26 @@ func TestStoreStarsAndPins(t *testing.T) {
 	require.NotNil(t, allPins[0].SessionProject)
 	assert.Equal(t, "proj-curation", *allPins[0].SessionProject)
 
-	require.NoError(t, store.UnpinMessage("cur-pin-1", 1), "UnpinMessage")
+	require.NoError(t, store.UnpinMessage(t.Context(), "cur-pin-1", 1), "UnpinMessage")
 	pins, err = store.ListPinnedMessages(ctx, "cur-pin-1", "")
 	require.NoError(t, err, "ListPinnedMessages after unpin")
 	assert.Empty(t, pins)
 }
 
 func TestPushPreservesMultiplePGPinsBySourceUUID(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	local := testDB(t)
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"curation-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "New sync")
 	defer ps.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	require.NoError(t, ps.EnsureSchema(ctx), "EnsureSchema")
 
 	sess := db.Session{
@@ -161,8 +162,8 @@ func TestPushPreservesMultiplePGPinsBySourceUUID(t *testing.T) {
 		MessageCount: 3,
 		CreatedAt:    "2026-05-01T00:00:00Z",
 	}
-	require.NoError(t, local.UpsertSession(sess), "UpsertSession first")
-	require.NoError(t, local.InsertMessages([]db.Message{
+	require.NoError(t, local.UpsertSession(t.Context(), sess), "UpsertSession first")
+	require.NoError(t, local.InsertMessages(t.Context(), []db.Message{
 		{
 			SessionID:  "pg-pin-rewrite",
 			Ordinal:    0,
@@ -188,20 +189,20 @@ func TestPushPreservesMultiplePGPinsBySourceUUID(t *testing.T) {
 	_, err = ps.Push(ctx, false, nil)
 	require.NoError(t, err, "Push first")
 
-	store, err := NewStore(pgURL, "agentsview", true)
+	store, err := NewStore(t.Context(), pgURL, "agentsview", true)
 	require.NoError(t, err, "NewStore")
 	defer store.Close()
 
 	noteOne := "important one"
-	_, err = store.PinMessage("pg-pin-rewrite", 1, &noteOne)
+	_, err = store.PinMessage(t.Context(), "pg-pin-rewrite", 1, &noteOne)
 	require.NoError(t, err, "PinMessage one")
 	noteTwo := "important two"
-	_, err = store.PinMessage("pg-pin-rewrite", 2, &noteTwo)
+	_, err = store.PinMessage(t.Context(), "pg-pin-rewrite", 2, &noteTwo)
 	require.NoError(t, err, "PinMessage two")
 
 	sess.MessageCount = 4
-	require.NoError(t, local.UpsertSession(sess), "UpsertSession second")
-	require.NoError(t, local.ReplaceSessionMessages(
+	require.NoError(t, local.UpsertSession(t.Context(), sess), "UpsertSession second")
+	require.NoError(t, local.ReplaceSessionMessages(t.Context(),
 		"pg-pin-rewrite",
 		[]db.Message{
 			{
@@ -264,20 +265,19 @@ func TestPushPreservesMultiplePGPinsBySourceUUID(t *testing.T) {
 // local SQLite archive and the next PostgreSQL push drop the pin —
 // the stores stay consistent instead of diverging on heuristics.
 func TestPushDropsEditedLegacyPinInBothStores(t *testing.T) {
-	pgURL := testPGURL(t)
-	cleanPGSchema(t, pgURL)
-	t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	local := testDB(t)
 	ps, err := New(
-		pgURL, "agentsview", local,
+		t.Context(), pgURL, "agentsview", local,
 		"curation-machine", true,
-		SyncOptions{},
+		storage.PusherOptions{},
 	)
 	require.NoError(t, err, "New sync")
 	defer ps.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	require.NoError(t, ps.EnsureSchema(ctx), "EnsureSchema")
 
 	seed := func(sessionID string) db.Session {
@@ -289,9 +289,9 @@ func TestPushDropsEditedLegacyPinInBothStores(t *testing.T) {
 			MessageCount: 2,
 			CreatedAt:    "2026-05-01T00:00:00Z",
 		}
-		require.NoError(t, local.UpsertSession(sess),
+		require.NoError(t, local.UpsertSession(t.Context(), sess),
 			"UpsertSession %s", sessionID)
-		require.NoError(t, local.InsertMessages([]db.Message{
+		require.NoError(t, local.InsertMessages(t.Context(), []db.Message{
 			{
 				SessionID: sessionID, Ordinal: 0,
 				Role: "user", Content: "question",
@@ -308,7 +308,7 @@ func TestPushDropsEditedLegacyPinInBothStores(t *testing.T) {
 	_, err = ps.Push(ctx, false, nil)
 	require.NoError(t, err, "Push first")
 
-	store, err := NewStore(pgURL, "agentsview", true)
+	store, err := NewStore(t.Context(), pgURL, "agentsview", true)
 	require.NoError(t, err, "NewStore")
 	defer store.Close()
 
@@ -316,10 +316,10 @@ func TestPushDropsEditedLegacyPinInBothStores(t *testing.T) {
 		msgs, err := local.GetAllMessages(ctx, sessionID)
 		require.NoError(t, err, "GetAllMessages %s", sessionID)
 		require.Len(t, msgs, 2, "seeded messages %s", sessionID)
-		_, err = local.PinMessage(sessionID, msgs[1].ID, nil)
+		_, err = local.PinMessage(t.Context(), sessionID, msgs[1].ID, nil)
 		require.NoError(t, err, "local PinMessage %s", sessionID)
 		note := "keep " + sessionID
-		_, err = store.PinMessage(sessionID, 1, &note)
+		_, err = store.PinMessage(t.Context(), sessionID, 1, &note)
 		require.NoError(t, err, "pg PinMessage %s", sessionID)
 	}
 	pinBoth("pg-pin-upload-edit")
@@ -345,7 +345,7 @@ func TestPushDropsEditedLegacyPinInBothStores(t *testing.T) {
 		ReplaceMessages: true,
 	}})
 	require.NoError(t, err, "explicit re-upload")
-	require.NoError(t, local.ReplaceSessionMessages(
+	require.NoError(t, local.ReplaceSessionMessages(t.Context(),
 		"pg-pin-reparse-edit", edited("pg-pin-reparse-edit"),
 	), "reparse replacement")
 
@@ -373,7 +373,8 @@ func TestPushDropsEditedLegacyPinInBothStores(t *testing.T) {
 }
 
 func TestPushReconcilesPGPinsByPriorMessageIdentity(t *testing.T) {
-	pgURL := testPGURL(t)
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
 
 	tests := []struct {
 		name        string
@@ -457,18 +458,19 @@ func TestPushReconcilesPGPinsByPriorMessageIdentity(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cleanPGSchema(t, pgURL)
-			t.Cleanup(func() { cleanPGSchema(t, pgURL) })
+			if !takeFreshSchemaCopy(t, pgURL, "agentsview") {
+				cleanPGSchema(t, pgURL)
+			}
 
 			local := testDB(t)
 			ps, err := New(
-				pgURL, "agentsview", local,
-				"curation-machine", true, SyncOptions{},
+				t.Context(), pgURL, "agentsview", local,
+				"curation-machine", true, storage.PusherOptions{},
 			)
 			require.NoError(t, err, "New sync")
 			defer ps.Close()
 
-			ctx := context.Background()
+			ctx := t.Context()
 			require.NoError(t, ps.EnsureSchema(ctx), "EnsureSchema")
 
 			const sessionID = "pg-pin-prior-identity"
@@ -478,20 +480,20 @@ func TestPushReconcilesPGPinsByPriorMessageIdentity(t *testing.T) {
 				MessageCount: len(tt.oldMessages),
 				CreatedAt:    "2026-05-01T00:00:00Z",
 			}
-			require.NoError(t, local.UpsertSession(sess), "UpsertSession old")
+			require.NoError(t, local.UpsertSession(t.Context(), sess), "UpsertSession old")
 			oldMessages := append([]db.Message(nil), tt.oldMessages...)
 			for i := range oldMessages {
 				oldMessages[i].SessionID = sessionID
 			}
-			require.NoError(t, local.InsertMessages(oldMessages),
+			require.NoError(t, local.InsertMessages(t.Context(), oldMessages),
 				"InsertMessages old")
 			_, err = ps.Push(ctx, false, nil)
 			require.NoError(t, err, "Push old")
 
-			store, err := NewStore(pgURL, "agentsview", true)
+			store, err := NewStore(t.Context(), pgURL, "agentsview", true)
 			require.NoError(t, err, "NewStore")
 			defer store.Close()
-			_, err = store.PinMessage(sessionID, 0, nil)
+			_, err = store.PinMessage(t.Context(), sessionID, 0, nil)
 			require.NoError(t, err, "PinMessage")
 
 			newMessages := append([]db.Message(nil), tt.newMessages...)
@@ -499,9 +501,9 @@ func TestPushReconcilesPGPinsByPriorMessageIdentity(t *testing.T) {
 				newMessages[i].SessionID = sessionID
 			}
 			sess.MessageCount = len(newMessages)
-			require.NoError(t, local.UpsertSession(sess), "UpsertSession new")
+			require.NoError(t, local.UpsertSession(t.Context(), sess), "UpsertSession new")
 			require.NoError(t,
-				local.ReplaceSessionMessages(sessionID, newMessages),
+				local.ReplaceSessionMessages(t.Context(), sessionID, newMessages),
 				"ReplaceSessionMessages")
 			_, err = ps.Push(ctx, true, nil)
 			require.NoError(t, err, "Push new")
@@ -520,22 +522,20 @@ func TestPushReconcilesPGPinsByPriorMessageIdentity(t *testing.T) {
 }
 
 func TestRestorePinnedMessagesPreservesPinCreatedAfterSnapshot(t *testing.T) {
-	pgURL := testPGURL(t)
-
-	const schema = "agentsview_pin_snapshot_race_test"
-	pg, err := Open(pgURL, schema, true)
+	t.Parallel()
+	const schema = curationTestSchema
+	pgURL := testPGSchemaURL(t, schema)
+	pg, err := Open(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "Open")
 	defer pg.Close()
 	defer func() {
 		_, _ = pg.ExecContext(
-			context.Background(),
+			t.Context(),
 			`DROP SCHEMA IF EXISTS `+schema+` CASCADE`,
 		)
 	}()
 
-	ctx := context.Background()
-	_, err = pg.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
-	require.NoError(t, err, "drop schema")
+	ctx := t.Context()
 	require.NoError(t, EnsureSchema(ctx, pg, schema), "EnsureSchema")
 
 	_, err = pg.ExecContext(ctx, `
@@ -562,7 +562,7 @@ func TestRestorePinnedMessagesPreservesPinCreatedAfterSnapshot(t *testing.T) {
 
 	tx, err := pg.BeginTx(ctx, nil)
 	require.NoError(t, err, "begin tx")
-	pins, err := snapshotPinnedMessages(ctx, tx, "pg-pin-snapshot-race")
+	pins, err := snapshotPinnedMessages(ctx, tx, "pg-pin-snapshot-race", 0)
 	if err != nil {
 		_ = tx.Rollback()
 		t.Fatalf("snapshotPinnedMessages: %v", err)
@@ -584,7 +584,7 @@ func TestRestorePinnedMessagesPreservesPinCreatedAfterSnapshot(t *testing.T) {
 	}
 	require.NoError(t, tx.Commit(), "commit tx")
 
-	store, err := NewStore(pgURL, schema, true)
+	store, err := NewStore(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "NewStore")
 	defer store.Close()
 	got, err := store.ListPinnedMessages(ctx, "pg-pin-snapshot-race", "")
@@ -599,22 +599,20 @@ func TestRestorePinnedMessagesPreservesPinCreatedAfterSnapshot(t *testing.T) {
 }
 
 func TestPinMessageSerializesWithSessionReplacement(t *testing.T) {
-	pgURL := testPGURL(t)
-
-	const schema = "agentsview_pin_session_lock_test"
-	pg, err := Open(pgURL, schema, true)
+	t.Parallel()
+	const schema = curationTestSchema
+	pgURL := testPGSchemaURL(t, schema)
+	pg, err := Open(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "Open")
 	defer pg.Close()
 	defer func() {
 		_, _ = pg.ExecContext(
-			context.Background(),
+			t.Context(),
 			`DROP SCHEMA IF EXISTS `+schema+` CASCADE`,
 		)
 	}()
 
-	ctx := context.Background()
-	_, err = pg.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
-	require.NoError(t, err, "drop schema")
+	ctx := t.Context()
 	require.NoError(t, EnsureSchema(ctx, pg, schema), "EnsureSchema")
 	_, err = pg.ExecContext(ctx, `
 		INSERT INTO sessions
@@ -632,10 +630,10 @@ func TestPinMessageSerializesWithSessionReplacement(t *testing.T) {
 			 '2026-05-01T00:00:00Z'::timestamptz, 7, 'uuid-message')`)
 	require.NoError(t, err, "seed session")
 
-	store, err := NewStore(pgURL, schema, true)
+	store, err := NewStore(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "NewStore")
 	defer store.Close()
-	store.pg.SetMaxOpenConns(1)
+	store.DB().SetMaxOpenConns(1)
 	_, err = store.pg.ExecContext(ctx, `SET lock_timeout = '50ms'`)
 	require.NoError(t, err, "set lock timeout")
 
@@ -645,7 +643,7 @@ func TestPinMessageSerializesWithSessionReplacement(t *testing.T) {
 		lockPinnedMessagesSession(ctx, lockTx, "pg-pin-session-lock"),
 		"lock session pins")
 
-	_, err = store.PinMessage("pg-pin-session-lock", 0, nil)
+	_, err = store.PinMessage(t.Context(), "pg-pin-session-lock", 0, nil)
 	require.Error(t, err,
 		"pin mutation must wait while replacement owns the session lock")
 	assert.ErrorContains(t, err, "locking pg pins for session")
@@ -653,28 +651,26 @@ func TestPinMessageSerializesWithSessionReplacement(t *testing.T) {
 
 	_, err = store.pg.ExecContext(ctx, `SET lock_timeout = 0`)
 	require.NoError(t, err, "clear lock timeout")
-	pinID, err := store.PinMessage("pg-pin-session-lock", 0, nil)
+	pinID, err := store.PinMessage(t.Context(), "pg-pin-session-lock", 0, nil)
 	require.NoError(t, err, "PinMessage after replacement lock")
 	assert.NotZero(t, pinID, "PinMessage after replacement lock")
 }
 
 func TestReconcilePinnedMessagesPrefersCurrentTargetPin(t *testing.T) {
-	pgURL := testPGURL(t)
-
-	const schema = "agentsview_pin_duplicate_test"
-	pg, err := Open(pgURL, schema, true)
+	t.Parallel()
+	const schema = curationTestSchema
+	pgURL := testPGSchemaURL(t, schema)
+	pg, err := Open(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "Open")
 	defer pg.Close()
 	defer func() {
 		_, _ = pg.ExecContext(
-			context.Background(),
+			t.Context(),
 			`DROP SCHEMA IF EXISTS `+schema+` CASCADE`,
 		)
 	}()
 
-	ctx := context.Background()
-	_, err = pg.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
-	require.NoError(t, err, "drop schema")
+	ctx := t.Context()
 	require.NoError(t, EnsureSchema(ctx, pg, schema), "EnsureSchema")
 
 	_, err = pg.ExecContext(ctx, `
@@ -724,7 +720,7 @@ func TestReconcilePinnedMessagesPrefersCurrentTargetPin(t *testing.T) {
 	}
 	require.NoError(t, tx.Commit(), "commit tx")
 
-	store, err := NewStore(pgURL, schema, true)
+	store, err := NewStore(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "NewStore")
 	defer store.Close()
 
@@ -738,22 +734,20 @@ func TestReconcilePinnedMessagesPrefersCurrentTargetPin(t *testing.T) {
 }
 
 func TestReconcilePinnedMessagesFollowsStoredUniqueSourceUUID(t *testing.T) {
-	pgURL := testPGURL(t)
-
-	const schema = "agentsview_pin_shifted_uuid_test"
-	pg, err := Open(pgURL, schema, true)
+	t.Parallel()
+	const schema = curationTestSchema
+	pgURL := testPGSchemaURL(t, schema)
+	pg, err := Open(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "Open")
 	defer pg.Close()
 	defer func() {
 		_, _ = pg.ExecContext(
-			context.Background(),
+			t.Context(),
 			`DROP SCHEMA IF EXISTS `+schema+` CASCADE`,
 		)
 	}()
 
-	ctx := context.Background()
-	_, err = pg.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
-	require.NoError(t, err, "drop schema")
+	ctx := t.Context()
 	require.NoError(t, EnsureSchema(ctx, pg, schema), "EnsureSchema")
 
 	_, err = pg.ExecContext(ctx, `
@@ -793,7 +787,7 @@ func TestReconcilePinnedMessagesFollowsStoredUniqueSourceUUID(t *testing.T) {
 	}
 	require.NoError(t, tx.Commit(), "commit tx")
 
-	store, err := NewStore(pgURL, schema, true)
+	store, err := NewStore(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "NewStore")
 	defer store.Close()
 
@@ -807,22 +801,20 @@ func TestReconcilePinnedMessagesFollowsStoredUniqueSourceUUID(t *testing.T) {
 }
 
 func TestRestorePinnedMessagesUsesResolvedAnchorOrdinalForNewDuplicateUUID(t *testing.T) {
-	pgURL := testPGURL(t)
-
-	const schema = "agentsview_pin_shifted_duplicate_test"
-	pg, err := Open(pgURL, schema, true)
+	t.Parallel()
+	const schema = curationTestSchema
+	pgURL := testPGSchemaURL(t, schema)
+	pg, err := Open(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "Open")
 	defer pg.Close()
 	defer func() {
 		_, _ = pg.ExecContext(
-			context.Background(),
+			t.Context(),
 			`DROP SCHEMA IF EXISTS `+schema+` CASCADE`,
 		)
 	}()
 
-	ctx := context.Background()
-	_, err = pg.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
-	require.NoError(t, err, "drop schema")
+	ctx := t.Context()
 	require.NoError(t, EnsureSchema(ctx, pg, schema), "EnsureSchema")
 
 	_, err = pg.ExecContext(ctx, `
@@ -855,7 +847,7 @@ func TestRestorePinnedMessagesUsesResolvedAnchorOrdinalForNewDuplicateUUID(t *te
 	tx, err := pg.BeginTx(ctx, nil)
 	require.NoError(t, err, "begin tx")
 	pins, err := snapshotPinnedMessages(
-		ctx, tx, "pg-pin-shifted-duplicate",
+		ctx, tx, "pg-pin-shifted-duplicate", 0,
 	)
 	if err != nil {
 		_ = tx.Rollback()
@@ -886,7 +878,7 @@ func TestRestorePinnedMessagesUsesResolvedAnchorOrdinalForNewDuplicateUUID(t *te
 	}
 	require.NoError(t, tx.Commit(), "commit tx")
 
-	store, err := NewStore(pgURL, schema, true)
+	store, err := NewStore(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "NewStore")
 	defer store.Close()
 
@@ -906,24 +898,23 @@ func TestRestorePinnedMessagesUsesResolvedAnchorOrdinalForNewDuplicateUUID(t *te
 // snapshot/restore cycle a push performs, and returns the surviving
 // pins.
 func restoreIdenticalDuplicatePins(
-	t *testing.T, schema, sessionID, replacementValues string,
+	t *testing.T, sessionID, replacementValues string,
 ) []db.PinnedMessage {
 	t.Helper()
-	pgURL := testPGURL(t)
+	const schema = curationTestSchema
+	pgURL := testPGSchemaURL(t, schema)
 
-	pg, err := Open(pgURL, schema, true)
+	pg, err := Open(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "Open")
 	defer pg.Close()
 	defer func() {
 		_, _ = pg.ExecContext(
-			context.Background(),
+			t.Context(),
 			`DROP SCHEMA IF EXISTS `+schema+` CASCADE`,
 		)
 	}()
 
-	ctx := context.Background()
-	_, err = pg.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
-	require.NoError(t, err, "drop schema")
+	ctx := t.Context()
 	require.NoError(t, EnsureSchema(ctx, pg, schema), "EnsureSchema")
 
 	_, err = pg.ExecContext(ctx, `
@@ -953,7 +944,7 @@ func restoreIdenticalDuplicatePins(
 
 	tx, err := pg.BeginTx(ctx, nil)
 	require.NoError(t, err, "begin tx")
-	pins, err := snapshotPinnedMessages(ctx, tx, sessionID)
+	pins, err := snapshotPinnedMessages(ctx, tx, sessionID, 0)
 	if err != nil {
 		_ = tx.Rollback()
 		t.Fatalf("snapshotPinnedMessages: %v", err)
@@ -974,7 +965,7 @@ func restoreIdenticalDuplicatePins(
 	}
 	require.NoError(t, tx.Commit(), "commit tx")
 
-	store, err := NewStore(pgURL, schema, true)
+	store, err := NewStore(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "NewStore")
 	defer store.Close()
 
@@ -986,8 +977,8 @@ func restoreIdenticalDuplicatePins(
 func TestRestorePinnedMessagesKeepsPinOnUnchangedIdenticalDuplicates(
 	t *testing.T,
 ) {
+	t.Parallel()
 	got := restoreIdenticalDuplicatePins(t,
-		"agentsview_pin_identical_dup_keep_test",
 		"pg-pin-identical-dup-keep", `
 		('pg-pin-identical-dup-keep', 0, 'user', 'same',
 		 '2026-05-01T00:00:00Z'::timestamptz, 4, 'dup'),
@@ -1003,8 +994,8 @@ func TestRestorePinnedMessagesKeepsPinOnUnchangedIdenticalDuplicates(
 func TestRestorePinnedMessagesDropsPinOnChangedDuplicateMultiplicity(
 	t *testing.T,
 ) {
+	t.Parallel()
 	got := restoreIdenticalDuplicatePins(t,
-		"agentsview_pin_identical_dup_change_test",
 		"pg-pin-identical-dup-change", `
 		('pg-pin-identical-dup-change', 0, 'user', 'same',
 		 '2026-05-01T00:00:00Z'::timestamptz, 4, 'dup'),
@@ -1019,12 +1010,12 @@ func TestRestorePinnedMessagesDropsPinOnChangedDuplicateMultiplicity(
 func TestRestorePinnedMessagesFollowsShiftedIdenticalDuplicates(
 	t *testing.T,
 ) {
+	t.Parallel()
 	// A context row inserted before the duplicates shifts both while
 	// their multiplicity stays equal: the pin must follow its
 	// occurrence rank instead of staying on the saved ordinal where
 	// the first duplicate now sits.
 	got := restoreIdenticalDuplicatePins(t,
-		"agentsview_pin_identical_dup_shift_test",
 		"pg-pin-identical-dup-shift", `
 		('pg-pin-identical-dup-shift', 0, 'user', 'context',
 		 '2026-05-01T00:00:00Z'::timestamptz, 7, 'ctx'),
@@ -1041,23 +1032,21 @@ func TestRestorePinnedMessagesFollowsShiftedIdenticalDuplicates(
 func TestRestorePinnedMessagesFollowsShiftedEqualLegacyMessages(
 	t *testing.T,
 ) {
-	pgURL := testPGURL(t)
-
-	const schema = "agentsview_pin_legacy_shift_test"
+	t.Parallel()
+	const schema = curationTestSchema
+	pgURL := testPGSchemaURL(t, schema)
 	const sessionID = "pg-pin-legacy-shift"
-	pg, err := Open(pgURL, schema, true)
+	pg, err := Open(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "Open")
 	defer pg.Close()
 	defer func() {
 		_, _ = pg.ExecContext(
-			context.Background(),
+			t.Context(),
 			`DROP SCHEMA IF EXISTS `+schema+` CASCADE`,
 		)
 	}()
 
-	ctx := context.Background()
-	_, err = pg.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
-	require.NoError(t, err, "drop schema")
+	ctx := t.Context()
 	require.NoError(t, EnsureSchema(ctx, pg, schema), "EnsureSchema")
 
 	_, err = pg.ExecContext(ctx, `
@@ -1089,7 +1078,7 @@ func TestRestorePinnedMessagesFollowsShiftedEqualLegacyMessages(
 
 	tx, err := pg.BeginTx(ctx, nil)
 	require.NoError(t, err, "begin tx")
-	pins, err := snapshotPinnedMessages(ctx, tx, sessionID)
+	pins, err := snapshotPinnedMessages(ctx, tx, sessionID, 0)
 	if err != nil {
 		_ = tx.Rollback()
 		t.Fatalf("snapshotPinnedMessages: %v", err)
@@ -1121,7 +1110,7 @@ func TestRestorePinnedMessagesFollowsShiftedEqualLegacyMessages(
 	}
 	require.NoError(t, tx.Commit(), "commit tx")
 
-	store, err := NewStore(pgURL, schema, true)
+	store, err := NewStore(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "NewStore")
 	defer store.Close()
 
@@ -1141,22 +1130,20 @@ func TestRestorePinnedMessagesFollowsShiftedEqualLegacyMessages(
 // pin's original ordinal. The pin must be deleted: otherwise it
 // would silently re-anchor on an unrelated message.
 func TestReconcilePinnedMessagesPrunesPinWhenSourceUUIDGone(t *testing.T) {
-	pgURL := testPGURL(t)
-
-	const schema = "agentsview_pin_source_gone_test"
-	pg, err := Open(pgURL, schema, true)
+	t.Parallel()
+	const schema = curationTestSchema
+	pgURL := testPGSchemaURL(t, schema)
+	pg, err := Open(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "Open")
 	defer pg.Close()
 	defer func() {
 		_, _ = pg.ExecContext(
-			context.Background(),
+			t.Context(),
 			`DROP SCHEMA IF EXISTS `+schema+` CASCADE`,
 		)
 	}()
 
-	ctx := context.Background()
-	_, err = pg.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
-	require.NoError(t, err, "drop schema")
+	ctx := t.Context()
 	require.NoError(t, EnsureSchema(ctx, pg, schema), "EnsureSchema")
 
 	_, err = pg.ExecContext(ctx, `
@@ -1200,7 +1187,7 @@ func TestReconcilePinnedMessagesPrunesPinWhenSourceUUIDGone(t *testing.T) {
 	}
 	require.NoError(t, tx.Commit(), "commit tx")
 
-	store, err := NewStore(pgURL, schema, true)
+	store, err := NewStore(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "NewStore")
 	defer store.Close()
 
@@ -1216,22 +1203,20 @@ func TestReconcilePinnedMessagesPrunesPinWhenSourceUUIDGone(t *testing.T) {
 // the later duplicate. Reconciliation must keep the pin where it is
 // rather than relocating it to the lowest-ordinal duplicate.
 func TestReconcilePinnedMessagesKeepsPinOnLaterDuplicateSourceUUID(t *testing.T) {
-	pgURL := testPGURL(t)
-
-	const schema = "agentsview_pin_dup_uuid_test"
-	pg, err := Open(pgURL, schema, true)
+	t.Parallel()
+	const schema = curationTestSchema
+	pgURL := testPGSchemaURL(t, schema)
+	pg, err := Open(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "Open")
 	defer pg.Close()
 	defer func() {
 		_, _ = pg.ExecContext(
-			context.Background(),
+			t.Context(),
 			`DROP SCHEMA IF EXISTS `+schema+` CASCADE`,
 		)
 	}()
 
-	ctx := context.Background()
-	_, err = pg.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
-	require.NoError(t, err, "drop schema")
+	ctx := t.Context()
 	require.NoError(t, EnsureSchema(ctx, pg, schema), "EnsureSchema")
 
 	_, err = pg.ExecContext(ctx, `
@@ -1278,7 +1263,7 @@ func TestReconcilePinnedMessagesKeepsPinOnLaterDuplicateSourceUUID(t *testing.T)
 	}
 	require.NoError(t, tx.Commit(), "commit tx")
 
-	store, err := NewStore(pgURL, schema, true)
+	store, err := NewStore(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "NewStore")
 	defer store.Close()
 
@@ -1296,22 +1281,20 @@ func TestReconcilePinnedMessagesKeepsPinOnLaterDuplicateSourceUUID(t *testing.T)
 // message currently at message_id; otherwise the next reconciliation
 // would follow the stale uuid away from where the user just pinned.
 func TestPinMessageRepinRefreshesSourceUUID(t *testing.T) {
-	pgURL := testPGURL(t)
-
-	const schema = "agentsview_pin_repin_test"
-	pg, err := Open(pgURL, schema, true)
+	t.Parallel()
+	const schema = curationTestSchema
+	pgURL := testPGSchemaURL(t, schema)
+	pg, err := Open(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "Open")
 	defer pg.Close()
 	defer func() {
 		_, _ = pg.ExecContext(
-			context.Background(),
+			t.Context(),
 			`DROP SCHEMA IF EXISTS `+schema+` CASCADE`,
 		)
 	}()
 
-	ctx := context.Background()
-	_, err = pg.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
-	require.NoError(t, err, "drop schema")
+	ctx := t.Context()
 	require.NoError(t, EnsureSchema(ctx, pg, schema), "EnsureSchema")
 
 	_, err = pg.ExecContext(ctx, `
@@ -1336,12 +1319,12 @@ func TestPinMessageRepinRefreshesSourceUUID(t *testing.T) {
 			 'uuid-original')`)
 	require.NoError(t, err, "insert messages")
 
-	store, err := NewStore(pgURL, schema, true)
+	store, err := NewStore(t.Context(), pgURL, schema, true)
 	require.NoError(t, err, "NewStore")
 	defer store.Close()
 
 	originalNote := "first"
-	_, err = store.PinMessage("pg-pin-repin", 1, &originalNote)
+	_, err = store.PinMessage(t.Context(), "pg-pin-repin", 1, &originalNote)
 	require.NoError(t, err, "PinMessage initial")
 	var initialSourceUUID, initialCreatedAt string
 	require.NoError(t, pg.QueryRowContext(ctx, `
@@ -1365,7 +1348,7 @@ func TestPinMessageRepinRefreshesSourceUUID(t *testing.T) {
 	require.NoError(t, err, "update message source_uuid")
 
 	updatedNote := "second"
-	_, err = store.PinMessage("pg-pin-repin", 1, &updatedNote)
+	_, err = store.PinMessage(t.Context(), "pg-pin-repin", 1, &updatedNote)
 	require.NoError(t, err, "PinMessage repin")
 
 	var gotSourceUUID, gotCreatedAt string
@@ -1381,4 +1364,191 @@ func TestPinMessageRepinRefreshesSourceUUID(t *testing.T) {
 	require.NotNil(t, gotNote)
 	assert.Equal(t, updatedNote, *gotNote)
 	assert.Equal(t, initialCreatedAt, gotCreatedAt, "created_at must be preserved")
+}
+
+// TestPushRestoresDevinPinAcrossSourceUUIDRescope covers a Devin session
+// pushed while its stored source uuids were bare node ids: the PG pin
+// records that bare uuid, and the next push — carrying the re-parsed
+// session-scoped uuids the parser emits since data version 111 — must
+// re-attach the pin instead of dropping it. Remote sessions reach the
+// same outcome under a "host~devin:<raw>" id; a non-Devin host-prefixed
+// session gets no translation, so its pin on a bare uuid drops when the
+// replacement rows no longer carry it.
+func TestPushRestoresDevinPinAcrossSourceUUIDRescope(t *testing.T) {
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
+
+	tests := []struct {
+		name      string
+		sessionID string
+		wantPin   bool
+	}{
+		{"local devin session", "devin:pg-pin-rescope", true},
+		{"remote devin session", "host~devin:pg-pin-rescope", true},
+		{"non-devin host session", "host~other:pg-pin-rescope", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if !takeFreshSchemaCopy(t, pgURL, "agentsview") {
+				cleanPGSchema(t, pgURL)
+			}
+
+			local := testDB(t)
+			ps, err := New(
+				t.Context(), pgURL, "agentsview", local,
+				"curation-machine", true, storage.PusherOptions{},
+			)
+			require.NoError(t, err, "New sync")
+			defer ps.Close()
+
+			ctx := t.Context()
+			require.NoError(t, ps.EnsureSchema(ctx), "EnsureSchema")
+
+			sess := db.Session{
+				ID:           tt.sessionID,
+				Project:      "proj-curation",
+				Machine:      "local",
+				Agent:        "devin",
+				MessageCount: 2,
+				CreatedAt:    "2026-05-01T00:00:00Z",
+			}
+			require.NoError(t, local.UpsertSession(t.Context(), sess), "UpsertSession old")
+			require.NoError(t, local.InsertMessages(t.Context(), []db.Message{
+				{
+					SessionID: tt.sessionID, Ordinal: 0,
+					Role: "user", Content: "task",
+					SourceUUID: "1",
+				},
+				{
+					SessionID: tt.sessionID, Ordinal: 1,
+					Role: "assistant", Content: "working",
+					SourceUUID: "2",
+				},
+			}), "InsertMessages old")
+			_, err = ps.Push(ctx, false, nil)
+			require.NoError(t, err, "Push old")
+
+			store, err := NewStore(t.Context(), pgURL, "agentsview", true)
+			require.NoError(t, err, "NewStore")
+			defer store.Close()
+			_, err = store.PinMessage(t.Context(), tt.sessionID, 1, nil)
+			require.NoError(t, err, "PinMessage")
+
+			// The re-parse stores the same messages under
+			// session-scoped uuids; the changed uuid forces the full
+			// replace path that snapshots and restores pins.
+			require.NoError(t, local.ReplaceSessionMessages(t.Context(),
+				tt.sessionID, []db.Message{
+					{
+						SessionID: tt.sessionID, Ordinal: 0,
+						Role: "user", Content: "task",
+						SourceUUID: "pg-pin-rescope:1",
+					},
+					{
+						SessionID: tt.sessionID, Ordinal: 1,
+						Role: "assistant", Content: "working",
+						SourceUUID: "pg-pin-rescope:2",
+					},
+				}), "ReplaceSessionMessages")
+			_, err = ps.Push(ctx, true, nil)
+			require.NoError(t, err, "Push new")
+
+			pins, err := store.ListPinnedMessages(ctx, tt.sessionID, "")
+			require.NoError(t, err, "ListPinnedMessages")
+			if !tt.wantPin {
+				assert.Empty(t, pins,
+					"a non-Devin session must not translate a bare uuid")
+				return
+			}
+			require.Len(t, pins, 1,
+				"pin must survive the bare-to-scoped uuid reparse push")
+			assert.Equal(t, 1, pins[0].Ordinal)
+		})
+	}
+}
+
+// TestPushDropsDevinPinWhenBareAndScopedUUIDsCoexist pins a bare Devin
+// node id, then pushes a replacement message set in which that bare id
+// and its session-scoped form BOTH survive — the shape a mixed-version
+// remote push can leave behind. Resolution accepts both forms as
+// candidates, so the saved uniqueness and multiplicity counts must be
+// measured against the combined candidate set; measured per candidate
+// form, each row would look unique and the pin would attach to whichever
+// row the scan returned first.
+func TestPushDropsDevinPinWhenBareAndScopedUUIDsCoexist(t *testing.T) {
+	t.Parallel()
+	pgURL := testPGSchemaURL(t, "agentsview")
+
+	local := testDB(t)
+	ps, err := New(
+		t.Context(), pgURL, "agentsview", local,
+		"curation-machine", true, storage.PusherOptions{},
+	)
+	require.NoError(t, err, "New sync")
+	defer ps.Close()
+
+	ctx := t.Context()
+	require.NoError(t, ps.EnsureSchema(ctx), "EnsureSchema")
+
+	const sessionID = "devin:pg-pin-coexist"
+	sess := db.Session{
+		ID:           sessionID,
+		Project:      "proj-curation",
+		Machine:      "local",
+		Agent:        "devin",
+		MessageCount: 2,
+		CreatedAt:    "2026-05-01T00:00:00Z",
+	}
+	require.NoError(t, local.UpsertSession(t.Context(), sess), "UpsertSession old")
+	require.NoError(t, local.InsertMessages(t.Context(), []db.Message{
+		{
+			SessionID: sessionID, Ordinal: 0,
+			Role: "user", Content: "task",
+			SourceUUID: "1",
+		},
+		{
+			SessionID: sessionID, Ordinal: 1,
+			Role: "assistant", Content: "working",
+			SourceUUID: "2",
+		},
+	}), "InsertMessages old")
+	_, err = ps.Push(ctx, false, nil)
+	require.NoError(t, err, "Push old")
+
+	store, err := NewStore(t.Context(), pgURL, "agentsview", true)
+	require.NoError(t, err, "NewStore")
+	defer store.Close()
+	_, err = store.PinMessage(t.Context(), sessionID, 1, nil)
+	require.NoError(t, err, "PinMessage")
+
+	// The replacement keeps a stale bare-uuid row — as an older remote
+	// writer could leave behind — alongside the scoped restamp of the
+	// pinned message; both carry the pinned row's role and content, so
+	// only the combined candidate count exposes the ambiguity.
+	require.NoError(t, local.ReplaceSessionMessages(t.Context(),
+		sessionID, []db.Message{
+			{
+				SessionID: sessionID, Ordinal: 0,
+				Role: "user", Content: "task",
+				SourceUUID: "pg-pin-coexist:1",
+			},
+			{
+				SessionID: sessionID, Ordinal: 1,
+				Role: "assistant", Content: "working",
+				SourceUUID: "2",
+			},
+			{
+				SessionID: sessionID, Ordinal: 2,
+				Role: "assistant", Content: "working",
+				SourceUUID: "pg-pin-coexist:2",
+			},
+		}), "ReplaceSessionMessages")
+	_, err = ps.Push(ctx, true, nil)
+	require.NoError(t, err, "Push new")
+
+	pins, err := store.ListPinnedMessages(ctx, sessionID, "")
+	require.NoError(t, err, "ListPinnedMessages")
+	assert.Empty(t, pins,
+		"bare and scoped uuid rows coexisting must drop the pin, "+
+			"not attach it to an arbitrary candidate")
 }

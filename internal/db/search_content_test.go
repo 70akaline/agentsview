@@ -2,15 +2,110 @@ package db
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type deadlineVectorSearcher struct {
+	fakeVectorSearcher
+	hadDeadline bool
+}
+
+func (s *deadlineVectorSearcher) PrepareSemanticSearch(ctx context.Context, pattern string) (VectorSearchPage, int, error) {
+	_, s.hadDeadline = ctx.Deadline()
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	return s.fakeVectorSearcher.PrepareSemanticSearch(ctx, pattern)
+}
+
+func TestContentScanStopsAtDeadline(t *testing.T) {
+	d := testDB(t)
+	requireFTS(t, d)
+	seedSearchSession(t, d, "s1", "project", [][2]string{{"user", "ask opus and fable"}})
+	searcher := &deadlineVectorSearcher{}
+	d.SetVectorSearcher(searcher)
+	previous := contentScanTimeout
+	// A past deadline makes context.WithDeadline cancel synchronously without
+	// waiting for an OS timer tick (about 15.6ms on Windows).
+	contentScanTimeout = -time.Second
+	t.Cleanup(func() { contentScanTimeout = previous })
+	for _, tc := range []struct {
+		name, mode, pattern, sessionID string
+		keywordOnly                    bool
+	}{
+		{"substring", "substring", "ask opus and fable", "", false},
+		{"regex", "regex", "ask.*fable", "", false},
+		{"terms", "terms", "ask opus and fable", "", false},
+		{"session substring", "substring", "ask opus and fable", "s1", false},
+		{"session regex", "regex", "ask.*fable", "s1", false},
+		{"session terms", "terms", "ask opus and fable", "s1", false},
+		{"hybrid keyword", "hybrid", "ask opus and fable", "", true},
+		{"hybrid", "hybrid", "ask opus and fable", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := d.SearchContent(t.Context(), ContentSearchFilter{
+				Mode:        tc.mode,
+				Pattern:     tc.pattern,
+				SessionID:   tc.sessionID,
+				KeywordOnly: tc.keywordOnly,
+			})
+			if tc.name == "hybrid" {
+				assert.False(t, searcher.hadDeadline, "semantic search ran before the keyword deadline")
+				assert.Positive(t, searcher.calls, "semantic search ran before the keyword scan")
+			}
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		})
+	}
+}
+
+func TestFTSSearchIgnoresContentScanDeadline(t *testing.T) {
+	d := testDB(t)
+	requireFTS(t, d)
+	seedSearchSession(t, d, "s1", "project", [][2]string{{"user", "needle"}})
+	previous := contentScanTimeout
+	contentScanTimeout = -time.Second
+	t.Cleanup(func() { contentScanTimeout = previous })
+	page, err := d.SearchContent(t.Context(), ContentSearchFilter{Mode: "fts", Pattern: "needle", SessionID: "s1"})
+	require.NoError(t, err)
+	require.Len(t, page.Matches, 1)
+}
+
+func TestFTSSearchReturnsCallerCancellation(t *testing.T) {
+	d := testDB(t)
+	requireFTS(t, d)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := d.SearchContent(ctx, ContentSearchFilter{Mode: "fts", Pattern: "needle"})
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestHybridFTSProbeStopsAtDeadline(t *testing.T) {
+	d := testDB(t)
+	requireFTS(t, d)
+	searcher := &fakeVectorSearcher{}
+	d.SetVectorSearcher(searcher)
+	d.rawReader().SetMaxOpenConns(1)
+	conn, err := d.rawReader().Conn(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, conn.Close()) })
+	previous := contentScanTimeout
+	contentScanTimeout = time.Second
+	t.Cleanup(func() { contentScanTimeout = previous })
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	_, err = d.SearchContent(ctx, ContentSearchFilter{Mode: "hybrid", Pattern: "needle"})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Positive(t, searcher.calls, "semantic search runs before the FTS probe")
+	assert.NoError(t, ctx.Err(), "the keyword deadline expired before the caller deadline")
+}
 
 // seedSearchSession inserts one session with the given messages
 // (role/content pairs) for content-search tests.
@@ -29,7 +124,65 @@ func seedSearchSession(t *testing.T, d *DB, id, project string, msgs [][2]string
 			Content: rc[1], Timestamp: "2026-05-20T12:00:0" + itoa(i) + "Z",
 		})
 	}
-	require.NoError(t, d.ReplaceSessionMessages(id, out), "ReplaceSessionMessages")
+	require.NoError(t, d.ReplaceSessionMessages(t.Context(), id, out), "ReplaceSessionMessages")
+}
+
+func TestSearchContentThinkingDedupeMatches(t *testing.T) {
+	for _, mode := range []string{"substring", "regex"} {
+		for _, tc := range []struct {
+			name      string
+			content   string
+			thinking  string
+			dialogue  *string
+			pattern   string
+			locations []string
+		}{
+			{"codebuddy", "Answer", "needle", nil, "needle", []string{"thinking"}},
+			{"codebuddy_literal_marker", "The literal marker is [Thinking]", "needle", nil, "needle", []string{"thinking"}},
+			{"multiple_inline_blocks", "[Thinking]\nab\n[/Thinking]\n[Thinking]\ncd\n[/Thinking]\nanswer", "ab\n\ncd", nil, "cd", []string{"message"}},
+			{"shared_start", strings.Repeat("shared ", 12) + "answer", strings.Repeat("shared ", 12) + "reasoningneedle", nil, "reasoningneedle", []string{"thinking"}},
+			{"projected_dialogue", "answerneedle [Thinking]\nanswerneedle\n[/Thinking]", "answerneedle", new("answerneedle"), "answerneedle", []string{"message", "thinking"}},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				d := testDB(t)
+				seedSearchSession(t, d, "s1", "proj", nil)
+				insertMessages(t, d, Message{
+					SessionID: "s1", Ordinal: 0, Role: "assistant",
+					Content: tc.content, ThinkingText: tc.thinking, DialogueText: tc.dialogue,
+				})
+				for _, sources := range []struct {
+					name    string
+					sources []string
+				}{
+					{"default", nil},
+					{"messages_and_thinking", []string{"messages", "thinking"}},
+					{"thinking_only", []string{"thinking"}},
+				} {
+					t.Run(sources.name, func(t *testing.T) {
+						pattern := tc.pattern
+						if mode == "regex" && tc.name == "shared_start" {
+							// Both fields pass the literal-prefix prefilter, but
+							// only reasoning matches the complete expression.
+							pattern = "shared.*reasoningneedle"
+						}
+						got, err := d.SearchContent(t.Context(), ContentSearchFilter{
+							Pattern: pattern, Mode: mode, Sources: sources.sources,
+						})
+						require.NoError(t, err)
+						locations := tc.locations
+						if sources.name == "thinking_only" {
+							locations = []string{"thinking"}
+						}
+						require.Len(t, got.Matches, len(locations))
+						for i, location := range locations {
+							assert.Equal(t, location, got.Matches[i].Location)
+							assert.Contains(t, got.Matches[i].Snippet, tc.pattern)
+						}
+					})
+				}
+			})
+		}
+	}
 }
 
 func TestSearchContentSubstringMessages(t *testing.T) {
@@ -38,7 +191,7 @@ func TestSearchContentSubstringMessages(t *testing.T) {
 		{"user", "please find the DATABASE_URL value"},
 		{"assistant", "sure, here is the answer"},
 	})
-	got, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	got, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "database_url", Mode: "substring",
 		Sources: []string{"messages"}, Limit: 50,
 	})
@@ -69,7 +222,7 @@ func TestSearchContentRedactsStraddlingSecret(t *testing.T) {
 		Pattern: "attached key", Mode: "substring",
 		Sources: []string{"messages"}, Limit: 50,
 	}
-	got, err := d.SearchContent(context.Background(), base)
+	got, err := d.SearchContent(t.Context(), base)
 	require.NoError(t, err, "SearchContent")
 	require.Len(t, got.Matches, 1)
 	assert.NotContains(t, got.Matches[0].Snippet, "SECRETKEYMATERIAL",
@@ -79,7 +232,7 @@ func TestSearchContentRedactsStraddlingSecret(t *testing.T) {
 
 	// Reveal opts out of redaction (localhost-gated upstream): raw bytes show.
 	base.RevealSecrets = true
-	rev, err := d.SearchContent(context.Background(), base)
+	rev, err := d.SearchContent(t.Context(), base)
 	require.NoError(t, err, "SearchContent reveal")
 	assert.Contains(t, rev.Matches[0].Snippet, "SECRETKEYMATERIAL",
 		"reveal snippet should show raw bytes")
@@ -104,7 +257,7 @@ func TestCaseInsensitiveSpanUnicodeOffset(t *testing.T) {
 // taken from the matched bytes rather than from the pattern. U+212A KELVIN
 // SIGN is three bytes and folds to the one-byte "k", so start+len(pattern)
 // lands inside a rune of the body when the body carries the long form and
-// overshoots the match when the pattern does. snippetBounds snaps only its
+// overshoots the match when the pattern does. SnippetBounds snaps only its
 // padding edges and leaves the span alone, so a span that is not rune-aligned
 // reaches the slice unrepaired.
 func TestCaseInsensitiveSpanEndTracksMatchedBytes(t *testing.T) {
@@ -132,7 +285,7 @@ func TestCaseInsensitiveSpanEndTracksMatchedBytes(t *testing.T) {
 
 // TestFTSSnippetRangeRuneAligned pins the same guarantee for the shared
 // snippet-centering helper every backend calls (SQLite, the PostgreSQL keyword
-// and hybrid legs, DuckDB).
+// and hybrid legs, ClickHouse).
 func TestFTSSnippetRangeRuneAligned(t *testing.T) {
 	body := "prefix a\u212Ab suffix"
 	start, end := FTSSnippetRange("k", body)
@@ -169,10 +322,10 @@ func TestSearchContentToolIO(t *testing.T) {
 			ResultContent: "AWS_SECRET=topsecretvalue123",
 		}},
 	}}
-	require.NoError(t, d.ReplaceSessionMessages("s2", msgs),
+	require.NoError(t, d.ReplaceSessionMessages(t.Context(), "s2", msgs),
 		"ReplaceSessionMessages")
 	// match in tool input
-	in, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	in, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "printenv", Mode: "substring",
 		Sources: []string{"tool_input"}, Limit: 50,
 	})
@@ -181,7 +334,7 @@ func TestSearchContentToolIO(t *testing.T) {
 	require.Equal(t, "tool_input", in.Matches[0].Location, "Location")
 	assert.Equal(t, "Bash", in.Matches[0].ToolName, "ToolName")
 	// match in tool result
-	res, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	res, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "topsecretvalue", Mode: "substring",
 		Sources: []string{"tool_result"}, Limit: 50,
 	})
@@ -217,7 +370,7 @@ func TestSearchContentEmptyToolUseIDNotSuppressed(t *testing.T) {
 			},
 		},
 	}}
-	require.NoError(t, d.ReplaceSessionMessages("empti", msgs),
+	require.NoError(t, d.ReplaceSessionMessages(t.Context(), "empti", msgs),
 		"ReplaceSessionMessages")
 	// ReplaceSessionMessages routes empty ToolUseID through nilIfEmpty so
 	// it lands as NULL. NULL = NULL is false in SQL, so the dedup bug we
@@ -229,11 +382,11 @@ func TestSearchContentEmptyToolUseIDNotSuppressed(t *testing.T) {
 		"UPDATE tool_calls SET tool_use_id = '' WHERE session_id = 'empti'",
 		"UPDATE tool_result_events SET tool_use_id = '' WHERE session_id = 'empti'",
 	} {
-		_, err := d.getWriter().Exec(sql)
+		_, err := d.getWriter().Exec(t.Context(), sql)
 		require.NoError(t, err, "force empty tool_use_id")
 	}
 	for _, mode := range []string{"substring", "regex"} {
-		got, err := d.SearchContent(context.Background(), ContentSearchFilter{
+		got, err := d.SearchContent(t.Context(), ContentSearchFilter{
 			Pattern: "FINDA", Mode: mode,
 			Sources: []string{"tool_result"}, Limit: 50,
 		})
@@ -244,7 +397,7 @@ func TestSearchContentEmptyToolUseIDNotSuppressed(t *testing.T) {
 			"%s: want 1 tool_result", mode)
 	}
 	// The event-delivered result is still searchable via the events branch.
-	ev, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	ev, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "FINDB", Mode: "substring",
 		Sources: []string{"tool_result"}, Limit: 50,
 	})
@@ -273,7 +426,7 @@ func TestSearchContentPaginationStableAcrossTies(t *testing.T) {
 			ResultContent: "FINDME in result",
 		}},
 	}}
-	require.NoError(t, d.ReplaceSessionMessages("tie", msgs),
+	require.NoError(t, d.ReplaceSessionMessages(t.Context(), "tie", msgs),
 		"ReplaceSessionMessages")
 	base := ContentSearchFilter{
 		Pattern: "FINDME", Mode: "substring",
@@ -281,7 +434,7 @@ func TestSearchContentPaginationStableAcrossTies(t *testing.T) {
 	}
 	full := base
 	full.Limit = 50
-	all, err := d.SearchContent(context.Background(), full)
+	all, err := d.SearchContent(t.Context(), full)
 	require.NoError(t, err, "SearchContent full")
 	require.Len(t, all.Matches, 3, "tied matches")
 	// The tie-break orders the three sources deterministically by source rank.
@@ -295,7 +448,7 @@ func TestSearchContentPaginationStableAcrossTies(t *testing.T) {
 		p := base
 		p.Limit = 1
 		p.Cursor = cursor
-		page, err := d.SearchContent(context.Background(), p)
+		page, err := d.SearchContent(t.Context(), p)
 		require.NoError(t, err, "SearchContent page at cursor %d", cursor)
 		paged = append(paged, page.Matches...)
 		if page.NextCursor == 0 {
@@ -317,7 +470,7 @@ func TestSearchContentRegex(t *testing.T) {
 		{"user", "key AKIA" + "7QHWN2DKR4FYPLJM here"},
 		{"assistant", "no secrets in this line"},
 	})
-	got, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	got, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: `AKIA[0-9A-Z]{16}`, Mode: "regex",
 		Sources: []string{"messages"}, Limit: 50,
 	})
@@ -328,29 +481,31 @@ func TestSearchContentRegex(t *testing.T) {
 
 func TestSearchContentUnknownSource(t *testing.T) {
 	d := testDB(t)
-	_, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	_, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "x", Mode: "substring", Sources: []string{"messages", "bogus"},
 	})
-	require.Error(t, err, "expected error for unknown source name")
+	var inputErr *SearchInputError
+	require.ErrorAs(t, err, &inputErr, "expected validation error for unknown source name")
 }
 
 func TestSearchContentRegexInvalid(t *testing.T) {
 	d := testDB(t)
-	_, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	_, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: `(unclosed`, Mode: "regex", Sources: []string{"messages"},
 	})
-	require.Error(t, err, "expected error for invalid regex")
+	var inputErr *SearchInputError
+	require.ErrorAs(t, err, &inputErr, "expected validation error for invalid regex")
 }
 
 func TestSearchContentFTS(t *testing.T) {
 	d := testDB(t)
-	if !d.HasFTS() {
+	if !d.HasFTS(t.Context()) {
 		t.Skip("fts5 not available")
 	}
 	seedSearchSession(t, d, "f1", "proj", [][2]string{
 		{"user", "optimize the database query performance"},
 	})
-	got, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	got, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "optimize", Mode: "fts",
 		Sources: []string{"messages"}, Limit: 50,
 	})
@@ -359,9 +514,326 @@ func TestSearchContentFTS(t *testing.T) {
 	assert.Equal(t, "message", got.Matches[0].Location, "fts match Location")
 }
 
+func TestSearchContentFTSContentColumnFilter(t *testing.T) {
+	for _, mode := range []string{"fts", "hybrid"} {
+		t.Run(mode, func(t *testing.T) {
+			d := testDB(t)
+			requireFTS(t, d)
+			seedSearchSession(t, d, "column-filter", "proj", nil)
+			insertMessages(t, d, Message{
+				SessionID: "column-filter", Role: "assistant",
+				Content: "needle [Thinking] hiddenneedle", DialogueText: new("needle"),
+			})
+			if mode == "hybrid" {
+				d.SetVectorSearcher(&fakeVectorSearcher{})
+			}
+			for _, tc := range []struct {
+				pattern string
+				want    int
+				wantErr bool
+			}{
+				{`"needle" AND content:needle`, 1, false},
+				{`"hiddenneedle" AND content:hiddenneedle`, 0, false},
+				{`"absent") OR (hiddenneedle`, 0, true},
+			} {
+				t.Run(tc.pattern, func(t *testing.T) {
+					page, err := d.SearchContent(t.Context(), ContentSearchFilter{
+						Pattern: tc.pattern, Mode: mode, Sources: []string{"messages"},
+					})
+					if tc.wantErr {
+						var inputErr *SearchInputError
+						require.ErrorAs(t, err, &inputErr)
+						assert.Contains(t, inputErr.Error(), "invalid FTS query")
+						return
+					}
+					require.NoError(t, err)
+					assert.Len(t, page.Matches, tc.want)
+				})
+			}
+		})
+	}
+}
+
+func TestSearchContentTermsAcrossExchange(t *testing.T) {
+	d := testDB(t)
+	insertSession(t, d, "terms-main", "proj", func(s *Session) {
+		s.Agent = "claude"
+		s.UserMessageCount = 2
+	})
+	messages := []Message{
+		{
+			SessionID: "terms-main", Ordinal: 0, Role: "user",
+			Content: "deploy alpha%_\\ marker", Timestamp: "2026-05-20T10:00:00Z",
+		},
+		{
+			SessionID: "terms-main", Ordinal: 1, Role: "assistant",
+			Content: "the beta setting is required", Timestamp: "2026-05-20T10:01:00Z",
+		},
+		{
+			SessionID: "terms-main", Ordinal: 2, Role: "user",
+			Content: "alpha appears again", Timestamp: "2026-05-20T10:02:00Z",
+		},
+		{
+			SessionID: "terms-main", Ordinal: 3, Role: "assistant",
+			Content: "gamma only", Timestamp: "2026-05-20T10:03:00Z",
+		},
+	}
+	require.NoError(t, d.ReplaceSessionMessages(t.Context(), "terms-main", messages))
+
+	got, err := d.SearchContent(t.Context(), ContentSearchFilter{
+		Pattern: "alpha beta", Mode: "terms", Scope: "all", Limit: 50,
+		IncludeOneShot: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, got.Matches, 1)
+	match := got.Matches[0]
+	assert.Equal(t, "terms-main", match.SessionID)
+	assert.Equal(t, 0, match.Ordinal)
+	assert.Equal(t, [2]int{0, 1}, match.OrdinalRange)
+	assert.Contains(t, match.Snippet, "alpha")
+	assert.Contains(t, match.Snippet, "beta")
+	assert.False(t, match.Subordinate)
+
+	literal, err := d.SearchContent(t.Context(), ContentSearchFilter{
+		Pattern: `alpha%_\ beta`, Mode: "terms", Scope: "all", Limit: 50,
+		IncludeOneShot: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, literal.Matches, 1, "wildcard characters must be literal")
+
+	missing, err := d.SearchContent(t.Context(), ContentSearchFilter{
+		Pattern: "alpha missing", Mode: "terms", Scope: "all", Limit: 50,
+		IncludeOneShot: true,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, missing.Matches)
+}
+
+func TestSearchContentTermsRequiresOneExchange(t *testing.T) {
+	d := testDB(t)
+	insertSession(t, d, "terms-split", "proj", func(s *Session) {
+		s.UserMessageCount = 2
+	})
+	require.NoError(t, d.ReplaceSessionMessages(t.Context(), "terms-split", []Message{
+		{SessionID: "terms-split", Ordinal: 0, Role: "user", Content: "first mentions alpha"},
+		{SessionID: "terms-split", Ordinal: 1, Role: "assistant", Content: "plain reply"},
+		{SessionID: "terms-split", Ordinal: 2, Role: "user", Content: "second mentions beta"},
+	}))
+
+	got, err := d.SearchContent(t.Context(), ContentSearchFilter{
+		Pattern: "alpha beta", Mode: "terms", Limit: 50, IncludeOneShot: true,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, got.Matches,
+		"terms in different exchanges of one session must not match")
+}
+
+func TestSearchContentTermsKeepsWholeExchangeAroundOneHit(t *testing.T) {
+	d := testDB(t)
+	insertSession(t, d, "terms-one-hit", "proj", func(s *Session) {
+		s.UserMessageCount = 2
+	})
+	require.NoError(t, d.ReplaceSessionMessages(t.Context(), "terms-one-hit", []Message{
+		{SessionID: "terms-one-hit", Ordinal: 0, Role: "user", Content: "unrelated opener"},
+		{SessionID: "terms-one-hit", Ordinal: 1, Role: "assistant", Content: "unrelated reply"},
+		{SessionID: "terms-one-hit", Ordinal: 2, Role: "user", Content: "first question"},
+		{SessionID: "terms-one-hit", Ordinal: 3, Role: "assistant", Content: "the deploy step"},
+		{SessionID: "terms-one-hit", Ordinal: 4, Role: "assistant", Content: "closing remark"},
+	}))
+
+	got, err := d.SearchContent(t.Context(), ContentSearchFilter{
+		Pattern: "deploy", Mode: "terms", Limit: 50, IncludeOneShot: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, got.Matches, 1)
+	assert.Equal(t, 2, got.Matches[0].Ordinal)
+	assert.Equal(t, [2]int{2, 4}, got.Matches[0].OrdinalRange,
+		"the match covers every message of its exchange, not only the hit")
+
+	split, err := d.SearchContent(t.Context(), ContentSearchFilter{
+		Pattern: "question remark", Mode: "terms", Limit: 50, IncludeOneShot: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, split.Matches, 1,
+		"terms in different messages of one exchange still match")
+	assert.Equal(t, [2]int{2, 4}, split.Matches[0].OrdinalRange)
+}
+
+func TestSearchContentTermsIgnoresAssistantPrelude(t *testing.T) {
+	d := testDB(t)
+	insertSession(t, d, "terms-prelude", "proj", func(s *Session) {
+		s.UserMessageCount = 1
+	})
+	require.NoError(t, d.ReplaceSessionMessages(t.Context(), "terms-prelude", []Message{
+		{SessionID: "terms-prelude", Ordinal: 0, Role: "assistant", Content: "prelude alpha"},
+		{SessionID: "terms-prelude", Ordinal: 1, Role: "assistant", Content: "carries beta too"},
+		{SessionID: "terms-prelude", Ordinal: 2, Role: "user", Content: "asks about alpha"},
+		{SessionID: "terms-prelude", Ordinal: 3, Role: "assistant", Content: "plain answer"},
+	}))
+
+	// An exchange is a user message plus its ensuing assistant run, so the
+	// assistant rows before the first user message form no exchange even when
+	// every term occurs among them.
+	got, err := d.SearchContent(t.Context(), ContentSearchFilter{
+		Pattern: "alpha beta", Mode: "terms", Limit: 50, IncludeOneShot: true,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, got.Matches,
+		"assistant messages before the first user message must not match")
+
+	anchored, err := d.SearchContent(t.Context(), ContentSearchFilter{
+		Pattern: "alpha asks", Mode: "terms", Limit: 50, IncludeOneShot: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, anchored.Matches, 1, "the user-anchored exchange still matches")
+	assert.Equal(t, 2, anchored.Matches[0].Ordinal)
+}
+
+func TestSearchContentTermsSnippetStaysBoundedForDistantTerms(t *testing.T) {
+	d := testDB(t)
+	insertSession(t, d, "terms-long", "proj", func(s *Session) {
+		s.UserMessageCount = 2
+	})
+	require.NoError(t, d.ReplaceSessionMessages(t.Context(), "terms-long", []Message{
+		{
+			SessionID: "terms-long", Ordinal: 0, Role: "user",
+			Content: "alpha " + strings.Repeat("filler ", 400),
+		},
+		{
+			SessionID: "terms-long", Ordinal: 1, Role: "assistant",
+			Content: strings.Repeat("padding ", 400) + "beta",
+		},
+	}))
+
+	got, err := d.SearchContent(t.Context(), ContentSearchFilter{
+		Pattern: "alpha beta", Mode: "terms", Limit: 50, IncludeOneShot: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, got.Matches, 1)
+	snippet := got.Matches[0].Snippet
+	assert.True(t, strings.HasPrefix(snippet, "alpha filler"), snippet)
+	assert.True(t, strings.HasSuffix(snippet, "padding beta"), snippet)
+	assert.Contains(t, snippet, " ... ")
+	// Two windows of at most 60 bytes of context per side, one separator.
+	assert.LessOrEqual(t, len(snippet), 260)
+}
+
+func TestSearchContentTermsScopeAndStablePaging(t *testing.T) {
+	d := testDB(t)
+	for _, session := range []struct {
+		id        string
+		ended     string
+		sidechain bool
+	}{
+		{id: "terms-top-new", ended: "2026-05-20T12:00:00Z"},
+		{id: "terms-side-newest", ended: "2026-05-20T13:00:00Z", sidechain: true},
+		{id: "terms-top-old", ended: "2026-05-20T11:00:00Z"},
+	} {
+		insertSession(t, d, session.id, "proj", func(s *Session) {
+			s.Agent = "claude"
+			s.UserMessageCount = 2
+			s.EndedAt = &session.ended
+		})
+		msgs := []Message{
+			{
+				SessionID: session.id, Ordinal: 0, Role: "user", Content: "alpha",
+				Timestamp: session.ended, IsSidechain: session.sidechain,
+			},
+			{
+				SessionID: session.id, Ordinal: 1, Role: "assistant", Content: "beta",
+				Timestamp: session.ended, IsSidechain: session.sidechain,
+			},
+		}
+		require.NoError(t, d.ReplaceSessionMessages(t.Context(), session.id, msgs))
+	}
+
+	all, err := d.SearchContent(t.Context(), ContentSearchFilter{
+		Pattern: "alpha beta", Mode: "terms", Scope: "all", Limit: 50,
+		IncludeOneShot: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, all.Matches, 3)
+	assert.Equal(t, []string{"terms-top-new", "terms-top-old", "terms-side-newest"},
+		[]string{all.Matches[0].SessionID, all.Matches[1].SessionID, all.Matches[2].SessionID})
+	assert.False(t, all.Matches[0].Subordinate)
+	assert.True(t, all.Matches[2].Subordinate)
+
+	top, err := d.SearchContent(t.Context(), ContentSearchFilter{
+		Pattern: "alpha beta", Mode: "terms", Scope: "top", Limit: 1,
+		IncludeOneShot: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, top.Matches, 1)
+	assert.Equal(t, "terms-top-new", top.Matches[0].SessionID)
+	require.NotZero(t, top.NextCursor)
+
+	next, err := d.SearchContent(t.Context(), ContentSearchFilter{
+		Pattern: "alpha beta", Mode: "terms", Scope: "top", Limit: 1,
+		Cursor: top.NextCursor, IncludeOneShot: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, next.Matches, 1)
+	assert.Equal(t, "terms-top-old", next.Matches[0].SessionID)
+	assert.Zero(t, next.NextCursor)
+}
+
+func TestSearchContentExactSessionAndBranchFilters(t *testing.T) {
+	d := testDB(t)
+	insertSession(t, d, "exact-parent", "proj", func(s *Session) {
+		s.Agent = "claude"
+		s.UserMessageCount = 2
+	})
+	for _, session := range []struct{ id, branch string }{
+		{id: "exact-main", branch: "main"},
+		{id: "exact-feature", branch: "feature/memory"},
+	} {
+		insertSession(t, d, session.id, "proj", func(s *Session) {
+			s.Agent = "claude"
+			s.GitBranch = session.branch
+			s.UserMessageCount = 2
+		})
+		require.NoError(t, d.ReplaceSessionMessages(t.Context(), session.id, []Message{
+			{SessionID: session.id, Ordinal: 0, Role: "user", Content: "EXACTNEEDLE"},
+		}))
+	}
+
+	got, err := d.SearchContent(t.Context(), ContentSearchFilter{
+		Pattern: "EXACTNEEDLE", Mode: "substring", SessionID: "exact-feature",
+		GitBranchExact: "feature/memory", IncludeOneShot: true, Limit: 50,
+	})
+	require.NoError(t, err)
+	require.Len(t, got.Matches, 1)
+	assert.Equal(t, "exact-feature", got.Matches[0].SessionID)
+
+	none, err := d.SearchContent(t.Context(), ContentSearchFilter{
+		Pattern: "EXACTNEEDLE", Mode: "substring", SessionID: "exact-feature",
+		GitBranchExact: "main", IncludeOneShot: true, Limit: 50,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, none.Matches)
+
+	insertSession(t, d, "exact-child", "proj", func(s *Session) {
+		s.Agent = "claude"
+		s.GitBranch = "feature/memory"
+		s.UserMessageCount = 1
+		s.ParentSessionID = Ptr("exact-parent")
+		s.RelationshipType = "subagent"
+	})
+	require.NoError(t, d.ReplaceSessionMessages(t.Context(), "exact-child", []Message{
+		{SessionID: "exact-child", Ordinal: 0, Role: "user", Content: "EXACTNEEDLE child"},
+	}))
+	child, err := d.SearchContent(t.Context(), ContentSearchFilter{
+		Pattern: "EXACTNEEDLE", Mode: "substring", SessionID: "exact-child",
+		GitBranchExact: "feature/memory", IncludeOneShot: true, Limit: 50,
+	})
+	require.NoError(t, err)
+	require.Len(t, child.Matches, 1, "an exact ID must bypass sidebar-child hiding")
+	assert.Equal(t, "exact-child", child.Matches[0].SessionID)
+}
+
 func TestSearchContentFTSPhraseSnippetFallsBackToFirstToken(t *testing.T) {
 	d := testDB(t)
-	if !d.HasFTS() {
+	if !d.HasFTS(t.Context()) {
 		t.Skip("fts5 not available")
 	}
 	body := strings.Repeat("prefix ", 30) + "foo-bar lives here"
@@ -369,7 +841,7 @@ func TestSearchContentFTSPhraseSnippetFallsBackToFirstToken(t *testing.T) {
 		{"user", body},
 	})
 
-	got, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	got, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: `"foo bar"`, Mode: "fts",
 		Sources: []string{"messages"}, Limit: 50,
 	})
@@ -378,9 +850,52 @@ func TestSearchContentFTSPhraseSnippetFallsBackToFirstToken(t *testing.T) {
 	assert.Contains(t, got.Matches[0].Snippet, "foo-bar")
 }
 
+// TestSearchContentFTSBooleanSnippetCentersOnMatchedOperand places each
+// matching operand past the opening snippet window, after text that holds a
+// non-matching operand, a negated operand, or an operator word.
+func TestSearchContentFTSBooleanSnippetCentersOnMatchedOperand(t *testing.T) {
+	d := testDB(t)
+	if !d.HasFTS(t.Context()) {
+		t.Skip("fts5 not available")
+	}
+	filler := strings.Repeat("filler ", 40)
+	for _, tc := range []struct {
+		name, query, body, want string
+	}{
+		{"later OR operand", `"alpha" OR "beta"`, "Order notes " + filler + "beta closes", "beta closes"},
+		{"OR phrase", `"absent" OR "fix bug"`, filler + "fix bug closes", "fix bug closes"},
+		{"negated operand", `"alpha" NOT "beta" OR "gamma"`, "beta opens " + filler + "gamma closes", "gamma closes"},
+		{"unsatisfied AND", `"alpha" AND "beta" OR "gamma"`, "alpha opens " + filler + "gamma closes", "gamma closes"},
+		// SQLite matches tokens, not substrings: the phrase matches across
+		// punctuation and a stemmed word matches its inflections.
+		{"negated phrase across punctuation", `"alpha" NOT "foo bar" OR "gamma"`, "alpha opens foo-bar " + filler + "gamma closes", "gamma closes"},
+		{"negated stem", `"alpha" NOT "runs" OR "gamma"`, "alpha opens running " + filler + "gamma closes", "gamma closes"},
+		{"OR phrase across punctuation", `"absent" OR "foo bar"`, filler + "foo-bar closes", "foo-bar closes"},
+		// A star inside quotes is punctuation, not a prefix marker.
+		{"negated quoted star", `"alpha" NOT "beta*"`, "betamax opens " + filler + "alpha closes", "alpha closes"},
+		{"quoted star OR", `"beta*" OR "gamma"`, "betamax opens " + filler + "gamma beta closes", "gamma beta closes"},
+		{"quoted star alone", `"beta*" OR "absent"`, "betamax opens " + filler + "beta closes", "beta closes"},
+		// Phrase joins and column filters fall back to substring centering.
+		{"phrase join", `"foo" + "bar" OR "baz"`, filler + "foo bar closes", "foo bar closes"},
+		{"column filter", `"needle" AND content:needle OR "absent"`, filler + "needle closes", "needle closes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := strings.ReplaceAll(tc.name, " ", "-")
+			seedSearchSession(t, d, id, "proj", [][2]string{{"user", tc.body}})
+			got, err := d.SearchContent(t.Context(), ContentSearchFilter{
+				Pattern: tc.query, Mode: "fts", SessionID: id,
+				Sources: []string{"messages"}, Limit: 50,
+			})
+			require.NoError(t, err)
+			require.Len(t, got.Matches, 1)
+			assert.Contains(t, got.Matches[0].Snippet, tc.want)
+		})
+	}
+}
+
 func TestSearchContentFTSInvalidQuery(t *testing.T) {
 	d := testDB(t)
-	if !d.HasFTS() {
+	if !d.HasFTS(t.Context()) {
 		t.Skip("fts5 not available")
 	}
 	seedSearchSession(t, d, "f2", "proj", [][2]string{
@@ -388,32 +903,32 @@ func TestSearchContentFTSInvalidQuery(t *testing.T) {
 	})
 	// A lone double quote is an unbalanced FTS phrase, so SQLite raises a
 	// generic syntax error that must be classified as user input, not a 500.
-	_, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	_, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: `"`, Mode: "fts",
 		Sources: []string{"messages"}, Limit: 50,
 	})
 	var inputErr *SearchInputError
-	require.True(t, errors.As(err, &inputErr),
+	require.ErrorAs(t, err, &inputErr,
 		"malformed FTS query error = %v, want *SearchInputError", err)
 }
 
 func TestSearchContentFTSUnavailable(t *testing.T) {
 	d := testDB(t)
-	if !d.HasFTS() {
+	if !d.HasFTS(t.Context()) {
 		t.Skip("fts5 not available")
 	}
 	// Drop the FTS table so HasFTS reports unavailable; the FTS search must
 	// then fail with an internal (non-input) error rather than being
 	// misclassified as an invalid user query (HTTP 400).
-	_, err := d.getWriter().Exec("DROP TABLE IF EXISTS messages_fts")
+	_, err := d.getWriter().Exec(t.Context(), "DROP TABLE IF EXISTS messages_fts")
 	require.NoError(t, err, "drop messages_fts")
-	_, err = d.SearchContent(context.Background(), ContentSearchFilter{
+	_, err = d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "x", Mode: "fts",
 		Sources: []string{"messages"}, Limit: 50,
 	})
 	require.Error(t, err, "expected error when FTS is unavailable")
 	var inputErr *SearchInputError
-	assert.False(t, errors.As(err, &inputErr),
+	assert.NotErrorAs(t, err, &inputErr,
 		"FTS-unavailable misclassified as input error: %v", err)
 }
 
@@ -426,18 +941,20 @@ func TestSearchContentExcludeSystem(t *testing.T) {
 	// Plain content (no legacy system-prefix string) so the exclusion is
 	// driven solely by the persisted is_system flag, not SystemPrefixSQL.
 	msgs := []Message{
-		{SessionID: "s3", Ordinal: 0, Role: "user",
+		{
+			SessionID: "s3", Ordinal: 0, Role: "user",
 			Content: "ordinary message holding NEEDLE", IsSystem: true,
-			Timestamp: "2026-05-20T12:00:00Z"},
+			Timestamp: "2026-05-20T12:00:00Z",
+		},
 	}
-	require.NoError(t, d.ReplaceSessionMessages("s3", msgs),
+	require.NoError(t, d.ReplaceSessionMessages(t.Context(), "s3", msgs),
 		"ReplaceSessionMessages")
-	withSys, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	withSys, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "NEEDLE", Mode: "substring", Sources: []string{"messages"}, Limit: 50,
 	})
 	require.NoError(t, err, "SearchContent with system")
 	assert.Len(t, withSys.Matches, 1, "default should include system messages")
-	noSys, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	noSys, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "NEEDLE", Mode: "substring", Sources: []string{"messages"},
 		ExcludeSystem: true, Limit: 50,
 	})
@@ -462,15 +979,15 @@ func TestSearchContentExcludesAutomatedByDefault(t *testing.T) {
 		SessionID: "auto", Ordinal: 0, Role: "user",
 		Content: "automated NEEDLE run", Timestamp: "2026-05-20T12:00:00Z",
 	}}
-	require.NoError(t, d.ReplaceSessionMessages("auto", msgs),
+	require.NoError(t, d.ReplaceSessionMessages(t.Context(), "auto", msgs),
 		"ReplaceSessionMessages")
-	def, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	def, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "NEEDLE", Mode: "substring", Sources: []string{"messages"}, Limit: 50,
 	})
 	require.NoError(t, err, "SearchContent")
 	assert.Empty(t, def.Matches,
 		"automated session should be excluded by default")
-	inc, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	inc, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "NEEDLE", Mode: "substring", Sources: []string{"messages"},
 		IncludeAutomated: true, Limit: 50,
 	})
@@ -490,15 +1007,15 @@ func TestSearchContentExcludesOneShotByDefault(t *testing.T) {
 		SessionID: "one", Ordinal: 0, Role: "user",
 		Content: "leaked NEEDLE token", Timestamp: "2026-05-20T12:00:00Z",
 	}}
-	require.NoError(t, d.ReplaceSessionMessages("one", msgs),
+	require.NoError(t, d.ReplaceSessionMessages(t.Context(), "one", msgs),
 		"ReplaceSessionMessages")
-	def, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	def, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "NEEDLE", Mode: "substring", Sources: []string{"messages"}, Limit: 50,
 	})
 	require.NoError(t, err, "SearchContent")
 	assert.Empty(t, def.Matches,
 		"one-shot session should be excluded by default")
-	inc, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	inc, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "NEEDLE", Mode: "substring", Sources: []string{"messages"},
 		IncludeOneShot: true, Limit: 50,
 	})
@@ -528,9 +1045,9 @@ func TestSearchContentToolResultDedup(t *testing.T) {
 			}},
 		}},
 	}}
-	require.NoError(t, d.ReplaceSessionMessages("dup", msgs),
+	require.NoError(t, d.ReplaceSessionMessages(t.Context(), "dup", msgs),
 		"ReplaceSessionMessages")
-	got, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	got, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "DUPNEEDLE", Mode: "substring",
 		Sources: []string{"tool_result"}, Limit: 50,
 	})
@@ -542,24 +1059,28 @@ func TestSearchContentToolResultDedup(t *testing.T) {
 
 func TestSearchContentCursorPagination(t *testing.T) {
 	d := testDB(t)
-	seedSearchSession(t, d, "pg", "proj", [][2]string{
-		{"user", "alpha NEEDLE one"},
-		{"user", "beta NEEDLE two"},
-		{"user", "gamma NEEDLE three"},
-	})
-	first, err := d.SearchContent(context.Background(), ContentSearchFilter{
-		Pattern: "NEEDLE", Mode: "substring", Sources: []string{"messages"}, Limit: 2,
-	})
-	require.NoError(t, err, "SearchContent page1")
-	require.Len(t, first.Matches, 2, "page1 matches")
-	require.Equal(t, 2, first.NextCursor, "page1 cursor")
-	second, err := d.SearchContent(context.Background(), ContentSearchFilter{
-		Pattern: "NEEDLE", Mode: "substring", Sources: []string{"messages"},
-		Limit: 2, Cursor: first.NextCursor,
-	})
-	require.NoError(t, err, "SearchContent page2")
-	require.Len(t, second.Matches, 1, "page2 matches")
-	require.Equal(t, 0, second.NextCursor, "page2 cursor")
+	insertSession(t, d, "pg", "proj", func(s *Session) { s.UserMessageCount = 2 })
+	insertMessages(t, d,
+		Message{SessionID: "pg", Ordinal: 0, Role: "user", Content: "alpha NEEDLE one"},
+		Message{SessionID: "pg", Ordinal: 1, Role: "user", Content: "beta NEEDLE two"},
+		Message{SessionID: "pg", Ordinal: 2, Role: "user", Content: "gamma NEEDLE three"},
+	)
+	for _, mode := range []string{"substring", "fts"} {
+		first, err := d.SearchContent(t.Context(), ContentSearchFilter{
+			Pattern: "NEEDLE", Mode: mode, Sources: []string{"messages"}, Limit: 2,
+		})
+		require.NoError(t, err, "SearchContent page1")
+		require.Len(t, first.Matches, 2, "page1 matches")
+		require.Equal(t, 2, first.NextCursor, "page1 cursor")
+		second, err := d.SearchContent(t.Context(), ContentSearchFilter{
+			Pattern: "NEEDLE", Mode: mode, Sources: []string{"messages"},
+			Limit: 2, Cursor: first.NextCursor,
+		})
+		require.NoError(t, err, "SearchContent page2")
+		require.Len(t, second.Matches, 1, "page2 matches")
+		require.Equal(t, 0, second.NextCursor, "page2 cursor")
+		assert.ElementsMatch(t, []int{0, 1, 2}, []int{first.Matches[0].Ordinal, first.Matches[1].Ordinal, second.Matches[0].Ordinal})
+	}
 }
 
 func TestSearchContentMultiSourceWithProjectFilter(t *testing.T) {
@@ -578,10 +1099,10 @@ func TestSearchContentMultiSourceWithProjectFilter(t *testing.T) {
 				InputJSON: `{"command":"FINDME"}`, ResultContent: "out FINDME",
 			}},
 		}}
-		require.NoError(t, d.ReplaceSessionMessages(id, msgs),
+		require.NoError(t, d.ReplaceSessionMessages(t.Context(), id, msgs),
 			"ReplaceSessionMessages %s", id)
 	}
-	got, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	got, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "FINDME", Mode: "substring",
 		Sources: []string{"messages", "tool_input", "tool_result"},
 		Project: "alpha", Limit: 50,
@@ -614,7 +1135,7 @@ func TestSearchContentDateFilterUsesRequestedTimezone(t *testing.T) {
 		})
 	}
 
-	got, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	got, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "TIMEZONE_NEEDLE", Mode: "substring",
 		Sources: []string{"messages"}, Date: "2024-06-16",
 		Timezone: "America/New_York", Limit: 50,
@@ -632,7 +1153,7 @@ func TestSnippetWindowRuneBoundaries(t *testing.T) {
 	start := strings.Index(text, "MATCH")
 	end := start + len("MATCH")
 	window := func(radius int) string {
-		lo, hi := snippetBounds(text, start, end, radius)
+		lo, hi := SnippetBounds(text, start, end, radius)
 		return text[lo:hi]
 	}
 	// radius 3 lands mid-rune on both sides, so the partial padding runes are
@@ -653,14 +1174,14 @@ func TestFTSSnippetCentersOnPhrase(t *testing.T) {
 
 	t.Run("phrase present centers on phrase", func(t *testing.T) {
 		f := ContentSearchFilter{Pattern: `"error handler"`, Mode: "fts"}
-		assert.Contains(t, f.ftsSnippet(body), "error handler",
+		assert.Contains(t, f.ftsSnippet(body, ""), "error handler",
 			"snippet did not center on the phrase")
 	})
 	t.Run("phrase absent falls back to first token", func(t *testing.T) {
 		// No contiguous "error handler" substring, so centering falls back to
 		// the first token "error", windowing its early occurrence.
 		f := ContentSearchFilter{Pattern: `"error nonexistent"`, Mode: "fts"}
-		assert.Contains(t, f.ftsSnippet(body), "error in the early",
+		assert.Contains(t, f.ftsSnippet(body, ""), "error in the early",
 			"fallback snippet not centered on first token")
 	})
 }
@@ -686,7 +1207,7 @@ func seedUnitSession(
 			msgs[i].Timestamp = fmt.Sprintf("2026-05-20T12:00:%02dZ", i)
 		}
 	}
-	require.NoError(t, d.ReplaceSessionMessages(id, msgs),
+	require.NoError(t, d.ReplaceSessionMessages(t.Context(), id, msgs),
 		"ReplaceSessionMessages %s", id)
 }
 
@@ -718,7 +1239,7 @@ func TestSearchContentSubstringDerivedRunRange(t *testing.T) {
 		{Ordinal: 4, Role: "assistant", Content: "RUNHIT step three"},
 		{Ordinal: 5, Role: "user", Content: "next question"},
 	})
-	got, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	got, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "RUNHIT", Mode: "substring",
 		Sources: []string{"messages"}, Limit: 50,
 	})
@@ -739,7 +1260,7 @@ func TestSearchContentSubstringDerivedRunRange(t *testing.T) {
 
 	// ExcludeSystem drops the system row but leaves the derived ranges of the
 	// surviving rows unchanged.
-	ex, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	ex, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "RUNHIT", Mode: "substring",
 		Sources: []string{"messages"}, ExcludeSystem: true, Limit: 50,
 	})
@@ -765,7 +1286,7 @@ func TestSearchContentSubstringSidechainRunSubordinate(t *testing.T) {
 		{Ordinal: 2, Role: "assistant", Content: "SIDEHIT step b", IsSidechain: true},
 		{Ordinal: 3, Role: "assistant", Content: "main MAINHIT answer"},
 	})
-	side, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	side, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "SIDEHIT", Mode: "substring",
 		Sources: []string{"messages"}, Limit: 50,
 	})
@@ -777,7 +1298,7 @@ func TestSearchContentSubstringSidechainRunSubordinate(t *testing.T) {
 		assert.True(t, m.Sidechain, "anchor sidechain flag")
 		assert.Empty(t, m.Relationship, "no session lineage")
 	}
-	main, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	main, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "MAINHIT", Mode: "substring",
 		Sources: []string{"messages"}, Limit: 50,
 	})
@@ -806,7 +1327,7 @@ func TestSearchContentSubstringSubagentLineage(t *testing.T) {
 		{Ordinal: 0, Role: "user", Content: "subagent prompt"},
 		{Ordinal: 1, Role: "assistant", Content: "SUBHIT answer"},
 	})
-	got, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	got, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "SUBHIT", Mode: "substring",
 		Sources: []string{"messages"}, IncludeChildren: true, Limit: 50,
 	})
@@ -828,16 +1349,18 @@ func TestSearchContentToolDerivedRunRange(t *testing.T) {
 	d := testDB(t)
 	seedUnitSession(t, d, "tool1", nil, []Message{
 		{Ordinal: 0, Role: "user", Content: "the question"},
-		{Ordinal: 1, Role: "assistant", Content: "running the tool",
+		{
+			Ordinal: 1, Role: "assistant", Content: "running the tool",
 			ToolCalls: []ToolCall{{
 				ToolName: "Bash", Category: "Bash", ToolUseID: "tu1",
 				InputJSON:     `{"command":"TOOLHIT"}`,
 				ResultContent: "output RESHIT data",
-			}}},
+			}},
+		},
 		{Ordinal: 2, Role: "assistant", Content: "continuing the answer"},
 		{Ordinal: 3, Role: "user", Content: "thanks"},
 	})
-	in, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	in, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "TOOLHIT", Mode: "substring",
 		Sources: []string{"tool_input"}, Limit: 50,
 	})
@@ -848,7 +1371,7 @@ func TestSearchContentToolDerivedRunRange(t *testing.T) {
 	assert.Equal(t, [2]int{1, 2}, in.Matches[0].OrdinalRange,
 		"tool_input anchor classified from the real message row")
 
-	res, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	res, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "RESHIT", Mode: "substring",
 		Sources: []string{"tool_result"}, Limit: 50,
 	})
@@ -867,14 +1390,16 @@ func TestSearchContentToolAnchorUsesRealRowRole(t *testing.T) {
 	d := testDB(t)
 	seedUnitSession(t, d, "toolu", nil, []Message{
 		{Ordinal: 0, Role: "user", Content: "prompt"},
-		{Ordinal: 1, Role: "user", Content: "user-attached call",
+		{
+			Ordinal: 1, Role: "user", Content: "user-attached call",
 			ToolCalls: []ToolCall{{
 				ToolName: "Bash", Category: "Bash", ToolUseID: "tuu",
 				InputJSON: `{"command":"UHIT"}`,
-			}}},
+			}},
+		},
 		{Ordinal: 2, Role: "assistant", Content: "assistant reply"},
 	})
-	got, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	got, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "UHIT", Mode: "substring",
 		Sources: []string{"tool_input"}, Limit: 50,
 	})
@@ -904,16 +1429,19 @@ func TestSearchContentToolResultEventsDerived(t *testing.T) {
 		s.ParentSessionID = Ptr("boss")
 		s.RelationshipType = "subagent"
 	})
-	_, err := d.getWriter().Exec(`INSERT INTO tool_result_events
+	_, err := d.getWriter().Exec(t.Context(), `INSERT INTO tool_result_events
 		(session_id, tool_call_message_ordinal, tool_use_id, source, status,
 		 content, content_length, timestamp, event_index)
 		VALUES ('evorph', 7, 'tux', 'stdout', 'success',
-		 'ORPHHIT event content', 21, '2026-05-20T12:00:00Z', 0)`)
+		 'ORPHHIT event content', 21, '2026-05-20T12:00:00Z', 0),
+		 ('boss', 7, 'top-orphan', 'stdout', 'success',
+		 'TOPORPH', 7, '2026-05-20T12:00:00Z', 0)`)
 	require.NoError(t, err, "insert orphan event")
 
 	seedUnitSession(t, d, "evrun", nil, []Message{
 		{Ordinal: 0, Role: "user", Content: "the question"},
-		{Ordinal: 1, Role: "assistant", Content: "running",
+		{
+			Ordinal: 1, Role: "assistant", Content: "running",
 			ToolCalls: []ToolCall{{
 				ToolName: "Bash", Category: "Bash", ToolUseID: "tu1",
 				InputJSON: `{"command":"x"}`,
@@ -921,11 +1449,12 @@ func TestSearchContentToolResultEventsDerived(t *testing.T) {
 					ToolUseID: "tu1", Source: "stdout", Status: "success",
 					Content: "EVHIT streamed output", EventIndex: 0,
 				}},
-			}}},
+			}},
+		},
 		{Ordinal: 2, Role: "assistant", Content: "wrapping up"},
 	})
 
-	orph, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	orph, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "ORPHHIT", Mode: "substring",
 		Sources: []string{"tool_result"}, IncludeChildren: true, Limit: 50,
 	})
@@ -939,7 +1468,22 @@ func TestSearchContentToolResultEventsDerived(t *testing.T) {
 	assert.Equal(t, "subagent", m.Relationship, "Relationship from sessions join")
 	assert.Equal(t, "boss", m.ParentSessionID, "ParentSessionID from sessions join")
 
-	ev, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	for _, mode := range []string{"substring", "regex"} {
+		page, err := d.SearchContent(t.Context(), ContentSearchFilter{
+			Pattern: "ORPHHIT", Mode: mode, Scope: "subordinate", Sources: []string{"tool_result"}, Limit: 1,
+		})
+		require.NoError(t, err)
+		require.Len(t, page.Matches, 1)
+		assert.Equal(t, "evorph", page.Matches[0].SessionID)
+		page, err = d.SearchContent(t.Context(), ContentSearchFilter{
+			Pattern: "TOPORPH", Mode: mode, Scope: "top", Sources: []string{"tool_result"}, Limit: 1,
+		})
+		require.NoError(t, err)
+		require.Len(t, page.Matches, 1)
+		assert.Equal(t, "boss", page.Matches[0].SessionID)
+	}
+
+	ev, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "EVHIT", Mode: "substring",
 		Sources: []string{"tool_result"}, Limit: 50,
 	})
@@ -959,7 +1503,7 @@ func TestSearchContentRegexDerivedRange(t *testing.T) {
 		{Ordinal: 1, Role: "assistant", Content: "RXHIT alpha"},
 		{Ordinal: 2, Role: "assistant", Content: "RXHIT beta"},
 	})
-	got, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	got, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: `RXHIT [a-z]+`, Mode: "regex",
 		Sources: []string{"messages"}, Limit: 50,
 	})
@@ -974,7 +1518,7 @@ func TestSearchContentRegexDerivedRange(t *testing.T) {
 // the shared derivation pass.
 func TestSearchContentFTSDerivedRange(t *testing.T) {
 	d := testDB(t)
-	if !d.HasFTS() {
+	if !d.HasFTS(t.Context()) {
 		t.Skip("fts5 not available")
 	}
 	seedUnitSession(t, d, "fx1", nil, []Message{
@@ -982,7 +1526,7 @@ func TestSearchContentFTSDerivedRange(t *testing.T) {
 		{Ordinal: 1, Role: "assistant", Content: "ftshit alpha step"},
 		{Ordinal: 2, Role: "assistant", Content: "ftshit beta step"},
 	})
-	got, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	got, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "ftshit", Mode: "fts",
 		Sources: []string{"messages"}, Limit: 50,
 	})
@@ -1023,14 +1567,14 @@ func TestSearchContentExcludeSessionIDs(t *testing.T) {
 		{"assistant", "ok"},
 	})
 
-	all, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	all, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "needle", Mode: "substring",
 		Sources: []string{"messages"}, Limit: 50,
 	})
 	require.NoError(t, err)
 	require.Len(t, all.Matches, 2)
 
-	got, err := d.SearchContent(context.Background(), ContentSearchFilter{
+	got, err := d.SearchContent(t.Context(), ContentSearchFilter{
 		Pattern: "needle", Mode: "substring",
 		Sources: []string{"messages"}, Limit: 1,
 		ExcludeSessionIDs: []string{"drop", " drop "},
@@ -1038,4 +1582,71 @@ func TestSearchContentExcludeSessionIDs(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got.Matches, 1, "excluded id must not consume the page")
 	assert.Equal(t, "keep", got.Matches[0].SessionID)
+}
+
+func TestContentScanDeadlineReleasesActiveReader(t *testing.T) {
+	d := testDB(t)
+	msgs := make([][2]string, 200)
+	for i := range msgs {
+		msgs[i] = [2]string{"user", "needle"}
+	}
+	seedSearchSession(t, d, "s1", "project", msgs)
+	d.rawReader().SetMaxIdleConns(0)
+	d.rawReader().SetMaxOpenConns(1)
+	d.rawReader().SetMaxIdleConns(1)
+	previous := contentScanTimeout
+	contentScanTimeout = time.Second
+	t.Cleanup(func() { contentScanTimeout = previous })
+	entered := make(chan struct{})
+	started := sync.OnceFunc(func() { close(entered) })
+	releaseScan := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(releaseScan) })
+	defer unblock()
+	conn, err := d.getReader().Conn(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, conn.Raw(func(raw any) error {
+		return raw.(interface{ RegisterFunc(string, any, bool) error }).RegisterFunc("julianday", func(string) float64 {
+			started()
+			<-releaseScan
+			return 0
+		}, false)
+	}))
+	require.NoError(t, conn.Close())
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.SearchContent(t.Context(), ContentSearchFilter{Mode: "substring", Pattern: "needle", Sources: []string{"messages"}, IncludeOneShot: true})
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		require.FailNow(t, "search returned before reaching the reader", "%v", err)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "search did not reach the reader")
+	}
+	assert.Positive(t, d.rawReader().Stats().InUse)
+	select {
+	case err := <-done:
+		require.FailNow(t, "search returned before its deadline", "%v", err)
+	case <-time.After(2 * time.Second):
+		unblock()
+	}
+	require.ErrorIs(t, <-done, context.DeadlineExceeded)
+	waitCtx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	conn, err = d.rawReader().Conn(waitCtx)
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	assert.Zero(t, d.rawReader().Stats().InUse)
+	var releases []func()
+	defer func() {
+		for _, release := range releases {
+			release()
+		}
+	}()
+	for range bulkReadSlots {
+		release, ok := d.tryAcquireBulkRead()
+		require.True(t, ok)
+		releases = append(releases, release)
+	}
 }

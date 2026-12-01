@@ -1,12 +1,15 @@
-import type { PinnedMessage } from "../api/types.js";
+import type { DbPinnedMessage as PinnedMessage } from "../api/generated/index.js";
 import { PinsService } from "../api/generated/index";
-import { callGenerated, isAbortError } from "../api/runtime.js";
+import { isAbortError } from "../api/runtime.js";
+import { failureMessage } from "../utils/failure.js";
 import { LatestRead } from "../utils/latest-read.js";
 
 class PinsStore {
   /** All pins across all sessions (loaded for pinned tab). */
   pins: PinnedMessage[] = $state([]);
   loading: boolean = $state(false);
+  /** Why the last all-pins load failed; null after a load succeeds. */
+  error: string | null = $state(null);
 
   /** Message IDs that are pinned in the currently viewed session. */
   sessionPinIds: Set<number> = $state(new Set());
@@ -35,10 +38,7 @@ class PinsStore {
     const signal = this.#allPinsRead.begin();
     const mutVer = this.#mutationVersion;
     try {
-      const res = await callGenerated(
-        (options) => PinsService.getApiV1Pins({ project }, options),
-        signal,
-      );
+      const res = await PinsService.getApiV1Pins({ project }, { signal });
       // Apply only if this is the latest load AND no mutation
       // occurred since the request started (which would make
       // this response stale relative to the optimistic state).
@@ -49,10 +49,11 @@ class PinsStore {
       ) {
         this.pins = res.pins;
         this.#loadedProject = project;
+        this.error = null;
       }
     } catch (e) {
       if (isAbortError(e) || !this.#allPinsRead.isCurrent(signal)) return;
-      // Silently ignore — pins are non-critical.
+      if (this.#loadAllVersion === loadVer) this.error = failureMessage(e);
     } finally {
       if (this.#allPinsRead.finish(signal)) {
         this.loading = false;
@@ -72,16 +73,15 @@ class PinsStore {
       this.sessionPinIds = new Set();
     }
     try {
-      const res = await callGenerated(
-        (options) => PinsService.getApiV1SessionsByIdPins({ id: sessionId }, options),
-        signal,
-      );
+      const res = await PinsService.getApiV1SessionsByIdPins({ id: sessionId }, { signal });
       if (
         this.#sessionPinsRead.isCurrent(signal) &&
         this.#loadVersion === loadVer &&
         this.#mutationVersion === mutVer
       ) {
-        this.sessionPinIds = new Set(res.pins.map((p) => p.message_id));
+        this.sessionPinIds = new Set(
+          res.pins.filter((p) => !p.unresolved).map((p) => p.message_id),
+        );
       }
     } catch (e) {
       if (isAbortError(e) || !this.#sessionPinsRead.isCurrent(signal)) return;
@@ -115,12 +115,29 @@ class PinsStore {
   /** Re-fetch session pins after the last in-flight mutation settles. */
   #refetchAfterMutation() {
     if (this.#inflight.size === 0 && this.#currentSessionId) {
-      this.loadForSession(this.#currentSessionId);
+      void this.loadForSession(this.#currentSessionId);
+    }
+  }
+
+  async removeReference(pin: PinnedMessage) {
+    if (!pin.message_key) return;
+    this.#mutationVersion++;
+    try {
+      await PinsService.deleteApiV1SessionsByIdPinReferencesByMessageKey({
+        id: pin.session_id,
+        messageKey: pin.message_key,
+      });
+      this.pins = this.pins.filter(
+        (p) => !(p.session_id === pin.session_id && p.message_key === pin.message_key),
+      );
+    } finally {
+      void this.loadAll(this.#loadedProject);
+      if (this.#currentSessionId) void this.loadForSession(this.#currentSessionId);
     }
   }
 
   async unpin(sessionId: string, messageId: number) {
-    if (this.#inflight.has(messageId)) return;
+    if (this.#inflight.has(messageId)) return false;
     this.#inflight.add(messageId);
     this.#mutationVersion++;
     try {
@@ -137,8 +154,7 @@ class PinsStore {
       this.pins = this.pins.filter(
         (p) => !(p.session_id === sessionId && p.message_id === messageId),
       );
-    } catch {
-      // Silently ignore — refetch will reconcile state.
+      return true;
     } finally {
       this.#inflight.delete(messageId);
       this.#refetchAfterMutation();
@@ -146,9 +162,9 @@ class PinsStore {
   }
 
   async togglePin(sessionId: string, messageId: number, ordinal: number) {
-    if (this.#inflight.has(messageId)) return;
+    if (this.#inflight.has(messageId)) return false;
     if (this.sessionPinIds.has(messageId)) {
-      await this.unpin(sessionId, messageId);
+      return this.unpin(sessionId, messageId);
     } else {
       this.#inflight.add(messageId);
       this.#mutationVersion++;
@@ -173,8 +189,7 @@ class PinsStore {
           },
           ...this.pins.filter((p) => !(p.session_id === sessionId && p.message_id === messageId)),
         ];
-      } catch {
-        // Silently ignore — refetch will reconcile state.
+        return true;
       } finally {
         this.#inflight.delete(messageId);
         this.#refetchAfterMutation();

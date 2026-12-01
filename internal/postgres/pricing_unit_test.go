@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
@@ -9,7 +10,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -109,6 +113,9 @@ func (c *pricingProbeConn) ExecContext(
 func (c *pricingProbeConn) QueryContext(
 	ctx context.Context, query string, _ []driver.NamedValue,
 ) (driver.Rows, error) {
+	if strings.Contains(strings.ToLower(query), "from pricing_meta") {
+		return &pricingProbeRows{columns: []string{"value"}}, nil
+	}
 	if strings.Contains(strings.ToLower(query), "from genai_pricing") {
 		c.state.mu.Lock()
 		values := append([][]driver.Value(nil), c.state.genAIRows...)
@@ -116,6 +123,14 @@ func (c *pricingProbeConn) QueryContext(
 		c.state.mu.Unlock()
 		if err != nil {
 			return nil, err
+		}
+		if strings.Contains(query, "sha256(data_json)") {
+			// PostgreSQL answers the digest query with the binary SHA-256
+			// of the stored document.
+			for i, row := range values {
+				sum := sha256.Sum256(row[3].([]byte))
+				values[i] = []driver.Value{row[0], row[1], row[2], sum[:], row[4]}
+			}
 		}
 		return &pricingProbeRows{columns: []string{
 			"version", "source_ref", "source", "data_json", "updated_at",
@@ -202,7 +217,7 @@ func (s *pricingProbeState) unblockNextQuery() {
 }
 
 func TestCustomPricingOverridesPricingMap(t *testing.T) {
-	fallback := fallbackPricingMap()
+	fallback := db.FallbackRateMap()
 	tests := []struct {
 		name       string
 		dbPrices   []db.ModelPricing
@@ -306,90 +321,75 @@ func TestClonePricingRowsDeepClonesPricingBands(t *testing.T) {
 	assert.Equal(t, 200_000, rows[0].Rates.Bands[0].AboveInputTokens)
 }
 
-func TestPGModelPricingSourceDetectsBandOnlyFallbackMismatch(t *testing.T) {
-	fallback := pgFallbackRateMap()
-	rates, ok := fallback["gpt-5.5"]
+func TestPricingRowsToMapClassifiesBandOnlyFallbackMismatchAsFetched(t *testing.T) {
+	rates, ok := db.FallbackRateMap()["gpt-5.5"]
 	require.True(t, ok)
 	require.NotEmpty(t, rates.Bands)
-	p := db.ModelPricing{
+
+	out := pricingRowsToMap([]db.ModelPricing{{
 		ModelPattern:         "gpt-5.5",
 		InputPerMTok:         rates.InputPerMTok,
 		OutputPerMTok:        rates.OutputPerMTok,
 		CacheCreationPerMTok: rates.CacheWritePerMTok,
 		CacheReadPerMTok:     rates.CacheReadPerMTok,
-	}
+	}})
 
-	assert.Equal(t, export.PricingRowSourceFetched,
-		pgModelPricingSource(p, fallback))
+	assert.Equal(t, export.PricingRowSourceFetched, out["gpt-5.5"].Source)
 }
 
 func TestLoadPricingMapSharesConcurrentDBRows(t *testing.T) {
-	block := make(chan struct{})
-	state := &pricingProbeState{
-		rows: [][]driver.Value{{
-			"db-model", int64(1000000), int64(2000000), int64(3000000), int64(0), int64(4000000), "2026-06-08",
-		}},
-		block: block,
-	}
-	pg := newPricingProbeDB(t, state)
-	store := &Store{pg: pg}
+	synctest.Test(t, func(t *testing.T) {
+		block := make(chan struct{})
+		var blockOnce sync.Once
+		releaseBlock := func() { blockOnce.Do(func() { close(block) }) }
+		t.Cleanup(releaseBlock)
+		state := &pricingProbeState{
+			rows: [][]driver.Value{{
+				"db-model", int64(1000000), int64(2000000), int64(3000000), int64(0), int64(4000000), time.Date(2026, 6, 8, 0, 0, 0, 0, time.UTC),
+			}},
+			block: block,
+		}
+		pg := newPricingProbeDB(t, state)
+		store := &Store{pg: pg}
 
-	type result struct {
-		prices []export.EffectivePricingRow
-		err    error
-	}
-	results := make(chan result, 2)
-	go func() {
-		prices, err := store.loadPricingMap(context.Background())
-		results <- result{prices: prices, err: err}
-	}()
-	require.Eventually(t, func() bool {
-		return state.queryCount() == 1
-	}, time.Second, 10*time.Millisecond)
+		type result struct {
+			prices []export.EffectivePricingRow
+			err    error
+		}
+		results := make(chan result, 2)
+		go func() {
+			prices, err := store.loadPricingMap(t.Context())
+			results <- result{prices: prices, err: err}
+		}()
+		synctest.Wait()
+		require.Equal(t, 1, state.queryCount(), "pricing queries")
 
-	go func() {
-		prices, err := store.loadPricingMap(context.Background())
-		results <- result{prices: prices, err: err}
-	}()
-	require.Never(t, func() bool {
-		return state.queryCount() > 1
-	}, 50*time.Millisecond, 10*time.Millisecond)
-	close(block)
+		go func() {
+			prices, err := store.loadPricingMap(t.Context())
+			results <- result{prices: prices, err: err}
+		}()
+		synctest.Wait()
+		require.Equal(t, 1, state.queryCount(), "pricing queries")
+		releaseBlock()
 
-	first := <-results
-	second := <-results
-	require.NoError(t, first.err, "first loadPricingMap")
-	require.NoError(t, second.err, "second loadPricingMap")
-	require.Equal(t, 1, state.queryCount(), "pricing queries")
-	first.prices[0].Rates.InputPerMTok = money.MustParseDollars("99")
-	secondByPattern := pricingRowsByPattern(second.prices)
-	assert.Equal(t, money.MustParseDollars("1"), secondByPattern["db-model"].InputPerMTok)
-}
-
-func TestLoadPricingMapUsesFallbackForSentinelOnlyCatalog(t *testing.T) {
-	state := &pricingProbeState{rows: [][]driver.Value{{
-		"_fallback_version", int64(0), int64(0), int64(0), int64(0), int64(0), "v1",
-		nil, nil, nil, nil, nil, nil, nil,
-	}}}
-	store := &Store{pg: newPricingProbeDB(t, state)}
-
-	rows, err := store.loadPricingMap(context.Background())
-	require.NoError(t, err)
-	byPattern := pricingRowsByPattern(rows)
-
-	assert.NotContains(t, byPattern, "_fallback_version")
-	assert.Contains(t, byPattern, "gpt-5.5")
+		first := <-results
+		second := <-results
+		require.NoError(t, first.err, "first loadPricingMap")
+		require.NoError(t, second.err, "second loadPricingMap")
+		require.Equal(t, 1, state.queryCount(), "pricing queries")
+		first.prices[0].Rates.InputPerMTok = money.MustParseDollars("99")
+		secondByPattern := pricingRowsByPattern(second.prices)
+		assert.Equal(t, money.MustParseDollars("1"), secondByPattern["db-model"].InputPerMTok)
+	})
 }
 
 func TestLoadPricingMapUsesEmbeddedGenAIWhenTableMissing(t *testing.T) {
 	state := &pricingProbeState{
-		genAIErr: errors.New(
-			`relation "genai_pricing" does not exist (SQLSTATE 42P01)`,
-		),
+		genAIErr: &pgconn.PgError{Code: "42P01", Message: `relation "genai_pricing" does not exist`},
 	}
 	store := &Store{pg: newPricingProbeDB(t, state)}
 
-	rows, err := store.loadPricingMap(context.Background())
+	rows, err := store.loadPricingMap(t.Context())
 	require.NoError(t, err)
 
 	var genAIRow *export.EffectivePricingRow
@@ -406,13 +406,13 @@ func TestLoadPricingMapUsesEmbeddedGenAIWhenTableMissing(t *testing.T) {
 func TestLoadPricingMapUsesDBRowsAsEffectiveTable(t *testing.T) {
 	state := &pricingProbeState{
 		rows: [][]driver.Value{{
-			"db-model", int64(1000000), int64(2000000), int64(3000000), int64(0), int64(4000000), "2026-06-08",
+			"db-model", int64(1000000), int64(2000000), int64(3000000), int64(0), int64(4000000), time.Date(2026, 6, 8, 0, 0, 0, 0, time.UTC),
 		}},
 	}
 	pg := newPricingProbeDB(t, state)
 	store := &Store{pg: pg}
 
-	prices, err := store.loadPricingMap(context.Background())
+	prices, err := store.loadPricingMap(t.Context())
 	require.NoError(t, err, "loadPricingMap")
 
 	byPattern := pricingRowsByPattern(prices)
@@ -422,184 +422,196 @@ func TestLoadPricingMapUsesDBRowsAsEffectiveTable(t *testing.T) {
 }
 
 func TestLoadPricingMapKeepsSharedDBRowsForActiveCaller(t *testing.T) {
-	block := make(chan struct{})
-	var unblockOnce sync.Once
-	unblock := func() { unblockOnce.Do(func() { close(block) }) }
-	defer unblock()
-	state := &pricingProbeState{
-		rows: [][]driver.Value{{
-			"db-model", int64(1000000), int64(2000000), int64(3000000), int64(0), int64(4000000), "2026-06-08",
-		}},
-		block: block,
-	}
-	pg := newPricingProbeDB(t, state)
-	store := &Store{pg: pg}
+	synctest.Test(t, func(t *testing.T) {
+		block := make(chan struct{})
+		var unblockOnce sync.Once
+		unblock := func() { unblockOnce.Do(func() { close(block) }) }
+		defer unblock()
+		state := &pricingProbeState{
+			rows: [][]driver.Value{{
+				"db-model", int64(1000000), int64(2000000), int64(3000000), int64(0), int64(4000000), time.Date(2026, 6, 8, 0, 0, 0, 0, time.UTC),
+			}},
+			block: block,
+		}
+		pg := newPricingProbeDB(t, state)
+		store := &Store{pg: pg}
 
-	type result struct {
-		prices []export.EffectivePricingRow
-		err    error
-	}
-	firstCtx, cancelFirst := context.WithCancel(context.Background())
-	firstResult := make(chan result, 1)
-	go func() {
-		prices, err := store.loadPricingMap(firstCtx)
-		firstResult <- result{prices: prices, err: err}
-	}()
-	require.Eventually(t, func() bool {
-		return state.queryCount() == 1
-	}, time.Second, 10*time.Millisecond)
+		type result struct {
+			prices []export.EffectivePricingRow
+			err    error
+		}
+		firstCtx, cancelFirst := context.WithCancel(t.Context())
+		firstResult := make(chan result, 1)
+		go func() {
+			prices, err := store.loadPricingMap(firstCtx)
+			firstResult <- result{prices: prices, err: err}
+		}()
+		synctest.Wait()
+		require.Equal(t, 1, state.queryCount(), "pricing queries")
 
-	secondResult := make(chan result, 1)
-	go func() {
-		prices, err := store.loadPricingMap(context.Background())
-		secondResult <- result{prices: prices, err: err}
-	}()
-	require.Never(t, func() bool {
-		return state.queryCount() > 1
-	}, 50*time.Millisecond, 10*time.Millisecond)
+		secondResult := make(chan result, 1)
+		go func() {
+			prices, err := store.loadPricingMap(t.Context())
+			secondResult <- result{prices: prices, err: err}
+		}()
+		synctest.Wait()
+		require.Equal(t, 1, state.queryCount(), "pricing queries")
 
-	cancelFirst()
+		cancelFirst()
 
-	first := <-firstResult
-	require.ErrorIs(t, first.err, context.Canceled)
+		first := <-firstResult
+		require.ErrorIs(t, first.err, context.Canceled)
 
-	unblock()
-	second := <-secondResult
-	require.NoError(t, second.err, "second loadPricingMap")
-	secondByPattern := pricingRowsByPattern(second.prices)
-	assert.Equal(t, money.MustParseDollars("1"), secondByPattern["db-model"].InputPerMTok)
-	assert.Equal(t, 1, state.queryCount(), "pricing queries")
+		unblock()
+		second := <-secondResult
+		require.NoError(t, second.err, "second loadPricingMap")
+		secondByPattern := pricingRowsByPattern(second.prices)
+		assert.Equal(t, money.MustParseDollars("1"), secondByPattern["db-model"].InputPerMTok)
+		assert.Equal(t, 1, state.queryCount(), "pricing queries")
+	})
 }
 
 func TestLoadPricingMapCancelsDBRowsWithCaller(t *testing.T) {
-	block := make(chan struct{})
-	defer close(block)
-	state := &pricingProbeState{
-		rows: [][]driver.Value{{
-			"db-model", int64(1000000), int64(2000000), int64(3000000), int64(0), int64(4000000), "2026-06-08",
-		}},
-		block: block,
-		done:  make(chan struct{}),
+	for _, tc := range []struct {
+		name   string
+		forget bool
+	}{
+		{"current load", false},
+		{"forgotten load", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				block := make(chan struct{})
+				defer close(block)
+				state := &pricingProbeState{
+					rows: [][]driver.Value{{
+						"db-model", int64(1000000), int64(2000000), int64(3000000), int64(0), int64(4000000), time.Date(2026, 6, 8, 0, 0, 0, 0, time.UTC),
+					}},
+					block: block,
+					done:  make(chan struct{}),
+				}
+				pg := newPricingProbeDB(t, state)
+				store := &Store{pg: pg}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				result := make(chan error, 1)
+				go func() {
+					_, err := store.loadPricingMap(ctx)
+					result <- err
+				}()
+				synctest.Wait()
+				require.Equal(t, 1, state.queryCount(), "pricing queries")
+
+				if tc.forget {
+					store.forgetPricingLoad()
+				}
+				cancel()
+
+				synctest.Wait()
+				select {
+				case <-state.done:
+				default:
+					require.FailNow(t, "canceled pricing query did not finish")
+				}
+				require.ErrorIs(t, <-result, context.Canceled)
+			})
+		})
 	}
-	pg := newPricingProbeDB(t, state)
-	store := &Store{pg: pg}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	result := make(chan error, 1)
-	go func() {
-		_, err := store.loadPricingMap(ctx)
-		result <- err
-	}()
-	require.Eventually(t, func() bool {
-		return state.queryCount() == 1
-	}, time.Second, 10*time.Millisecond)
-
-	cancel()
-
-	require.Eventually(t, func() bool {
-		select {
-		case <-state.done:
-			return true
-		default:
-			return false
-		}
-	}, time.Second, 10*time.Millisecond)
-	require.ErrorIs(t, <-result, context.Canceled)
 }
 
 func TestLoadPricingMapStartsFreshLoadAfterAllWaitersCancel(t *testing.T) {
-	block := make(chan struct{})
-	releaseCanceledQuery := make(chan struct{})
-	defer close(releaseCanceledQuery)
-	state := &pricingProbeState{
-		rows: [][]driver.Value{{
-			"db-model", int64(1000000), int64(2000000), int64(3000000), int64(0), int64(4000000), "2026-06-08",
-		}},
-		block:            block,
-		afterCancelBlock: releaseCanceledQuery,
-	}
-	pg := newPricingProbeDB(t, state)
-	store := &Store{pg: pg}
+	synctest.Test(t, func(t *testing.T) {
+		block := make(chan struct{})
+		releaseCanceledQuery := make(chan struct{})
+		defer close(releaseCanceledQuery)
+		state := &pricingProbeState{
+			rows: [][]driver.Value{{
+				"db-model", int64(1000000), int64(2000000), int64(3000000), int64(0), int64(4000000), time.Date(2026, 6, 8, 0, 0, 0, 0, time.UTC),
+			}},
+			block:            block,
+			afterCancelBlock: releaseCanceledQuery,
+		}
+		pg := newPricingProbeDB(t, state)
+		store := &Store{pg: pg}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	firstResult := make(chan error, 1)
-	go func() {
-		_, err := store.loadPricingMap(ctx)
-		firstResult <- err
-	}()
-	require.Eventually(t, func() bool {
-		return state.queryCount() == 1
-	}, time.Second, 10*time.Millisecond)
+		ctx, cancel := context.WithCancel(t.Context())
+		firstResult := make(chan error, 1)
+		go func() {
+			_, err := store.loadPricingMap(ctx)
+			firstResult <- err
+		}()
+		synctest.Wait()
+		require.Equal(t, 1, state.queryCount(), "pricing queries")
 
-	cancel()
-	require.ErrorIs(t, <-firstResult, context.Canceled)
-	state.unblockNextQuery()
+		cancel()
+		require.ErrorIs(t, <-firstResult, context.Canceled)
+		state.unblockNextQuery()
 
-	secondResult := make(chan error, 1)
-	go func() {
-		_, err := store.loadPricingMap(context.Background())
-		secondResult <- err
-	}()
+		secondResult := make(chan error, 1)
+		go func() {
+			_, err := store.loadPricingMap(t.Context())
+			secondResult <- err
+		}()
 
-	require.Eventually(t, func() bool {
-		return state.queryCount() == 2
-	}, time.Second, 10*time.Millisecond)
-	require.NoError(t, <-secondResult, "second loadPricingMap")
+		synctest.Wait()
+		require.Equal(t, 2, state.queryCount(), "pricing queries")
+		require.NoError(t, <-secondResult, "second loadPricingMap")
+	})
 }
 
 func TestSetCustomPricingForgetsInFlightPricingLoad(t *testing.T) {
-	block := make(chan struct{})
-	defer close(block)
-	state := &pricingProbeState{
-		rows: [][]driver.Value{{
-			"db-model", int64(1000000), int64(2000000), int64(3000000), int64(0), int64(4000000), "2026-06-08",
-		}},
-		block: block,
-	}
-	pg := newPricingProbeDB(t, state)
-	store := &Store{pg: pg}
+	synctest.Test(t, func(t *testing.T) {
+		block := make(chan struct{})
+		defer close(block)
+		state := &pricingProbeState{
+			rows: [][]driver.Value{{
+				"db-model", int64(1000000), int64(2000000), int64(3000000), int64(0), int64(4000000), time.Date(2026, 6, 8, 0, 0, 0, 0, time.UTC),
+			}},
+			block: block,
+		}
+		pg := newPricingProbeDB(t, state)
+		store := &Store{pg: pg}
 
-	type result struct {
-		prices []export.EffectivePricingRow
-		err    error
-	}
-	results := make(chan result, 2)
-	go func() {
-		prices, err := store.loadPricingMap(context.Background())
-		results <- result{prices: prices, err: err}
-	}()
-	require.Eventually(t, func() bool {
-		return state.queryCount() == 1
-	}, time.Second, 10*time.Millisecond)
+		type result struct {
+			prices []export.EffectivePricingRow
+			err    error
+		}
+		results := make(chan result, 2)
+		go func() {
+			prices, err := store.loadPricingMap(t.Context())
+			results <- result{prices: prices, err: err}
+		}()
+		synctest.Wait()
+		require.Equal(t, 1, state.queryCount(), "pricing queries")
 
-	store.SetCustomPricing(map[string]config.CustomModelRate{
-		"custom-model": {InputMicrodollarsPerMTok: money.MustParseDollars("9.0").Microdollars},
+		store.SetCustomPricing(map[string]config.CustomModelRate{
+			"custom-model": {InputMicrodollarsPerMTok: money.MustParseDollars("9.0").Microdollars},
+		})
+		go func() {
+			prices, err := store.loadPricingMap(t.Context())
+			results <- result{prices: prices, err: err}
+		}()
+
+		synctest.Wait()
+		require.Equal(t, 2, state.queryCount(), "pricing queries")
 	})
-	go func() {
-		prices, err := store.loadPricingMap(context.Background())
-		results <- result{prices: prices, err: err}
-	}()
-
-	require.Eventually(t, func() bool {
-		return state.queryCount() == 2
-	}, time.Second, 10*time.Millisecond)
 }
 
 func TestLoadPricingMapReloadsAfterCompletedDBRows(t *testing.T) {
 	state := &pricingProbeState{
 		rows: [][]driver.Value{{
-			"db-model", int64(1000000), int64(2000000), int64(3000000), int64(0), int64(4000000), "2026-06-08",
+			"db-model", int64(1000000), int64(2000000), int64(3000000), int64(0), int64(4000000), time.Date(2026, 6, 8, 0, 0, 0, 0, time.UTC),
 		}},
 	}
 	pg := newPricingProbeDB(t, state)
 	store := &Store{pg: pg}
 
-	first, err := store.loadPricingMap(context.Background())
+	first, err := store.loadPricingMap(t.Context())
 	require.NoError(t, err, "first loadPricingMap")
 	state.setRows([][]driver.Value{{
-		"db-model", int64(7000000), int64(2000000), int64(3000000), int64(0), int64(4000000), "2026-06-08",
+		"db-model", int64(7000000), int64(2000000), int64(3000000), int64(0), int64(4000000), time.Date(2026, 6, 8, 0, 0, 0, 0, time.UTC),
 	}})
-	second, err := store.loadPricingMap(context.Background())
+	second, err := store.loadPricingMap(t.Context())
 	require.NoError(t, err, "second loadPricingMap")
 
 	require.Equal(t, 2, state.queryCount(), "pricing queries")
@@ -624,21 +636,21 @@ func pricingRowsByPattern(
 
 func TestLoadPricingMapDoesNotCacheMissingTableFallback(t *testing.T) {
 	state := &pricingProbeState{
-		err: errors.New(`relation "model_pricing" does not exist (SQLSTATE 42P01)`),
+		err: &pgconn.PgError{Code: "42P01", Message: `relation "model_pricing" does not exist`},
 	}
 	pg := newPricingProbeDB(t, state)
 	store := &Store{pg: pg}
 
-	_, err := store.loadPricingMap(context.Background())
+	_, err := store.loadPricingMap(t.Context())
 	require.NoError(t, err, "first loadPricingMap")
-	_, err = store.loadPricingMap(context.Background())
+	_, err = store.loadPricingMap(t.Context())
 	require.NoError(t, err, "second loadPricingMap")
 
 	assert.Equal(t, 2, state.queryCount(), "pricing queries")
 }
 
 func TestPGPricingUpsertStatementBatchesRows(t *testing.T) {
-	query, args := pgPricingUpsertStatement([]db.ModelPricing{
+	query, args, err := pgPricingUpsertStatement([]db.ModelPricing{
 		{
 			ModelPattern:         "model-a",
 			InputPerMTok:         money.MustParseDollars("1"),
@@ -652,9 +664,10 @@ func TestPGPricingUpsertStatementBatchesRows(t *testing.T) {
 			OutputPerMTok:        money.MustParseDollars("6"),
 			CacheCreationPerMTok: money.MustParseDollars("7"),
 			CacheReadPerMTok:     money.MustParseDollars("8"),
-			UpdatedAt:            "source-time",
+			UpdatedAt:            "2026-02-01T12:30:00.250Z",
 		},
-	}, "call-time")
+	}, "2026-03-01T00:00:00Z")
+	require.NoError(t, err)
 
 	assert.Contains(t, query,
 		"VALUES ($1, $2, $3, $4, $5, $6, $7), "+
@@ -667,101 +680,17 @@ func TestPGPricingUpsertStatementBatchesRows(t *testing.T) {
 	assert.Contains(t, query, "RETURNING model_pattern")
 	require.Len(t, args, 14)
 	assert.Equal(t, "model-a", args[0])
-	assert.Equal(t, "call-time", args[6])
+	assert.Equal(t, time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC), args[6])
 	assert.Equal(t, "model-b", args[7])
-	assert.Equal(t, "source-time", args[13])
+	assert.Equal(t,
+		time.Date(2026, 2, 1, 12, 30, 0, 250_000_000, time.UTC), args[13])
 }
 
-func TestPGPricingFilterMatchesUpsertSemantics(t *testing.T) {
-	existing := []db.ModelPricing{
-		{
-			ModelPattern:         "_fallback_version",
-			InputPerMTok:         money.MustParseDollars("0"),
-			OutputPerMTok:        money.MustParseDollars("0"),
-			CacheCreationPerMTok: money.MustParseDollars("0"),
-			CacheReadPerMTok:     money.MustParseDollars("0"),
-			UpdatedAt:            "v1",
-		},
-		{
-			ModelPattern:         "same-model",
-			InputPerMTok:         money.MustParseDollars("1"),
-			OutputPerMTok:        money.MustParseDollars("2"),
-			CacheCreationPerMTok: money.MustParseDollars("3"),
-			CacheReadPerMTok:     money.MustParseDollars("4"),
-			UpdatedAt:            "old",
-		},
-		{
-			ModelPattern:         "changed-model",
-			InputPerMTok:         money.MustParseDollars("1"),
-			OutputPerMTok:        money.MustParseDollars("2"),
-			CacheCreationPerMTok: money.MustParseDollars("3"),
-			CacheReadPerMTok:     money.MustParseDollars("4"),
-			UpdatedAt:            "old",
-		},
-	}
-	desired := []db.ModelPricing{
-		{
-			ModelPattern:         "_fallback_version",
-			InputPerMTok:         money.MustParseDollars("0"),
-			OutputPerMTok:        money.MustParseDollars("0"),
-			CacheCreationPerMTok: money.MustParseDollars("0"),
-			CacheReadPerMTok:     money.MustParseDollars("0"),
-			UpdatedAt:            "v2",
-		},
-		{
-			ModelPattern:         "same-model",
-			InputPerMTok:         money.MustParseDollars("1"),
-			OutputPerMTok:        money.MustParseDollars("2"),
-			CacheCreationPerMTok: money.MustParseDollars("3"),
-			CacheReadPerMTok:     money.MustParseDollars("4"),
-			UpdatedAt:            "new",
-		},
-		{
-			ModelPattern:         "changed-model",
-			InputPerMTok:         money.MustParseDollars("1"),
-			OutputPerMTok:        money.MustParseDollars("9"),
-			CacheCreationPerMTok: money.MustParseDollars("3"),
-			CacheReadPerMTok:     money.MustParseDollars("4"),
-			UpdatedAt:            "new",
-		},
-		{
-			ModelPattern:         "missing-model",
-			InputPerMTok:         money.MustParseDollars("5"),
-			OutputPerMTok:        money.MustParseDollars("6"),
-			CacheCreationPerMTok: money.MustParseDollars("7"),
-			CacheReadPerMTok:     money.MustParseDollars("8"),
-			UpdatedAt:            "new",
-		},
-	}
-
-	got, changedRows := db.FilterChangedModelPricing(existing, desired)
-
-	assert.Equal(t, db.PricingChangeSummary{
-		Total:     4,
-		Missing:   1,
-		Changed:   2,
-		Unchanged: 1,
-	}, got)
-	require.Len(t, changedRows, 3)
-	assert.Equal(t, "_fallback_version", changedRows[0].ModelPattern,
-		"sentinel rows sync by value")
-	assert.Equal(t, "changed-model", changedRows[1].ModelPattern)
-	assert.Equal(t, "missing-model", changedRows[2].ModelPattern)
-}
-
-func TestPGPricingMetaUpsertStatement(t *testing.T) {
-	query, args := pgPricingMetaUpsertStatement([]db.ModelPricing{
-		{ModelPattern: "_openrouter_models", UpdatedAt: `["a"]`},
-		{ModelPattern: "_fallback_version", UpdatedAt: "v3"},
-	})
-
-	assert.Contains(t, query, "VALUES ($1, 0, 0, 0, 0, 0, $2), ($3, 0, 0, 0, 0, 0, $4)")
-	assert.Contains(t, query, "DO UPDATE SET\n\t\tupdated_at = EXCLUDED.updated_at")
-	assert.NotContains(t, query, "timestamptz",
-		"sentinel values are opaque and must not be cast")
-	assert.Equal(t, []any{
-		"_openrouter_models", `["a"]`, "_fallback_version", "v3",
-	}, args)
+func TestPGPricingUpsertStatementRejectsUnreadableTime(t *testing.T) {
+	_, _, err := pgPricingUpsertStatement([]db.ModelPricing{{
+		ModelPattern: "model-a", UpdatedAt: "yesterday",
+	}}, "2026-03-01T00:00:00Z")
+	require.ErrorContains(t, err, `"yesterday"`)
 }
 
 func TestPGPricingDeleteStatement(t *testing.T) {
@@ -775,8 +704,8 @@ func TestPGPricingDeleteStatement(t *testing.T) {
 }
 
 func TestSyncModelPricingSkipsWriteWhenRemoteRowsUnchanged(t *testing.T) {
-	ctx := context.Background()
-	local, err := db.Open(t.TempDir() + "/local.db")
+	ctx := t.Context()
+	local, err := db.Open(ctx, t.TempDir()+"/local.db")
 	require.NoError(t, err, "open local db")
 	t.Cleanup(func() { local.Close() })
 	require.NoError(t, local.UpsertModelPricing([]db.ModelPricing{{
@@ -793,11 +722,11 @@ func TestSyncModelPricingSkipsWriteWhenRemoteRowsUnchanged(t *testing.T) {
 
 	state := &pricingProbeState{
 		rows: [][]driver.Value{{
-			"same-model", int64(1000000), int64(2000000), int64(3000000), int64(0), int64(4000000), "old",
+			"same-model", int64(1000000), int64(2000000), int64(3000000), int64(0), int64(4000000), time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 		}},
 		genAIRows: [][]driver.Value{{
 			"genai-prices-test", "upstream-ref", db.GenAIPricingSourceFetched,
-			[]byte(`{"test":true}`), "old",
+			[]byte(`{"test":true}`), time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 		}},
 	}
 	pg := newPricingProbeDB(t, state)

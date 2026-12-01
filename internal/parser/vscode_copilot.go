@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -90,6 +91,7 @@ type vscodeCopilotResponseItem struct {
 	Value             string         `json:"value,omitempty"`
 	ToolID            string         `json:"toolId,omitempty"`
 	ToolCallID        string         `json:"toolCallId,omitempty"`
+	Presentation      string         `json:"presentation,omitempty"`
 	InvocationMessage jsontext.Value `json:"invocationMessage,omitempty"`
 	PastTenseMessage  jsontext.Value `json:"pastTenseMessage,omitempty"`
 	ToolName          string         `json:"toolName,omitempty"`
@@ -152,7 +154,7 @@ func (p *vscodeCopilotProvider) parseSession(
 	}
 
 	sess, msgs, err := parseVSCodeCopilotData(
-		data, path, project, machine,
+		data, path, project, machine, AgentVSCodeCopilot,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -178,7 +180,7 @@ func (p *vscodeCopilotProvider) parseSession(
 // data. Used by both VSCode Copilot and Positron parsers since
 // the formats are identical.
 func parseVSCodeCopilotData(
-	data []byte, path, project, machine string,
+	data []byte, path, project, machine string, agent AgentType,
 ) (*ParsedSession, []ParsedMessage, error) {
 	var session vscodeCopilotSession
 	if err := json.Unmarshal(data, &session); err != nil {
@@ -202,6 +204,11 @@ func parseVSCodeCopilotData(
 	startedAt := session.CreationDate.Time()
 
 	for _, req := range session.Requests {
+		userUUID, assistantUUID := "", ""
+		if req.RequestID != "" && (agent == AgentVSCodeCopilot || agent == AgentPositron) {
+			userUUID = string(agent) + ":user:" + req.RequestID
+			assistantUUID = string(agent) + ":assistant:" + req.RequestID
+		}
 		// User message
 		text := strings.TrimSpace(req.Message.Text)
 		if text != "" {
@@ -213,6 +220,7 @@ func parseVSCodeCopilotData(
 			messages = append(messages, ParsedMessage{
 				Ordinal:       ordinal,
 				Role:          RoleUser,
+				SourceUUID:    userUUID,
 				Content:       text,
 				Timestamp:     req.Timestamp.Time(),
 				ContentLength: len(text),
@@ -252,14 +260,21 @@ func parseVSCodeCopilotData(
 			continue
 		}
 
+		// The model is recorded per message because a session can
+		// switch models between turns; the per-turn usage event
+		// carries the same value for cost accounting.
+		md, _ := vscodeCopilotMetadataOf(req)
+
 		messages = append(messages, ParsedMessage{
 			Ordinal:       ordinal,
 			Role:          RoleAssistant,
+			SourceUUID:    assistantUUID,
 			Content:       displayContent,
 			Timestamp:     req.Timestamp.Time(),
 			HasToolUse:    hasToolUse,
 			ContentLength: len(displayContent),
 			ToolCalls:     toolCalls,
+			Model:         vscodeCopilotModel(req, md),
 		})
 		ordinal++
 	}
@@ -277,9 +292,11 @@ func parseVSCodeCopilotData(
 		)
 	}
 
-	// Use customTitle as first message if we have no user text
-	if firstMessage == "" && session.CustomTitle != "" {
-		firstMessage = session.CustomTitle
+	// customTitle holds both /rename names and generated titles. It
+	// stands in for the first message only when there is no user text.
+	sessionName := strings.TrimSpace(session.CustomTitle)
+	if firstMessage == "" {
+		firstMessage = sessionName
 	}
 
 	userCount := 0
@@ -300,6 +317,7 @@ func parseVSCodeCopilotData(
 		Project:          project,
 		Machine:          machine,
 		FirstMessage:     firstMessage,
+		SessionName:      sessionName,
 		StartedAt:        startedAt,
 		EndedAt:          endedAt,
 		MessageCount:     len(messages),
@@ -329,8 +347,8 @@ func vscodeCopilotUsageEvent(
 	if req.Result == nil || len(req.Result.Metadata) == 0 {
 		return ParsedUsageEvent{}, false
 	}
-	var md vscodeCopilotMetadata
-	if err := json.Unmarshal(req.Result.Metadata, &md); err != nil {
+	md, ok := vscodeCopilotMetadataOf(req)
+	if !ok {
 		return ParsedUsageEvent{}, false
 	}
 	if md.PromptTokens <= 0 && md.OutputTokens <= 0 {
@@ -340,11 +358,7 @@ func vscodeCopilotUsageEvent(
 	// resolvedModel is already in pricing-catalog form
 	// (e.g. "claude-opus-4-8"). Fall back to the prefixed modelId
 	// (e.g. "copilot/claude-opus-4.8") and normalize it.
-	model := md.ResolvedModel
-	if model == "" {
-		model = strings.TrimPrefix(req.ModelID, "copilot/")
-	}
-	model = normalizeCopilotModel(model)
+	model := vscodeCopilotModel(req, md)
 
 	return ParsedUsageEvent{
 		Source:       "vscode-copilot",
@@ -355,6 +369,37 @@ func vscodeCopilotUsageEvent(
 	}, true
 }
 
+// vscodeCopilotMetadataOf decodes a request's result.metadata, which
+// carries the per-turn token accounting and resolved model. ok is
+// false when the request has no metadata object.
+func vscodeCopilotMetadataOf(
+	req vscodeCopilotRequest,
+) (vscodeCopilotMetadata, bool) {
+	if req.Result == nil || len(req.Result.Metadata) == 0 {
+		return vscodeCopilotMetadata{}, false
+	}
+	var md vscodeCopilotMetadata
+	if err := json.Unmarshal(req.Result.Metadata, &md); err != nil {
+		return vscodeCopilotMetadata{}, false
+	}
+	return md, true
+}
+
+// vscodeCopilotModel resolves the model that served a request, for
+// both its usage event and its assistant message. resolvedModel is
+// already in pricing-catalog form (e.g. "claude-opus-4-8"); the
+// prefixed modelId (e.g. "copilot/claude-opus-4.8") is the fallback
+// used when a request carries no metadata.
+func vscodeCopilotModel(
+	req vscodeCopilotRequest, md vscodeCopilotMetadata,
+) string {
+	model := md.ResolvedModel
+	if model == "" {
+		model = strings.TrimPrefix(req.ModelID, "copilot/")
+	}
+	return normalizeCopilotModel(model)
+}
+
 // parseVSCodeCopilotResponse extracts text and tool calls
 // from the response items array.
 func parseVSCodeCopilotResponse(
@@ -363,12 +408,30 @@ func parseVSCodeCopilotResponse(
 	var textParts []string
 	var toolCalls []ParsedToolCall
 
+	items := make([]vscodeCopilotResponseItem, 0, len(raw))
 	for _, r := range raw {
 		var item vscodeCopilotResponseItem
 		if err := json.Unmarshal(r, &item); err != nil {
 			continue
 		}
+		items = append(items, item)
+	}
 
+	// VS Code can persist one tool call as two invocations that share a
+	// toolCallId: a hidden extension placeholder and the built-in tool it
+	// delegates to (copilot_fetchWebPage, then vscode_fetchWebPage_internal).
+	// Keep one call per ID so tool_use_id stays unique within the message,
+	// preferring the visible invocation, which carries the input.
+	visibleCall := map[string]bool{}
+	for _, item := range items {
+		if item.Kind == "toolInvocationSerialized" &&
+			item.ToolID != "" && item.Presentation != "hidden" {
+			visibleCall[item.ToolCallID] = true
+		}
+	}
+	seenCall := map[string]bool{}
+
+	for _, item := range items {
 		switch item.Kind {
 		case "toolInvocationSerialized":
 			if item.ToolID != "" {
@@ -384,6 +447,12 @@ func parseVSCodeCopilotResponse(
 					item.PastTenseMessage,
 					item.ToolSpecificData,
 				)
+				if id := tc.ToolUseID; id != "" {
+					if seenCall[id] || (item.Presentation == "hidden" && visibleCall[id]) {
+						continue
+					}
+					seenCall[id] = true
+				}
 				toolCalls = append(toolCalls, tc)
 			}
 		case "prepareToolInvocation":
@@ -520,18 +589,21 @@ func normalizeVSCodeToolName(toolID string) string {
 	}
 }
 
+// formatVSCodeCopilotToolCalls renders each call and records the exact text
+// on the call so storage policies that drop tool inputs can replace it.
 func formatVSCodeCopilotToolCalls(
 	calls []ParsedToolCall,
 ) string {
 	var parts []string
-	for _, tc := range calls {
+	for i, tc := range calls {
 		header := formatToolHeader(tc.Category, tc.ToolName)
 		body := extractVSCopilotToolBody(tc)
+		rendering := header
 		if body != "" {
-			parts = append(parts, header+"\n"+body)
-		} else {
-			parts = append(parts, header)
+			rendering = header + "\n" + body
 		}
+		calls[i].Rendering = rendering
+		parts = append(parts, rendering)
 	}
 	return strings.Join(parts, "\n\n")
 }
@@ -693,7 +765,7 @@ func reconstructJSONL(path string) ([]byte, error) {
 
 func reconstructJSONLWithLimit(path string, hardRecordLimit int) ([]byte, error) {
 	if hardRecordLimit <= 0 {
-		return nil, fmt.Errorf("VS Code Copilot hard replay limit must be positive")
+		return nil, errors.New("VS Code Copilot hard replay limit must be positive")
 	}
 
 	f, err := os.Open(path)
@@ -708,7 +780,7 @@ func reconstructJSONLWithLimit(path string, hardRecordLimit int) ([]byte, error)
 
 	for {
 		record, err := readVSCodeCopilotRecord(reader, hardRecordLimit)
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
@@ -740,6 +812,8 @@ func reconstructJSONLWithLimit(path string, hardRecordLimit int) ([]byte, error)
 					jsonlSet(state, keys, []any{})
 				}
 				continue
+			case vscodeCopilotDestinationOutside, vscodeCopilotDestinationExactResultDetails:
+				// Decode retained values before applying their projection.
 			}
 			var val any
 			if err := json.Unmarshal(op.V, &val); err != nil {
@@ -822,7 +896,7 @@ const (
 )
 
 func classifyVSCodeCopilotDestination(keys []string) vscodeCopilotDestination {
-	for i := range len(keys) {
+	for i := range keys {
 		if keys[i] != "resultDetails" {
 			continue
 		}

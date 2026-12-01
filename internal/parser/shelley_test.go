@@ -1,7 +1,6 @@
 package parser
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json/jsontext"
 	"os"
@@ -50,7 +49,7 @@ func newShelleyTestDB(t *testing.T) (string, string, *sql.DB) {
 	db, err := sql.Open("sqlite3", path)
 	require.NoError(t, err, "open shelley test db")
 	t.Cleanup(func() { db.Close() })
-	_, err = db.Exec(shelleySchema)
+	_, err = db.ExecContext(t.Context(), shelleySchema)
 	require.NoError(t, err, "create shelley schema")
 	return dir, path, db
 }
@@ -64,7 +63,7 @@ func newShelleyTestDBWithSchema(
 	db, err := sql.Open("sqlite3", path)
 	require.NoError(t, err, "open shelley test db")
 	t.Cleanup(func() { db.Close() })
-	_, err = db.Exec(schema)
+	_, err = db.ExecContext(t.Context(), schema)
 	require.NoError(t, err, "create shelley schema")
 	return dir, path, db
 }
@@ -75,7 +74,7 @@ func seedShelleyConversation(
 	createdAt, updatedAt string,
 ) {
 	t.Helper()
-	_, err := db.Exec(
+	_, err := db.ExecContext(t.Context(),
 		`INSERT INTO conversations
 			(conversation_id, slug, user_initiated, created_at,
 			 updated_at, cwd, parent_conversation_id, model)
@@ -92,7 +91,7 @@ func seedShelleyMessage(
 	llmData, userData, usageData, createdAt string,
 ) {
 	t.Helper()
-	_, err := db.Exec(
+	_, err := db.ExecContext(t.Context(),
 		`INSERT INTO messages
 			(message_id, conversation_id, sequence_id, generation,
 			 type, llm_data, user_data, usage_data, created_at)
@@ -167,7 +166,7 @@ func parseShelleyConversationDirectForTest(
 	t *testing.T, dbPath, rawID, machine string, _ os.FileInfo,
 ) (*ParseResult, error) {
 	t.Helper()
-	return shelleyParseMember(
+	return shelleyParseMember(t.Context(),
 		multiSessionSource{Container: dbPath, MemberID: rawID},
 		ParseRequest{Machine: machine},
 	)
@@ -291,38 +290,38 @@ func TestDiscoverAndFindShelley(t *testing.T) {
 	provider, ok := NewProvider(AgentShelley, ProviderConfig{Roots: []string{root}})
 	require.True(t, ok)
 
-	sources, err := provider.Discover(context.Background())
+	sources, err := provider.Discover(t.Context())
 	require.NoError(t, err)
 	require.Len(t, sources, 1, "discovered sources")
 	assert.Equal(t, dbPath, sources[0].DisplayPath, "discovered db path")
 	assert.Equal(t, AgentShelley, sources[0].Provider, "discovered provider")
 
-	found, ok, err := provider.FindSource(context.Background(), FindSourceRequest{
+	found, ok, err := provider.FindSource(t.Context(), FindSourceRequest{
 		RawSessionID: "cMAIN1",
 	})
 	require.NoError(t, err)
 	require.True(t, ok, "find existing")
 	assert.Equal(t, dbPath+"#cMAIN1", found.DisplayPath, "find existing path")
 
-	_, ok, err = provider.FindSource(context.Background(), FindSourceRequest{
+	_, ok, err = provider.FindSource(t.Context(), FindSourceRequest{
 		RawSessionID: "cNOPE0",
 	})
 	require.NoError(t, err)
 	assert.False(t, ok, "find missing")
 
-	_, ok, err = provider.FindSource(context.Background(), FindSourceRequest{
+	_, ok, err = provider.FindSource(t.Context(), FindSourceRequest{
 		RawSessionID: "../escape",
 	})
 	require.NoError(t, err)
 	assert.False(t, ok, "reject path-like id")
 
-	assert.True(t, ShelleyConversationExists(dbPath, "cMAIN1"), "exists")
-	assert.False(t, ShelleyConversationExists(dbPath, "cNOPE0"), "not exists")
+	assert.True(t, ShelleyConversationExists(t.Context(), dbPath, "cMAIN1"), "exists")
+	assert.False(t, ShelleyConversationExists(t.Context(), dbPath, "cNOPE0"), "not exists")
 
 	// Empty root yields no discovery.
 	emptyProvider, ok := NewProvider(AgentShelley, ProviderConfig{Roots: []string{t.TempDir()}})
 	require.True(t, ok)
-	emptySources, err := emptyProvider.Discover(context.Background())
+	emptySources, err := emptyProvider.Discover(t.Context())
 	require.NoError(t, err)
 	assert.Empty(t, emptySources, "empty dir discovery")
 }
@@ -452,6 +451,9 @@ func TestParseShelleyRobustContent(t *testing.T) {
 
 	// Errored-turn tokens roll up into the session totals.
 	assert.Equal(t, 40, result.Session.TotalOutputTokens, "session output total")
+	// Only the undecodable llm_data row is lost; the unknown content type
+	// in a decodable row is not.
+	assert.Equal(t, 1, result.Session.MalformedLines, "malformed llm_data row counted")
 }
 
 func TestParseShelleyUsageOnlyRows(t *testing.T) {
@@ -532,9 +534,8 @@ func TestParseShelleyWebSearchToolResult(t *testing.T) {
 	assert.Equal(t, "srvtoolu_1",
 		agent.ToolResults[0].ToolUseID, "result tool use id")
 	decoded := DecodeContent(agent.ToolResults[0].ContentRaw)
-	assert.Equal(t,
-		"Go iota explained https://go.dev/iota\n"+
-			"Effective Go https://go.dev/doc/effective_go",
+	assert.Equal(t, "Go iota explained https://go.dev/iota\n"+
+		"Effective Go https://go.dev/doc/effective_go",
 		decoded, "web search result title/url preserved")
 	assert.Positive(t, agent.ToolResults[0].ContentLength,
 		"content length nonzero")
@@ -578,7 +579,7 @@ func TestShelleySameSecondChangeSignal(t *testing.T) {
 	assert.Equal(t, base, mtime1, "File.Mtime is the real updated_at")
 	assert.NotEmpty(t, hash1, "content fingerprint set")
 
-	metas1, err := ListShelleyConversationMetas(conn, dbPath)
+	metas1, err := ListShelleyConversationMetas(t.Context(), conn, dbPath)
 	require.NoError(t, err)
 	require.Len(t, metas1, 1)
 	assert.Equal(t, mtime1, metas1[0].FileMtime,
@@ -586,7 +587,7 @@ func TestShelleySameSecondChangeSignal(t *testing.T) {
 	assert.Equal(t, hash1, metas1[0].Fingerprint,
 		"stored file_hash must match the meta skip fingerprint")
 
-	srcMtime1, err := ShelleySourceMtime(dbPath + "#cSEC1")
+	srcMtime1, err := ShelleySourceMtime(t.Context(), dbPath+"#cSEC1")
 	require.NoError(t, err)
 	assert.Positive(t, srcMtime1, "SourceMtime resolves the conversation")
 
@@ -605,13 +606,13 @@ func TestShelleySameSecondChangeSignal(t *testing.T) {
 	assert.NotEqual(t, hash1, second.Session.File.Hash,
 		"a same-second append must change the content fingerprint")
 
-	metas2, err := ListShelleyConversationMetas(conn, dbPath)
+	metas2, err := ListShelleyConversationMetas(t.Context(), conn, dbPath)
 	require.NoError(t, err)
 	require.Len(t, metas2, 1)
 	assert.Equal(t, second.Session.File.Hash, metas2[0].Fingerprint,
 		"meta fingerprint tracks the same-second append")
 
-	srcMtime2, err := ShelleySourceMtime(dbPath + "#cSEC1")
+	srcMtime2, err := ShelleySourceMtime(t.Context(), dbPath+"#cSEC1")
 	require.NoError(t, err)
 	assert.NotEqual(t, srcMtime1, srcMtime2,
 		"watcher SourceMtime tracks the same-second append")
@@ -648,7 +649,7 @@ func TestShelleyNumericUserInitiatedScans(t *testing.T) {
 	conn, err := OpenShelleyDB(dbPath)
 	require.NoError(t, err, "open shelley db")
 	defer conn.Close()
-	metas, err := ListShelleyConversationMetas(conn, dbPath)
+	metas, err := ListShelleyConversationMetas(t.Context(), conn, dbPath)
 	require.NoError(t, err)
 	require.Len(t, metas, 1)
 	assert.Equal(t, result.Session.File.Hash, metas[0].Fingerprint,
@@ -657,12 +658,46 @@ func TestShelleyNumericUserInitiatedScans(t *testing.T) {
 
 func TestApplyShelleyUsageTolerant(t *testing.T) {
 	var msg ParsedMessage
-	applyShelleyUsage(&msg,
+	require.NoError(t, applyShelleyUsage(&msg,
 		`{"input_tokens":"-5","cache_read_input_tokens":"100",`+
-			`"output_tokens":"42","model":""}`, "fallback-model")
+			`"output_tokens":"42","model":""}`, "fallback-model"))
 	assert.Equal(t, 100, msg.ContextTokens, "ContextTokens (negative input clamped)")
 	assert.Equal(t, 42, msg.OutputTokens, "OutputTokens")
 	assert.True(t, msg.HasContextTokens, "HasContextTokens")
 	assert.True(t, msg.HasOutputTokens, "HasOutputTokens")
 	assert.Equal(t, "fallback-model", msg.Model, "falls back to conversation model")
+}
+
+func TestParseShelleyCountsUndecodableUsageAndUserData(t *testing.T) {
+	_, dbPath, db := newShelleyTestDB(t)
+	seedShelleyConversation(
+		t, db, "cBAD1", "damaged", "/home/user/dev/app",
+		"claude-sonnet-4-6", "", true,
+		"2026-06-15T10:00:00Z", "2026-06-15T10:00:30Z",
+	)
+	seedShelleyMessage(t, db, "cBAD1", 1, 1, "user",
+		`{"Role":0,"Content":[{"Type":2,"Text":"go"}]}`,
+		"", "", "2026-06-15T10:00:00Z")
+	// Usage-only rows whose usage blob does not decode: one is cut off, the
+	// other is valid JSON with a mistyped model. Their tokens are lost.
+	seedShelleyMessage(t, db, "cBAD1", 2, 1, "agent",
+		"", "", `{"input_tokens":700,"output_tokens"`, "2026-06-15T10:00:10Z")
+	seedShelleyMessage(t, db, "cBAD1", 5, 1, "agent",
+		"", "", `{"input_tokens":700,"output_tokens":20,"model":42}`, "2026-06-15T10:00:15Z")
+	// No llm_data, so the parser falls back to user_data, which is corrupt.
+	seedShelleyMessage(t, db, "cBAD1", 3, 1, "user",
+		"", `{"text":"lost prompt`, "", "2026-06-15T10:00:20Z")
+	// A valid all-zero usage blob on a text row is not malformed.
+	seedShelleyMessage(t, db, "cBAD1", 4, 1, "agent",
+		`{"Role":1,"Content":[{"Type":2,"Text":"done"}]}`, "",
+		`{"input_tokens":0,"output_tokens":0}`, "2026-06-15T10:00:30Z")
+
+	result, err := parseShelleyConversationDirectForTest(t, dbPath, "cBAD1", "m", nil)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+
+	assert.Equal(t, 3, result.Session.MalformedLines)
+	require.Len(t, result.Messages, 2)
+	assert.Equal(t, "go", result.Messages[0].Content)
+	assert.Equal(t, "done", result.Messages[1].Content)
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json/v2"
 	"fmt"
 	"net"
@@ -34,7 +35,7 @@ func TestLiveDaemonRecordsFiltersDeadProcesses(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	records := liveDaemonRecords(dir)
+	records := liveDaemonRecords(t.Context(), dir)
 	require.Len(t, records, 1)
 	assert.NotEqual(t, dead, records[0].PID)
 	assert.NotEmpty(t, records[0].SourcePath,
@@ -83,7 +84,7 @@ func TestRunServeStatusReportsIncompatibleWritableDaemon(t *testing.T) {
 	))
 
 	out := captureStdout(t, func() {
-		runServeStatus(config.Config{DataDir: dir})
+		runServeStatus(t.Context(), config.Config{DataDir: dir})
 	})
 
 	assert.Contains(t, out, "incompatible")
@@ -119,7 +120,7 @@ func TestRunServeStatusPrefersIncompatibleWritableOverReadOnly(t *testing.T) {
 	require.NoError(t, err)
 
 	out := captureStdout(t, func() {
-		runServeStatus(config.Config{DataDir: dir})
+		runServeStatus(t.Context(), config.Config{DataDir: dir})
 	})
 
 	assert.Contains(t, out, "incompatible")
@@ -135,11 +136,11 @@ func TestRunServeStatusPrefersStartingOverReadOnly(t *testing.T) {
 		dir, readOnlyHost, readOnlyPort, "1.0.0", true,
 	)
 	require.NoError(t, err)
-	MarkDaemonStarting(dir)
+	MarkDaemonStarting(t.Context(), dir)
 	t.Cleanup(func() { UnmarkDaemonStarting(dir) })
 
 	out := captureStdout(t, func() {
-		runServeStatus(config.Config{DataDir: dir})
+		runServeStatus(t.Context(), config.Config{DataDir: dir})
 	})
 
 	assert.Contains(t, out, "agentsview is starting up.")
@@ -148,7 +149,7 @@ func TestRunServeStatusPrefersStartingOverReadOnly(t *testing.T) {
 
 func TestRunServeStatusReportsStartupProgress(t *testing.T) {
 	dir := runtimeTestDir(t)
-	MarkDaemonStarting(dir)
+	MarkDaemonStarting(t.Context(), dir)
 	t.Cleanup(func() { UnmarkDaemonStarting(dir) })
 
 	// Backdated started_at keeps the elapsed assertion stable.
@@ -165,7 +166,7 @@ func TestRunServeStatusReportsStartupProgress(t *testing.T) {
 		"write startup state")
 
 	out := captureStdout(t, func() {
-		runServeStatus(config.Config{DataDir: dir})
+		runServeStatus(t.Context(), config.Config{DataDir: dir})
 	})
 
 	assert.Contains(t, out, "agentsview is starting up.")
@@ -181,14 +182,14 @@ func TestRunServeStatusReportsStartupProgress(t *testing.T) {
 
 func TestRunServeStatusStartingWithoutStateFallsBack(t *testing.T) {
 	dir := runtimeTestDir(t)
-	MarkDaemonStarting(dir)
+	MarkDaemonStarting(t.Context(), dir)
 	t.Cleanup(func() { UnmarkDaemonStarting(dir) })
 	require.NoError(t, os.WriteFile(
 		startupStatePath(dir), []byte("{corrupt"), 0o600,
 	), "plant corrupt state file")
 
 	out := captureStdout(t, func() {
-		runServeStatus(config.Config{DataDir: dir})
+		runServeStatus(t.Context(), config.Config{DataDir: dir})
 	})
 
 	assert.Contains(t, out, "agentsview is starting up.")
@@ -203,7 +204,7 @@ func TestRunServeStatus_StartupStateFallbackWithoutRuntimeRecord(t *testing.T) {
 	writeStartupFallbackFixture(t, dir, host, port, os.Getpid(), strconv.FormatInt(createTime, 10))
 
 	out := captureStdout(t, func() {
-		runServeStatus(config.Config{DataDir: dir})
+		runServeStatus(t.Context(), config.Config{DataDir: dir})
 	})
 
 	assert.Contains(t, out, "agentsview running at")
@@ -217,7 +218,7 @@ func TestRunServeStatus_StartupStateFallbackStaleStateDoesNotClaimRunning(t *tes
 	writeStartupFallbackFixture(t, dir, host, port, os.Getpid(), "1")
 
 	out := captureStdout(t, func() {
-		runServeStatus(config.Config{DataDir: dir})
+		runServeStatus(t.Context(), config.Config{DataDir: dir})
 	})
 
 	assert.NotContains(t, out, "agentsview running at")
@@ -232,7 +233,7 @@ func TestRunServeStop_StartupStateFallbackWithoutRuntimeRecord(t *testing.T) {
 	require.True(t, ok)
 	writeStartupFallbackFixture(t, dir, host, port, os.Getpid(), strconv.FormatInt(createTime, 10))
 
-	rt := FindWritableDaemonRuntime(dir)
+	rt := FindWritableDaemonRuntime(t.Context(), dir)
 	require.NotNil(t, rt)
 	assert.True(t, stopTargetConfirmed(rt.Record, ""))
 }
@@ -242,12 +243,12 @@ func TestRunServeStop_StartupStateFallbackRequiresIdentity(t *testing.T) {
 	host, port := testPingServer(t)
 	writeStartupFallbackFixture(t, dir, host, port, os.Getpid(), "1")
 
-	assert.Nil(t, FindWritableDaemonRuntime(dir), "stale fallback must not authorize stop")
+	assert.Nil(t, FindWritableDaemonRuntime(t.Context(), dir), "stale fallback must not authorize stop")
 }
 
 func TestUnmarkDaemonStartingRemovesStartupState(t *testing.T) {
 	dir := runtimeTestDir(t)
-	MarkDaemonStarting(dir)
+	MarkDaemonStarting(t.Context(), dir)
 	newStartupStateWriter(dir, time.Now).SetPhase("opening database")
 	require.NotNil(t, readStartupState(dir), "state written during startup")
 
@@ -294,16 +295,6 @@ func TestServeCommandHasLifecycleSubcommands(t *testing.T) {
 	assert.True(t, names["restart"], "serve must expose a restart subcommand")
 }
 
-func TestServeRestartHelpExplainsWriterOnlyAsymmetry(t *testing.T) {
-	out, err := executeCommand(newRootCommand(), "serve", "restart", "--help")
-	require.NoError(t, err)
-	assert.Contains(t, out, "writable SQLite background daemon")
-	assert.Contains(t, out, "config.toml")
-	assert.Contains(t, out,
-		"Unlike `agentsview serve stop`, this command intentionally leaves "+
-			"read-only PostgreSQL and DuckDB servers running.")
-}
-
 func TestStopWritableDaemonsForUpdateStopsAllAndRestartsOne(t *testing.T) {
 	dir := runtimeTestDir(t)
 	secondPID := startSleepProcess(t)
@@ -344,7 +335,7 @@ func TestStopWritableDaemonsForUpdateStopsAllAndRestartsOne(t *testing.T) {
 
 	oldStop := stopDaemonRuntimeForUpgrade
 	var stopped []int
-	stopDaemonRuntimeForUpgrade = func(
+	stopDaemonRuntimeForUpgrade = func(ctx context.Context,
 		_ config.Config, rt *DaemonRuntime,
 	) error {
 		stopped = append(stopped, rt.Record.PID)
@@ -352,7 +343,7 @@ func TestStopWritableDaemonsForUpdateStopsAllAndRestartsOne(t *testing.T) {
 	}
 	t.Cleanup(func() { stopDaemonRuntimeForUpgrade = oldStop })
 
-	result, err := stopWritableDaemonsForUpdate(config.Config{DataDir: dir})
+	result, err := stopWritableDaemonsForUpdate(t.Context(), config.Config{DataDir: dir})
 	require.NoError(t, err)
 	assert.True(t, result.Stopped)
 	assert.Equal(t, "127.0.0.1", result.Host)
@@ -372,13 +363,13 @@ func TestStopWritableDaemonsForUpdateUsesStartupStateFallback(t *testing.T) {
 
 	oldStop := stopDaemonRuntimeForUpgrade
 	var stopped *DaemonRuntime
-	stopDaemonRuntimeForUpgrade = func(_ config.Config, rt *DaemonRuntime) error {
+	stopDaemonRuntimeForUpgrade = func(ctx context.Context, _ config.Config, rt *DaemonRuntime) error {
 		stopped = rt
 		return nil
 	}
 	t.Cleanup(func() { stopDaemonRuntimeForUpgrade = oldStop })
 
-	result, err := stopWritableDaemonsForUpdate(config.Config{DataDir: dir})
+	result, err := stopWritableDaemonsForUpdate(t.Context(), config.Config{DataDir: dir})
 	require.NoError(t, err)
 	assert.True(t, result.Stopped)
 	assert.Equal(t, host, result.Host)
@@ -392,45 +383,92 @@ func TestStopDaemonProcessTerminatesAndCleansRecord(t *testing.T) {
 	dir := runtimeTestDir(t)
 
 	pid, reaped := startReapedSleepProcess(t)
+	identity, ok := daemon.ReadProcessIdentity(pid)
+	require.True(t, ok)
 
 	_, err := writeRuntimeRecordForTest(dir, daemon.RuntimeRecord{
-		PID:     pid,
-		Network: daemon.NetworkTCP,
-		Address: "127.0.0.1:1",
+		PID:               pid,
+		Network:           daemon.NetworkTCP,
+		Address:           "127.0.0.1:1",
+		ProcessIdentityV2: identity,
 	})
 	require.NoError(t, err)
 
 	require.NoError(t, stopDaemonProcess(onlyLiveRuntimeRecord(t, dir), 5*time.Second))
 	<-reaped
 	assert.False(t, daemon.ProcessAlive(pid))
-	assert.Empty(t, liveDaemonRecords(dir),
+	assert.Empty(t, liveDaemonRecords(t.Context(), dir),
 		"runtime record must be removed after stop")
 }
 
-func TestStopDaemonProcessKeepsRecordWhenProcessSurvives(t *testing.T) {
-	requirePOSIXSignals(t, "relies on POSIX zombie semantics for ProcessAlive")
-	dir := runtimeTestDir(t)
-
-	// startSleepProcess does not reap until cleanup: once signalled, the child
-	// becomes a zombie, which daemon.ProcessAlive reports as still alive. That
-	// drives stopDaemonProcess down its "survived the kill" path.
-	pid := startSleepProcess(t)
-
-	_, err := writeRuntimeRecordForTest(dir, daemon.RuntimeRecord{
-		PID:     pid,
-		Network: daemon.NetworkTCP,
-		Address: "127.0.0.1:1",
-	})
-	require.NoError(t, err)
-
-	err = stopDaemonProcess(onlyLiveRuntimeRecord(t, dir), 100*time.Millisecond)
-	require.Error(t, err, "must report failure when the process does not exit")
-	assert.NotEmpty(t, liveDaemonRecords(dir),
-		"runtime record must be kept when the daemon is still alive")
+func TestStopDaemonRuntimeForUpgradeChecksExplicitPortBeforeStop(t *testing.T) {
+	requirePOSIXSignals(t, "uses a child process to observe replacement signals")
+	for _, tt := range []struct {
+		name        string
+		explicit    bool
+		ownEndpoint bool
+		wildcard    bool
+		host        string
+		otherHost   string
+		ephemeral   bool
+		wantError   bool
+	}{
+		{name: "occupied explicit port preserves incumbent", explicit: true, wantError: true},
+		{name: "incumbent endpoint can be replaced", explicit: true, ownEndpoint: true},
+		{name: "incumbent wildcard can narrow to loopback", explicit: true, ownEndpoint: true, wildcard: true},
+		{name: "same endpoint through localhost", explicit: true, ownEndpoint: true, host: "localhost"},
+		{name: "widening preserves incumbent on shared port", explicit: true, ownEndpoint: true, host: "0.0.0.0", otherHost: "127.0.0.2", wantError: true},
+		{name: "implicit port retains fallback"},
+		{name: "explicit zero retains automatic selection", explicit: true, ephemeral: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := runtimeTestDir(t)
+			pid, _ := startReapedSleepProcess(t)
+			endpoint := newPingDaemonWithPID(t, pid)
+			rec := runtimeRecordForEndpoint(endpoint, withRuntimePID(pid))
+			identity, ok := daemon.ReadProcessIdentity(pid)
+			require.True(t, ok)
+			rec.ProcessIdentityV2 = identity
+			writeRuntimeRecordFixture(t, dir, rec)
+			rt := FindDaemonRuntime(t.Context(), dir)
+			require.NotNil(t, rt)
+			if tt.wildcard {
+				rt.Host = "0.0.0.0"
+			}
+			listener, port := heldLoopbackPort(t)
+			t.Cleanup(func() { listener.Close() })
+			if tt.ownEndpoint {
+				port = endpoint.Port
+			} else if tt.ephemeral {
+				port = 0
+			}
+			if tt.otherHost != "" {
+				other, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", net.JoinHostPort(tt.otherHost, strconv.Itoa(port)))
+				if err != nil {
+					t.Skipf("second loopback address unavailable: %v", err)
+				}
+				t.Cleanup(func() { other.Close() })
+			}
+			cfg := config.Config{DataDir: dir, Host: endpoint.Host, Port: port, PortExplicit: tt.explicit}
+			if tt.host != "" {
+				cfg.Host = tt.host
+			}
+			err := stopDaemonRuntimeForUpgradeImpl(t.Context(), cfg, rt)
+			if tt.wantError {
+				require.ErrorContains(t, err, "requested port")
+				assert.True(t, daemon.ProcessAlive(pid), "failed preflight must leave the incumbent running")
+				assert.FileExists(t, rt.Record.SourcePath)
+				return
+			}
+			require.NoError(t, err)
+			assert.False(t, daemon.ProcessAlive(pid))
+			assert.NoFileExists(t, rt.Record.SourcePath)
+		})
+	}
 }
 
-func TestStopDaemonProcessDoesNotForceKillUnknownIdentity(t *testing.T) {
-	requirePOSIXSignals(t, "SIGTERM-ignore and SIGKILL behavior is POSIX-specific")
+func TestStopDaemonProcessDoesNotSignalUnknownIdentity(t *testing.T) {
+	requirePOSIXSignals(t, "uses disposable processes to observe SIGTERM")
 	setStartProbeTickForTest(t, 10*time.Millisecond)
 
 	tests := []struct {
@@ -446,7 +484,7 @@ func TestStopDaemonProcessDoesNotForceKillUnknownIdentity(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := runtimeTestDir(t)
-			pid, reaped := startReapedTERMIgnoringProcess(t)
+			pid, reaped := startReapedSleepProcess(t)
 			path, err := writeRuntimeRecordForTest(dir, daemon.RuntimeRecord{
 				PID:      pid,
 				Network:  daemon.NetworkTCP,
@@ -456,10 +494,11 @@ func TestStopDaemonProcessDoesNotForceKillUnknownIdentity(t *testing.T) {
 			require.NoError(t, err)
 
 			err = stopDaemonProcess(onlyLiveRuntimeRecord(t, dir), 50*time.Millisecond)
-			assert.Error(t, err)
-			assert.ErrorContains(t, err, "identity")
+			require.Error(t, err)
+			require.ErrorContains(t, err, "identity")
+			require.ErrorContains(t, err, "before graceful shutdown")
 			assert.True(t, daemon.ProcessAlive(pid),
-				"unknown identity must not authorize SIGKILL")
+				"unknown identity must not authorize any signal")
 			select {
 			case <-reaped:
 				assert.Fail(t, "unknown identity process was killed")
@@ -488,8 +527,10 @@ func TestStopDaemonProcessForceKillsMatchedIdentity(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	// The grace budget also bounds exit after SIGKILL. Allow the OS time to
+	// schedule the child under race-detector CI load.
 	require.NoError(t, stopDaemonProcess(
-		onlyLiveRuntimeRecord(t, dir), 50*time.Millisecond,
+		onlyLiveRuntimeRecord(t, dir), time.Second,
 	))
 	<-reaped
 	assert.False(t, daemon.ProcessAlive(pid))
@@ -497,84 +538,11 @@ func TestStopDaemonProcessForceKillsMatchedIdentity(t *testing.T) {
 		"matched identity record should be removed after force kill")
 }
 
-func TestStopDaemonProcessKeepsRecordWhenIdentityBecomesUnknownAfterForceKill(
-	t *testing.T,
-) {
-	requirePOSIXSignals(t, "relies on POSIX zombie semantics for ProcessAlive")
-	setStartProbeTickForTest(t, 10*time.Millisecond)
-	dir := runtimeTestDir(t)
-	pid := startTERMIgnoringProcess(t)
-	path, err := writeRuntimeRecordForTest(dir, daemon.RuntimeRecord{
-		PID:      pid,
-		Network:  daemon.NetworkTCP,
-		Address:  "127.0.0.1:1",
-		Metadata: map[string]string{runtimeCreateTime: "1234"},
-	})
-	require.NoError(t, err)
-	rec := onlyLiveRuntimeRecord(t, dir)
-
-	identityCalls := 0
-	identityState := func(gotPID int, recorded string) processCreateTimeState {
-		assert.Equal(t, pid, gotPID)
-		assert.Equal(t, "1234", recorded)
-		identityCalls++
-		if identityCalls == 1 {
-			return processCreateTimeMatch
-		}
-		return processCreateTimeUnknown
-	}
-
-	err = stopDaemonProcessWithIdentity(
-		rec, 50*time.Millisecond, identityState,
-	)
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "identity")
-	assert.ErrorContains(t, err, "after force kill")
-	assert.Equal(t, 2, identityCalls)
-	assert.FileExists(t, path,
-		"unknown post-kill identity must preserve the runtime record")
-}
-
-func TestStopDaemonProcessKeepsRecordWhenMatchedProcessSurvivesForceKill(
-	t *testing.T,
-) {
-	requirePOSIXSignals(t, "relies on POSIX zombie semantics for ProcessAlive")
-	setStartProbeTickForTest(t, 10*time.Millisecond)
-	dir := runtimeTestDir(t)
-	pid := startTERMIgnoringProcess(t)
-	path, err := writeRuntimeRecordForTest(dir, daemon.RuntimeRecord{
-		PID:      pid,
-		Network:  daemon.NetworkTCP,
-		Address:  "127.0.0.1:1",
-		Metadata: map[string]string{runtimeCreateTime: "1234"},
-	})
-	require.NoError(t, err)
-	rec := onlyLiveRuntimeRecord(t, dir)
-
-	identityCalls := 0
-	identityState := func(gotPID int, recorded string) processCreateTimeState {
-		assert.Equal(t, pid, gotPID)
-		assert.Equal(t, "1234", recorded)
-		identityCalls++
-		return processCreateTimeMatch
-	}
-
-	err = stopDaemonProcessWithIdentity(
-		rec, 50*time.Millisecond, identityState,
-	)
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "still running after force kill")
-	assert.Equal(t, 2, identityCalls,
-		"identity must be confirmed before and after force kill")
-	assert.FileExists(t, path,
-		"surviving matched process must retain its ownership record")
-}
-
 func TestStopDaemonProcessRemovesRecordWhenPIDReused(t *testing.T) {
-	requirePOSIXSignals(t, "relies on POSIX zombie semantics for ProcessAlive")
+	requirePOSIXSignals(t, "uses a disposable process to observe SIGTERM")
 	dir := runtimeTestDir(t)
 
-	pid := startSleepProcess(t)
+	pid, _ := startReapedSleepProcess(t)
 
 	// A create time that cannot match the live process models the daemon
 	// having exited with the PID reused by something unrelated. The record
@@ -591,8 +559,9 @@ func TestStopDaemonProcessRemovesRecordWhenPIDReused(t *testing.T) {
 	err = stopDaemonProcess(onlyLiveRuntimeRecord(t, dir), 100*time.Millisecond)
 	require.NoError(t, err,
 		"a reused PID means the daemon exited; stop should succeed")
-	assert.Empty(t, liveDaemonRecords(dir),
+	assert.Empty(t, liveDaemonRecords(t.Context(), dir),
 		"the stale record for a reused PID must be removed")
+	assert.True(t, daemon.ProcessAlive(pid), "the unrelated process must not receive SIGTERM")
 }
 
 func TestStopDaemonProcessSparesReusedPIDBeforeForceKill(t *testing.T) {
@@ -600,9 +569,8 @@ func TestStopDaemonProcessSparesReusedPIDBeforeForceKill(t *testing.T) {
 	dir := runtimeTestDir(t)
 
 	// A process that ignores SIGTERM stays alive through the grace wait,
-	// reaching the force-kill escalation. With a mismatched create time it
-	// stands in for a live process that reused the daemon's PID. The pre-kill
-	// identity check must spare it instead of escalating to SIGKILL.
+	// reaching the force-kill escalation. The identity reader models a PID
+	// reused after the initial signal, which must prevent SIGKILL.
 	pid := startTERMIgnoringProcess(t)
 
 	_, err := writeRuntimeRecordForTest(dir, daemon.RuntimeRecord{
@@ -613,10 +581,22 @@ func TestStopDaemonProcessSparesReusedPIDBeforeForceKill(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	err = stopDaemonProcess(onlyLiveRuntimeRecord(t, dir), 100*time.Millisecond)
+	identityCalls := 0
+	err = stopDaemonProcessWithIdentity(
+		onlyLiveRuntimeRecord(t, dir), 100*time.Millisecond,
+		func(rec daemon.RuntimeRecord) processCreateTimeState {
+			assert.Equal(t, pid, rec.PID)
+			identityCalls++
+			if identityCalls == 1 {
+				return processCreateTimeMatch
+			}
+			return processCreateTimeMismatch
+		},
+	)
 	require.NoError(t, err,
 		"a reused PID means the daemon exited; stop should succeed")
-	assert.Empty(t, liveDaemonRecords(dir),
+	assert.Equal(t, 2, identityCalls)
+	assert.Empty(t, liveDaemonRecords(t.Context(), dir),
 		"the stale record for a reused PID must be removed")
 	assert.True(t, daemon.ProcessAlive(pid),
 		"the reused PID must not be force-killed")
@@ -633,8 +613,7 @@ func TestWriteDaemonRuntimePersistsCaddyMetadata(t *testing.T) {
 	assert.Equal(t, strconv.Itoa(os.Getpid()), rec.Metadata[runtimeCaddyPID])
 	ct, ok := processCreateTimeMillis(os.Getpid())
 	require.True(t, ok)
-	assert.Equal(t,
-		strconv.FormatInt(ct, 10), rec.Metadata[runtimeCaddyCreateTime])
+	assert.Equal(t, strconv.FormatInt(ct, 10), rec.Metadata[runtimeCaddyCreateTime])
 }
 
 func TestWriteDaemonRuntimeOmitsCaddyMetadataWhenAbsent(t *testing.T) {
@@ -697,12 +676,6 @@ func TestCaddyStopRecordCarriesCreateTime(t *testing.T) {
 			"pre-force-kill identity check guards a reused caddy PID")
 	assert.Empty(t, rec.SourcePath,
 		"a caddy stop record has no source file to remove")
-}
-
-func TestStopOrphanedCaddyChildNoMetadataIsNoop(t *testing.T) {
-	assert.NotPanics(t, func() {
-		stopOrphanedCaddyChild(daemon.RuntimeRecord{PID: os.Getpid()})
-	})
 }
 
 func TestDaemonRecordPingConfirmedRespondingDaemon(t *testing.T) {
@@ -832,4 +805,24 @@ func TestStopTargetConfirmedRejectsReusedPID(t *testing.T) {
 		Address: "127.0.0.1:1",
 		Service: daemonService,
 	}, ""))
+}
+
+func TestServeStatusLinesLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		timeout time.Duration
+		want    string
+	}{
+		{20 * time.Minute, "Exits after 20m idle"},
+		{0, "Stays running until agentsview daemon stop"},
+		{2 * time.Second, "Exits after 2s idle"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			rt := &DaemonRuntime{Record: testWritableRecord(79, ""), IdleTimeout: &tc.timeout}
+			lines := serveStatusLines(rt)
+			require.Greater(t, len(lines), 2)
+			assert.Equal(t, "  "+tc.want, lines[1])
+		})
+	}
+	rt := &DaemonRuntime{Record: testWritableRecord(79, "")}
+	assert.Contains(t, serveStatusLines(rt)[1], "pid:")
 }

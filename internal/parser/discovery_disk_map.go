@@ -55,7 +55,7 @@ func WithDiscoveryDiskMapCleanupError(ctx context.Context, err error) context.Co
 }
 
 func newDiscoveryDiskMapForContext(ctx context.Context) (*discoveryDiskMap, error) {
-	index, err := newDiscoveryDiskMap()
+	index, err := newDiscoveryDiskMap(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +73,7 @@ func newDiscoveryDiskMapForContext(ctx context.Context) (*discoveryDiskMap, erro
 	return index, nil
 }
 
-func newDiscoveryDiskMap() (*discoveryDiskMap, error) {
+func newDiscoveryDiskMap(ctx context.Context) (*discoveryDiskMap, error) {
 	file, err := os.CreateTemp("", "agentsview-discovery-map-*.db")
 	if err != nil {
 		return nil, err
@@ -83,13 +83,14 @@ func newDiscoveryDiskMap() (*discoveryDiskMap, error) {
 		_ = os.Remove(path)
 		return nil, err
 	}
-	database, err := sql.Open("sqlite3", "file:"+sqliteURIPath(path)+"?_journal_mode=OFF&_synchronous=OFF")
+	// Discovery lookups and reconciliation writes reuse a small set of SQL shapes.
+	database, err := sql.Open("sqlite3", "file:"+sqliteURIPath(path)+"?_journal_mode=OFF&_synchronous=OFF&_stmt_cache_size=64")
 	if err != nil {
 		_ = os.Remove(path)
 		return nil, err
 	}
 	database.SetMaxOpenConns(1)
-	if _, err := database.Exec(`
+	if _, err := database.ExecContext(ctx, `
 		CREATE TABLE entries (
 			key TEXT NOT NULL,
 			ordinal INTEGER NOT NULL,
@@ -300,7 +301,7 @@ func (m *discoveryDiskMap) forEach(
 func (m *discoveryDiskMap) addGeminiPath(
 	ctx context.Context, absolutePath, name string, replace bool,
 ) error {
-	project := ExtractProjectFromCwd(absolutePath)
+	project := ExtractProjectFromCwdWithBranchContext(ctx, absolutePath, "")
 	if project == "" {
 		project = "unknown"
 	}

@@ -1,7 +1,6 @@
 package sync
 
 import (
-	"context"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -34,6 +33,7 @@ func (f recordingProviderFactory) NewProvider(
 }
 
 func TestAiderPathRewriterSurvivesChangedAndParseDiffRoutes(t *testing.T) {
+	t.Parallel()
 	path := writeAiderHistory(t)
 	root := filepath.Dir(filepath.Dir(path))
 	rewriter := func(candidate string) string {
@@ -51,7 +51,7 @@ func TestAiderPathRewriterSurvivesChangedAndParseDiffRoutes(t *testing.T) {
 	var configs []parser.ProviderConfig
 
 	database := dbtest.OpenTestDB(t)
-	engine := NewEngine(database, EngineConfig{
+	engine := NewEngine(t.Context(), database, EngineConfig{
 		AgentDirs:    map[parser.AgentType][]string{parser.AgentAider: {root}},
 		Machine:      "remote-host",
 		PathRewriter: rewriter,
@@ -65,7 +65,7 @@ func TestAiderPathRewriterSurvivesChangedAndParseDiffRoutes(t *testing.T) {
 
 	configs = nil
 	changed, err := engine.classifyProviderChangedPath(
-		context.Background(), path,
+		t.Context(), path,
 	)
 	require.NoError(t, err)
 	require.NotEmpty(t, changed)
@@ -75,7 +75,7 @@ func TestAiderPathRewriterSurvivesChangedAndParseDiffRoutes(t *testing.T) {
 
 	configs = nil
 	diffFiles, err := engine.parseDiffProviderSources(
-		context.Background(), parser.AgentAider,
+		t.Context(), parser.AgentAider,
 	)
 	require.NoError(t, err)
 	require.NotEmpty(t, diffFiles)

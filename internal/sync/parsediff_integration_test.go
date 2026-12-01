@@ -1,11 +1,5 @@
 package sync_test
 
-// Integration tests for the report-only parse-diff mode. They are
-// written strictly against the exported contract in parsediff.go and
-// parsediff_report.go: assertions go through DiffClass buckets, the
-// Field* name constants, and ParseDiffTotals — never through rendered
-// strings, whose exact wording belongs to the renderer.
-
 import (
 	"context"
 	"database/sql"
@@ -17,7 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
+	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/dbtest"
 	"go.kenn.io/agentsview/internal/parser"
@@ -25,11 +19,17 @@ import (
 	"go.kenn.io/agentsview/internal/testjsonl"
 )
 
+// Integration tests for the report-only parse-diff mode. They are
+// written strictly against the exported contract in parsediff.go and
+// parsediff_report.go: assertions go through DiffClass buckets, the
+// Field* name constants, and ParseDiffTotals — never through rendered
+// strings, whose exact wording belongs to the renderer.
+
 // newParseDiffEngine builds a report-only diff engine over the same
 // database and agent directories the setupTestEnv harness used for
 // the initial SyncAll.
-func newParseDiffEngine(env *testEnv) *sync.Engine {
-	return sync.NewDiffEngine(env.db, sync.EngineConfig{
+func newParseDiffEngine(ctx context.Context, env *testEnv) *sync.Engine {
+	return sync.NewDiffEngine(ctx, env.db, sync.EngineConfig{
 		AgentDirs: parseDiffAgentDirs(env),
 		Machine:   "local",
 	})
@@ -69,8 +69,8 @@ func runParseDiff(
 	t *testing.T, env *testEnv, opts sync.ParseDiffOptions,
 ) *sync.ParseDiffReport {
 	t.Helper()
-	report, err := newParseDiffEngine(env).ParseDiff(
-		context.Background(), opts,
+	report, err := newParseDiffEngine(t.Context(), env).ParseDiff(
+		t.Context(), opts,
 	)
 	require.NoError(t, err, "ParseDiff")
 	require.NotNil(t, report, "ParseDiff report")
@@ -112,8 +112,8 @@ func mutateDB(
 	t *testing.T, env *testEnv, query string, args ...any,
 ) {
 	t.Helper()
-	err := env.db.Update(func(tx *sql.Tx) error {
-		_, err := tx.Exec(query, args...)
+	err := env.db.Update(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), query, args...)
 		return err
 	})
 	require.NoError(t, err, "mutate db: %s", query)
@@ -182,6 +182,7 @@ func parseDiffGeminiContent(sessionID, hash string) string {
 // back identical on every session, with no field counts and no
 // listed sessions.
 func TestParseDiffCleanArchiveIsIdentical(t *testing.T) {
+	t.Parallel()
 	env := setupFocusedTestEnv(t, parser.AgentClaude, parser.AgentCodex)
 
 	// pd-alpha carries thinking, a tool_use/tool_result pair, and a
@@ -214,6 +215,90 @@ func TestParseDiffCleanArchiveIsIdentical(t *testing.T) {
 	assert.Empty(t, report.Sessions,
 		"identical sessions must not be listed")
 	assert.False(t, report.HasFailures(), "HasFailures")
+}
+
+func TestParseDiffUsageOnlyArchiveIsIdentical(t *testing.T) {
+	t.Parallel()
+	env := setupSingleAgentTestEnv(t, parser.AgentClaude)
+	checkout := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(checkout, ".git"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(checkout, ".git", "config"), []byte("[remote \"origin\"]\nurl = https://example.com/app.git\n"), 0o644))
+	call := testjsonl.ClaudeAssistantJSON([]map[string]any{{"type": "tool_use", "id": "read", "name": "Read", "input": map[string]any{"file_path": filepath.Join(checkout, "file")}}}, tsEarlyS5)
+	env.writeClaudeSession(t, "test-proj", "pd-usage-only.jsonl",
+		parseDiffClaudeContentRich()+call+"\n")
+
+	cfg := sync.EngineConfig{
+		AgentDirs: map[parser.AgentType][]string{
+			parser.AgentClaude: {env.claudeDir},
+		},
+		Machine:        "local",
+		ArchiveContent: config.ArchiveContentUsage,
+	}
+	engine := sync.NewEngine(t.Context(), env.db, cfg)
+	t.Cleanup(engine.Close)
+	stats := engine.SyncAll(t.Context(), nil)
+	require.Equal(t, 1, stats.TotalSessions)
+	require.Equal(t, 1, stats.Synced)
+	require.Zero(t, stats.Failed)
+	var touches int
+	require.NoError(t, env.db.Reader().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM tool_calls WHERE repository_touches IS NOT NULL`).Scan(&touches))
+	require.Equal(t, 1, touches)
+
+	diff := sync.NewDiffEngine(t.Context(), env.db, cfg)
+	t.Cleanup(diff.Close)
+	report, err := diff.ParseDiff(
+		t.Context(),
+		sync.ParseDiffOptions{Agents: []parser.AgentType{parser.AgentClaude}},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, sync.ParseDiffTotals{Examined: 1, Identical: 1},
+		report.Totals)
+	assert.Empty(t, report.FieldCounts)
+	assert.Empty(t, report.Sessions)
+}
+
+func TestParseDiffOffloadDoesNotWriteAssets(t *testing.T) {
+	t.Parallel()
+	env := setupSingleAgentTestEnv(t, parser.AgentClaude)
+	const raw = `[{"type":"input_image","image_url":"data:image/png;base64,AAEC"}]`
+	content := testjsonl.NewSessionBuilder().
+		AddClaudeUser(tsEarly, "show the image").
+		AddRaw(testjsonl.ClaudeAssistantJSON([]map[string]any{
+			{"type": "tool_use", "id": "image-call", "name": "Bash", "input": map[string]any{}},
+		}, tsEarlyS1)).
+		AddRaw(testjsonl.ClaudeToolResultUserJSON("image-call", raw, tsEarlyS5)).
+		String()
+	env.writeClaudeSession(t, "test-proj", "pd-offload.jsonl", content)
+
+	assetsDir := t.TempDir()
+	cfg := sync.EngineConfig{
+		AgentDirs: map[parser.AgentType][]string{
+			parser.AgentClaude: {env.claudeDir},
+		},
+		Machine:          "local",
+		ToolResultImages: config.ToolResultImagesOffload,
+		AssetsDir:        assetsDir,
+	}
+	ingest := sync.NewEngine(t.Context(), env.db, cfg)
+	t.Cleanup(ingest.Close)
+	require.Equal(t, 1, ingest.SyncAll(t.Context(), nil).Synced)
+
+	entries, err := os.ReadDir(assetsDir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.NoError(t, os.Remove(filepath.Join(assetsDir, entries[0].Name())))
+
+	diff := sync.NewDiffEngine(t.Context(), env.db, cfg)
+	t.Cleanup(diff.Close)
+	report, err := diff.ParseDiff(t.Context(), sync.ParseDiffOptions{
+		Agents: []parser.AgentType{parser.AgentClaude},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, sync.ParseDiffTotals{Examined: 1, Identical: 1}, report.Totals)
+
+	entries, err = os.ReadDir(assetsDir)
+	require.NoError(t, err)
+	assert.Empty(t, entries)
 }
 
 // TestParseDiffDetectsStoredDrift mutates stored rows directly after
@@ -268,8 +353,7 @@ func TestParseDiffDetectsStoredDrift(t *testing.T) {
 	// unchanged while every per-ordinal value differs.
 	swapMsgs := fetchMessages(t, env.db, "pd-swap")
 	require.Len(t, swapMsgs, 2, "pd-swap fixture")
-	require.NotEqual(t,
-		swapMsgs[0].ContentLength, swapMsgs[1].ContentLength,
+	require.NotEqual(t, swapMsgs[0].ContentLength, swapMsgs[1].ContentLength,
 		"swap needs distinct lengths or the collision test is vacuous")
 	mutateDB(t, env,
 		"UPDATE messages SET content = ?, content_length = ?"+
@@ -287,7 +371,7 @@ func TestParseDiffDetectsStoredDrift(t *testing.T) {
 		"truncated", "pd-term")
 	// The Claude parser emits no usage events for this fixture, so
 	// a synthetic stored event is pure drift.
-	require.NoError(t, env.db.ReplaceSessionUsageEvents(
+	require.NoError(t, env.db.ReplaceSessionUsageEvents(t.Context(),
 		"pd-usage", []db.UsageEvent{{
 			SessionID: "pd-usage",
 			Source:    "synthetic",
@@ -359,6 +443,7 @@ func TestParseDiffDetectsStoredDrift(t *testing.T) {
 // producing a report. The run must complete and surface the now-empty
 // stored timestamp as ordinary message_metadata drift.
 func TestParseDiffToleratesNullStoredTimestamp(t *testing.T) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentClaude)
 
 	env.writeClaudeSession(t, "test-proj", "pd-nullts.jsonl",
@@ -385,8 +470,7 @@ func TestParseDiffToleratesNullStoredTimestamp(t *testing.T) {
 	sd := findSessionDiff(report, "pd-nullts")
 	require.NotNil(t, sd, "session not listed")
 	assert.Equal(t, sync.DiffChanged, sd.Class, "class")
-	assert.ElementsMatch(t,
-		[]string{sync.FieldMessageMetadata},
+	assert.ElementsMatch(t, []string{sync.FieldMessageMetadata},
 		sessionDiffFieldNames(sd, false),
 		"non-informational fields")
 	assert.True(t, report.HasFailures(), "HasFailures")
@@ -499,6 +583,7 @@ func TestParseDiffDetectsExtendedFieldDrift(t *testing.T) {
 // stored drift is detected but not repaired, and nothing is persisted
 // (no skip cache entries, no row rewrites).
 func TestParseDiffWritesNothing(t *testing.T) {
+	t.Parallel()
 	env := setupFocusedTestEnv(t, parser.AgentClaude, parser.AgentGemini)
 
 	env.writeClaudeSession(t, "test-proj", "pd-keep.jsonl",
@@ -526,7 +611,7 @@ func TestParseDiffWritesNothing(t *testing.T) {
 
 	// The drift must still be there: ParseDiff reports, never fixes.
 	sess, err := env.db.GetSessionFull(
-		context.Background(), "pd-keep",
+		t.Context(), "pd-keep",
 	)
 	require.NoError(t, err, "GetSessionFull")
 	require.NotNil(t, sess, "session pd-keep not found")
@@ -539,7 +624,7 @@ func TestParseDiffWritesNothing(t *testing.T) {
 
 	// Nothing was persisted: the parse error did not land in the
 	// skip cache table.
-	skipped, err := env.db.LoadSkippedFiles()
+	skipped, err := env.db.LoadSkippedFiles(t.Context())
 	require.NoError(t, err, "LoadSkippedFiles")
 	assert.Empty(t, skipped, "skipped_files must stay empty")
 }
@@ -548,6 +633,7 @@ func TestParseDiffWritesNothing(t *testing.T) {
 // file even when the sync engine's size/mtime/skip-cache layers
 // would skip it, by appending to a source file without re-syncing.
 func TestParseDiffBypassesSkipLayers(t *testing.T) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentClaude)
 
 	path := env.writeClaudeSession(t, "test-proj", "pd-skip.jsonl",
@@ -589,8 +675,7 @@ func TestParseDiffBypassesSkipLayers(t *testing.T) {
 	) + "\n")
 	require.NoError(t, err, "append message line")
 	require.NoError(t, f.Close(), "close session file")
-	require.NoError(t,
-		os.Chtimes(path, origInfo.ModTime(), origInfo.ModTime()),
+	require.NoError(t, os.Chtimes(path, origInfo.ModTime(), origInfo.ModTime()),
 		"restore source mtime so the change is not classified raced")
 
 	report = runParseDiff(t, env, sync.ParseDiffOptions{})
@@ -611,8 +696,9 @@ func TestParseDiffBypassesSkipLayers(t *testing.T) {
 // buckets: skipped (source missing), new on disk, pending resync,
 // and parse error.
 func TestParseDiffBuckets(t *testing.T) {
-
+	t.Parallel()
 	t.Run("source missing", func(t *testing.T) {
+		t.Parallel()
 		env := setupSingleAgentTestEnv(t, parser.AgentClaude)
 		path := env.writeClaudeSession(
 			t, "test-proj", "pd-gone.jsonl",
@@ -636,6 +722,7 @@ func TestParseDiffBuckets(t *testing.T) {
 	})
 
 	t.Run("new on disk", func(t *testing.T) {
+		t.Parallel()
 		env := setupSingleAgentTestEnv(t, parser.AgentClaude)
 		env.writeClaudeSession(t, "test-proj", "pd-base.jsonl",
 			parseDiffClaudeContent("base prompt", "base reply"))
@@ -658,6 +745,7 @@ func TestParseDiffBuckets(t *testing.T) {
 	})
 
 	t.Run("pending resync", func(t *testing.T) {
+		t.Parallel()
 		env := setupSingleAgentTestEnv(t, parser.AgentClaude)
 		env.writeClaudeSession(t, "test-proj", "pd-stale.jsonl",
 			parseDiffClaudeContent("stale prompt", "stale reply"))
@@ -666,8 +754,7 @@ func TestParseDiffBuckets(t *testing.T) {
 		})
 
 		staleVersion := db.CurrentDataVersion() - 1
-		require.NoError(t,
-			env.db.SetSessionDataVersion("pd-stale", staleVersion),
+		require.NoError(t, env.db.SetSessionDataVersion(t.Context(), "pd-stale", staleVersion),
 			"downgrade data_version")
 		// A real field diff that must NOT count as parser drift.
 		mutateDB(t, env,
@@ -695,6 +782,7 @@ func TestParseDiffBuckets(t *testing.T) {
 	})
 
 	t.Run("parse error", func(t *testing.T) {
+		t.Parallel()
 		env := setupFocusedTestEnv(t, parser.AgentClaude, parser.AgentGemini)
 		env.writeClaudeSession(t, "test-proj", "pd-ok.jsonl",
 			parseDiffClaudeContent("ok prompt", "ok reply"))
@@ -726,6 +814,7 @@ func TestParseDiffBuckets(t *testing.T) {
 // TestParseDiffLimitNewestFirst verifies Limit samples files newest
 // mtime first and reports the unexamined sessions as skipped.
 func TestParseDiffLimitNewestFirst(t *testing.T) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentClaude)
 
 	base := time.Now()
@@ -776,6 +865,7 @@ func TestParseDiffLimitNewestFirst(t *testing.T) {
 // requested agents and that agents without an on-disk source to
 // re-parse are rejected.
 func TestParseDiffAgentScope(t *testing.T) {
+	t.Parallel()
 	env := setupFocusedTestEnv(t, parser.AgentClaude, parser.AgentCodex)
 
 	env.writeClaudeSession(t, "test-proj", "pd-claude.jsonl",
@@ -789,9 +879,9 @@ func TestParseDiffAgentScope(t *testing.T) {
 		TotalSessions: 2, Synced: 2,
 	})
 
-	engine := newParseDiffEngine(env)
+	engine := newParseDiffEngine(t.Context(), env)
 	report, err := engine.ParseDiff(
-		context.Background(), sync.ParseDiffOptions{
+		t.Context(), sync.ParseDiffOptions{
 			Agents: []parser.AgentType{parser.AgentCodex},
 		},
 	)
@@ -814,7 +904,7 @@ func TestParseDiffAgentScope(t *testing.T) {
 
 	// Import-only agents are outside parse-diff support.
 	_, err = engine.ParseDiff(
-		context.Background(), sync.ParseDiffOptions{
+		t.Context(), sync.ParseDiffOptions{
 			Agents: []parser.AgentType{parser.AgentClaudeAI},
 		},
 	)
@@ -824,6 +914,7 @@ func TestParseDiffAgentScope(t *testing.T) {
 }
 
 func TestParseDiffCoversProviderAuthoritativePiFamily(t *testing.T) {
+	t.Parallel()
 	env := setupFocusedTestEnv(t, parser.AgentPi, parser.AgentOMP)
 	env.writeSession(
 		t,
@@ -858,6 +949,7 @@ func TestParseDiffCoversProviderAuthoritativePiFamily(t *testing.T) {
 // surface here as the session being skipped/"not discovered" with
 // Examined 0 rather than compared.
 func TestParseDiffCoversKiroSQLite(t *testing.T) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentKiro)
 	ks := createKiroSQLiteDB(t, env.kiroDir)
 	ks.addSession(
@@ -891,6 +983,7 @@ func TestParseDiffCoversKiroSQLite(t *testing.T) {
 // discovery would leave the legacy session "not discovered" and let
 // --fail-on-change pass without vetting it.
 func TestParseDiffCoversMixedOpenCodeRoot(t *testing.T) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentOpenCode)
 
 	// File-backed storage session: this makes ResolveOpenCodeSource
@@ -954,6 +1047,7 @@ func TestParseDiffCoversMixedOpenCodeRoot(t *testing.T) {
 // root that still carries DB-only sessions in kilo.db must have BOTH
 // sources re-parsed.
 func TestParseDiffCoversMixedKiloRoot(t *testing.T) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentKilo)
 
 	// File-backed storage session: this makes ResolveKiloSource pick storage
@@ -1015,6 +1109,7 @@ func TestParseDiffCoversMixedKiloRoot(t *testing.T) {
 // Examined:1/Identical:1 means the stored conversation was matched and
 // vetted, not bucketed as skipped/"not discovered".
 func TestParseDiffCoversShelley(t *testing.T) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentShelley)
 	dbPath := createShelleyDB(t, env.shelleyDir)
 	seedShelleyConvo(t, dbPath, "cMAIN1", "main", "/home/u/dev/app",
@@ -1042,6 +1137,7 @@ func TestParseDiffCoversShelley(t *testing.T) {
 // stripVirtualSourceSuffix mapping shelley.db#id back to shelley.db so
 // the parse error keyed by the real DB path matches the stored rows.
 func TestParseDiffShelleyDBErrorAttributed(t *testing.T) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentShelley)
 	dbPath := createShelleyDB(t, env.shelleyDir)
 	seedShelleyConvo(t, dbPath, "cMAIN1", "main", "/home/u/dev/app",
@@ -1057,7 +1153,7 @@ func TestParseDiffShelleyDBErrorAttributed(t *testing.T) {
 	// errors, forcing the whole-file job error path.
 	conn, err := sql.Open("sqlite3", dbPath)
 	require.NoError(t, err)
-	_, err = conn.Exec(`DROP TABLE messages`)
+	_, err = conn.ExecContext(t.Context(), `DROP TABLE messages`)
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 
@@ -1079,7 +1175,7 @@ func TestParseDiffShelleyDBErrorAttributed(t *testing.T) {
 // being silently dropped (unstored) or misclassified as presence
 // drift (stored), so --fail-on-change stays trustworthy.
 func TestParseDiffKiroSQLitePerSessionError(t *testing.T) {
-
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentKiro)
 	ks := createKiroSQLiteDB(t, env.kiroDir)
 	standard := readKiroSQLiteFixture(t, "standard_payload.json")
@@ -1136,7 +1232,7 @@ func TestParseDiffKiroSQLitePerSessionError(t *testing.T) {
 // being silently dropped, so --fail-on-change stays trustworthy even
 // for a session that was never stored.
 func TestParseDiffKiloSQLitePerSessionError(t *testing.T) {
-
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentKilo)
 	ks := createKiloDB(t, env.kiloDir)
 	ks.addProject(t, "proj-1", "/home/user/code/kilo-app")
@@ -1190,6 +1286,7 @@ func TestParseDiffKiloSQLitePerSessionError(t *testing.T) {
 // not touched stays a real DiffChanged so a genuine regression is never
 // masked.
 func TestParseDiffRacedSourceSkew(t *testing.T) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentClaude)
 
 	racedPath := env.writeClaudeSession(t, "test-proj", "pd-raced.jsonl",
@@ -1256,6 +1353,7 @@ func TestParseDiffRacedSourceSkew(t *testing.T) {
 // must NOT trip --fail-on-change, so a concurrent daemon write can never
 // turn a vet run red on its own.
 func TestParseDiffRacedAloneDoesNotFail(t *testing.T) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentClaude)
 
 	racedPath := env.writeClaudeSession(t, "test-proj", "pd-solo.jsonl",
@@ -1287,6 +1385,7 @@ func TestParseDiffRacedAloneDoesNotFail(t *testing.T) {
 // leaves it identical, not raced (the raced reclass only applies when
 // there is a real change to mask).
 func TestParseDiffRacedDoesNotMaskCleanRun(t *testing.T) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentClaude)
 
 	path := env.writeClaudeSession(t, "test-proj", "pd-clean.jsonl",
@@ -1326,6 +1425,7 @@ func appendClaudeLineAndSyncIncremental(
 	t *testing.T, env *testEnv, path, line string,
 ) {
 	t.Helper()
+
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
 	require.NoError(t, err, "open for append")
 	_, err = f.WriteString(line)
@@ -1342,6 +1442,7 @@ func appendClaudeLineAndSyncIncremental(
 // still classifies as a genuine change, so the marker never masks drift
 // on a session that was not actually written incrementally.
 func TestParseDiffIncrementalAppendSkewNotCountedAsChange(t *testing.T) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentClaude)
 
 	skewPath := env.writeClaudeSession(t, "test-proj", "pd-skew.jsonl",
@@ -1357,7 +1458,7 @@ func TestParseDiffIncrementalAppendSkewNotCountedAsChange(t *testing.T) {
 
 	// Assert the marker was set by real production code, not simulated.
 	afterAppend, err := env.db.GetSessionFull(
-		context.Background(), "pd-skew",
+		t.Context(), "pd-skew",
 	)
 	require.NoError(t, err, "GetSessionFull after append")
 	require.NotNil(t, afterAppend, "session after append")
@@ -1413,6 +1514,7 @@ func TestParseDiffIncrementalAppendSkewNotCountedAsChange(t *testing.T) {
 // contract: a run whose only drift is on an incrementally written session
 // classifies incremental_skew and must NOT trip --fail-on-change.
 func TestParseDiffIncrementalAppendSkewAloneDoesNotFail(t *testing.T) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentClaude)
 
 	path := env.writeClaudeSession(t, "test-proj", "pd-solo-skew.jsonl",
@@ -1447,6 +1549,7 @@ func TestParseDiffIncrementalAppendSkewAloneDoesNotFail(t *testing.T) {
 // --fail-on-change. The marker is session-level; a regression is
 // field-level, so the marker alone must not suppress it.
 func TestParseDiffIncrementalMarkerDoesNotMaskNonArtifactDrift(t *testing.T) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentClaude)
 
 	path := env.writeClaudeSession(t, "test-proj", "pd-nomask.jsonl",
@@ -1457,7 +1560,7 @@ func TestParseDiffIncrementalMarkerDoesNotMaskNonArtifactDrift(t *testing.T) {
 	appendClaudeLineAndSyncIncremental(t, env, path,
 		claudeAppendedAssistantLine("appended reply", "2024-01-01T10:00:10Z"))
 
-	marked, err := env.db.GetSessionFull(context.Background(), "pd-nomask")
+	marked, err := env.db.GetSessionFull(t.Context(), "pd-nomask")
 	require.NoError(t, err, "GetSessionFull after append")
 	require.NotNil(t, marked, "session after append")
 	require.True(t, marked.LastWriteIncremental,
@@ -1488,6 +1591,7 @@ func TestParseDiffIncrementalMarkerDoesNotMaskNonArtifactDrift(t *testing.T) {
 // but after a full resync rewrites it through normalization (clearing the
 // marker) the same seeded drift classifies as a genuine DiffChanged again.
 func TestParseDiffFullResyncClearsIncrementalSkew(t *testing.T) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentClaude)
 
 	path := env.writeClaudeSession(t, "test-proj", "pd-heal.jsonl",
@@ -1513,9 +1617,9 @@ func TestParseDiffFullResyncClearsIncrementalSkew(t *testing.T) {
 	// marker. Re-seed the same drift afterward (the resync overwrote it),
 	// then confirm the session is now a genuine DiffChanged: the skew
 	// suppression self-heals once the comparison basis is rebuilt.
-	stats := env.engine.ResyncAll(context.Background(), nil)
+	stats := env.engine.ResyncAll(t.Context(), nil)
 	require.False(t, stats.Aborted, "resync aborted")
-	healed, err := env.db.GetSessionFull(context.Background(), "pd-heal")
+	healed, err := env.db.GetSessionFull(t.Context(), "pd-heal")
 	require.NoError(t, err, "GetSessionFull after resync")
 	require.NotNil(t, healed, "session after resync")
 	require.False(t, healed.LastWriteIncremental,
@@ -1538,6 +1642,7 @@ func TestParseDiffFullResyncClearsIncrementalSkew(t *testing.T) {
 // (Kiro) always writes through the full path, so its rows never carry the
 // incremental marker and seeded drift stays a genuine DiffChanged.
 func TestParseDiffIncrementalSkewNeverSetForDBBackedProviders(t *testing.T) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentKiro)
 	ks := createKiroSQLiteDB(t, env.kiroDir)
 	payload := readKiroSQLiteFixture(t, "standard_payload.json")
@@ -1550,7 +1655,7 @@ func TestParseDiffIncrementalSkewNeverSetForDBBackedProviders(t *testing.T) {
 	})
 
 	stored, err := env.db.GetSessionFull(
-		context.Background(), "kiro:kiro-db",
+		t.Context(), "kiro:kiro-db",
 	)
 	require.NoError(t, err, "GetSessionFull kiro")
 	require.NotNil(t, stored, "kiro session")
@@ -1579,6 +1684,7 @@ func TestParseDiffIncrementalSkewNeverSetForDBBackedProviders(t *testing.T) {
 // written incrementally (skew), raced wins because the advanced mtime is
 // the stronger, directly provable diagnosis.
 func TestParseDiffRacedWinsOverIncrementalSkew(t *testing.T) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentClaude)
 
 	path := env.writeClaudeSession(t, "test-proj", "pd-both.jsonl",
@@ -1624,6 +1730,7 @@ func TestParseDiffRacedWinsOverIncrementalSkew(t *testing.T) {
 // real parser regressions on DB-backed agents are never hidden from
 // --fail-on-change.
 func TestParseDiffDBBackedSourceNotMaskedAsRaced(t *testing.T) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentKiro)
 	ks := createKiroSQLiteDB(t, env.kiroDir)
 	const (
@@ -1707,6 +1814,7 @@ func TestParseDiffDBBackedSourceNotMaskedAsRaced(t *testing.T) {
 // so --fail-on-change cannot pass because some unrelated title/index write
 // advanced the global index.
 func TestParseDiffCodexIndexSkewDoesNotMaskTranscriptDrift(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping integration test")
 	}
@@ -1779,6 +1887,7 @@ func TestParseDiffCodexIndexSkewDoesNotMaskTranscriptDrift(t *testing.T) {
 // be newer than both transcript mtimes; it must not prevent a later transcript
 // write from being classified DiffRaced.
 func TestParseDiffCodexTranscriptSkewUsesTranscriptStoredMtime(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping integration test")
 	}
@@ -1818,7 +1927,7 @@ func TestParseDiffCodexTranscriptSkewUsesTranscriptStoredMtime(t *testing.T) {
 		TotalSessions: 1, Synced: 1,
 	})
 
-	stored, err := env.db.GetSessionFull(context.Background(), "codex:"+uuid)
+	stored, err := env.db.GetSessionFull(t.Context(), "codex:"+uuid)
 	require.NoError(t, err, "GetSessionFull")
 	require.NotNil(t, stored, "stored Codex session")
 	require.NotNil(t, stored.FileMtime, "stored file_mtime")
@@ -1856,6 +1965,7 @@ func TestParseDiffCodexTranscriptSkewUsesTranscriptStoredMtime(t *testing.T) {
 // unchanged transcript must remain DiffChanged rather than being hidden as a
 // stale-fingerprint race.
 func TestParseDiffCodexIncrementalAppendDoesNotLookRaced(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping integration test")
 	}
@@ -1907,6 +2017,7 @@ func TestParseDiffCodexIncrementalAppendDoesNotLookRaced(t *testing.T) {
 }
 
 func TestParseDiffCodexLegacyStaleIncrementalHashDoesNotLookRaced(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping integration test")
 	}
@@ -1927,7 +2038,7 @@ func TestParseDiffCodexLegacyStaleIncrementalHashDoesNotLookRaced(t *testing.T) 
 		TotalSessions: 1, Synced: 1,
 	})
 	beforeAppend, err := env.db.GetSessionFull(
-		context.Background(), "codex:"+uuid,
+		t.Context(), "codex:"+uuid,
 	)
 	require.NoError(t, err, "GetSessionFull before append")
 	require.NotNil(t, beforeAppend, "session before append")
@@ -1971,6 +2082,7 @@ func TestParseDiffCodexLegacyStaleIncrementalHashDoesNotLookRaced(t *testing.T) 
 }
 
 func TestParseDiffCodexFullParsePartialTailDoesNotLookRaced(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping integration test")
 	}
@@ -1993,7 +2105,7 @@ func TestParseDiffCodexFullParsePartialTailDoesNotLookRaced(t *testing.T) {
 	assertSessionMessageCount(t, env.db, "codex:"+uuid, 1)
 
 	stored, err := env.db.GetSessionFull(
-		context.Background(), "codex:"+uuid,
+		t.Context(), "codex:"+uuid,
 	)
 	require.NoError(t, err, "GetSessionFull after full parse")
 	require.NotNil(t, stored, "stored session after full parse")
@@ -2023,6 +2135,7 @@ func TestParseDiffCodexFullParsePartialTailDoesNotLookRaced(t *testing.T) {
 }
 
 func TestParseDiffCodexIncrementalPartialTailDoesNotLookRaced(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping integration test")
 	}
@@ -2084,7 +2197,7 @@ func writeHermesFanoutStateDB(t *testing.T, root string) {
 	conn, err := sql.Open("sqlite3", filepath.Join(root, "state.db"))
 	require.NoError(t, err, "open hermes state.db")
 	defer conn.Close()
-	_, err = conn.Exec(`
+	_, err = conn.ExecContext(t.Context(), `
 		CREATE TABLE sessions (
 			id TEXT PRIMARY KEY, source TEXT NOT NULL, user_id TEXT,
 			model TEXT, model_config TEXT, system_prompt TEXT,
@@ -2125,6 +2238,7 @@ func writeHermesFanoutStateDB(t *testing.T, root string) {
 // every sibling. Both sessions must therefore stay DiffChanged (fail closed),
 // not DiffRaced, even though the shared source mtime advanced past the snapshot.
 func TestParseDiffHermesSharedStateDBNotMaskedAsRaced(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping integration test")
 	}
@@ -2140,15 +2254,15 @@ func TestParseDiffHermesSharedStateDBNotMaskedAsRaced(t *testing.T) {
 		},
 		Machine: "local",
 	}
-	engine := sync.NewEngine(database, cfg)
-	stats := engine.SyncAll(context.Background(), nil)
+	engine := sync.NewEngine(t.Context(), database, cfg)
+	stats := engine.SyncAll(t.Context(), nil)
 	require.Equal(t, 2, stats.Synced, "expected both Hermes sessions synced")
 
 	// Seed real parser drift in the archive for BOTH sessions so a re-parse
 	// of the unchanged state.db reports a first_message change.
 	for _, id := range []string{"hermes:alpha", "hermes:beta"} {
-		require.NoError(t, database.Update(func(tx *sql.Tx) error {
-			_, err := tx.Exec(
+		require.NoError(t, database.Update(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(t.Context(),
 				"UPDATE sessions SET first_message = ? WHERE id = ?",
 				"drifted first message", id,
 			)
@@ -2163,8 +2277,8 @@ func TestParseDiffHermesSharedStateDBNotMaskedAsRaced(t *testing.T) {
 		filepath.Join(root, "state.db"), future, future,
 	), "advance state.db mtime")
 
-	report, err := sync.NewDiffEngine(database, cfg).ParseDiff(
-		context.Background(),
+	report, err := sync.NewDiffEngine(t.Context(), database, cfg).ParseDiff(
+		t.Context(),
 		sync.ParseDiffOptions{Agents: []parser.AgentType{parser.AgentHermes}},
 	)
 	require.NoError(t, err, "ParseDiff")
@@ -2188,16 +2302,17 @@ func TestParseDiffHermesSharedStateDBNotMaskedAsRaced(t *testing.T) {
 // driven into rewriting the archive. The refusal is a no-op (zero stats,
 // nil error) and persists nothing.
 func TestParseDiffEngineRefusesWrites(t *testing.T) {
+	t.Parallel()
 	env := setupSingleAgentTestEnv(t, parser.AgentClaude)
 
 	path := env.writeClaudeSession(t, "test-proj", "pd-guard.jsonl",
 		parseDiffClaudeContent(
-			"guard prompt with AKIA7QHWN2DKR4FYPLJM",
+			"guard prompt with private configuration text",
 			"guard reply",
 		))
 
-	diffEngine := newParseDiffEngine(env)
-	ctx := context.Background()
+	diffEngine := newParseDiffEngine(t.Context(), env)
+	ctx := t.Context()
 
 	assert.Equal(t, sync.SyncStats{}, diffEngine.SyncAll(ctx, nil),
 		"SyncAll on a report-only engine must be a no-op")
@@ -2211,7 +2326,7 @@ func TestParseDiffEngineRefusesWrites(t *testing.T) {
 		"SyncRootsSince on a report-only engine must be a no-op")
 	stats, err := diffEngine.SyncThenRun(
 		ctx, false, nil, func(forceFull bool) error {
-			return env.db.UpsertSession(db.Session{
+			return env.db.UpsertSession(ctx, db.Session{
 				ID: "sync-then-run-wrote",
 			})
 		},
@@ -2221,7 +2336,7 @@ func TestParseDiffEngineRefusesWrites(t *testing.T) {
 	assert.Equal(t, sync.SyncStats{}, stats,
 		"SyncThenRun on a report-only engine must be a no-op")
 	require.Error(t, diffEngine.RunExclusive(func() error {
-		return env.db.UpsertSession(db.Session{
+		return env.db.UpsertSession(ctx, db.Session{
 			ID: "run-exclusive-wrote",
 		})
 	}), "RunExclusive on a report-only engine must error")
@@ -2285,7 +2400,9 @@ func TestParseDiffEngineRefusesWrites(t *testing.T) {
 }
 
 func TestParseDiffClaudeMissingRowsRequireLegacyForkEvidence(t *testing.T) {
+	t.Parallel()
 	t.Run("current-version fork is presence drift", func(t *testing.T) {
+		t.Parallel()
 		env := setupSingleAgentTestEnv(t, parser.AgentClaude)
 		path := env.writeClaudeSession(t, "test-proj", "pd-real.jsonl",
 			parseDiffClaudeContent("real prompt", "real reply"))
@@ -2296,14 +2413,13 @@ func TestParseDiffClaudeMissingRowsRequireLegacyForkEvidence(t *testing.T) {
 		// A current-version fork row under the same transcript has already
 		// been accepted by this parser version. Its unexplained absence must
 		// stay visible as parser drift.
-		require.NoError(t, env.db.UpsertSession(db.Session{
+		require.NoError(t, env.db.UpsertSession(t.Context(), db.Session{
 			ID: "pd-phantom", Project: "test-proj", Machine: "local",
 			Agent: "claude", RelationshipType: "fork", FilePath: &path,
 		}), "insert phantom session")
-		require.NoError(t,
-			env.db.SetSessionDataVersion(
-				"pd-phantom", db.CurrentDataVersion(),
-			), "stamp current data version")
+		require.NoError(t, env.db.SetSessionDataVersion(t.Context(),
+			"pd-phantom", db.CurrentDataVersion(),
+		), "stamp current data version")
 
 		report := runParseDiff(t, env, sync.ParseDiffOptions{})
 		assert.Equal(t, sync.ParseDiffTotals{
@@ -2322,6 +2438,7 @@ func TestParseDiffClaudeMissingRowsRequireLegacyForkEvidence(t *testing.T) {
 	})
 
 	t.Run("stale non-fork is pending resync", func(t *testing.T) {
+		t.Parallel()
 		env := setupSingleAgentTestEnv(t, parser.AgentClaude)
 		path := env.writeClaudeSession(t, "test-proj", "pd-real.jsonl",
 			parseDiffClaudeContent("real prompt", "real reply"))
@@ -2331,7 +2448,7 @@ func TestParseDiffClaudeMissingRowsRequireLegacyForkEvidence(t *testing.T) {
 
 		// Data version 0: an incomplete non-fork write preserved by the
 		// archive. Staleness alone is not enough deletion evidence.
-		require.NoError(t, env.db.UpsertSession(db.Session{
+		require.NoError(t, env.db.UpsertSession(t.Context(), db.Session{
 			ID: "pd-zombie", Project: "test-proj", Machine: "local",
 			Agent: "claude", RelationshipType: "root", FilePath: &path,
 		}), "insert zombie session")
@@ -2353,6 +2470,7 @@ func TestParseDiffClaudeMissingRowsRequireLegacyForkEvidence(t *testing.T) {
 	})
 
 	t.Run("stale fork is marked source-missing", func(t *testing.T) {
+		t.Parallel()
 		env := setupSingleAgentTestEnv(t, parser.AgentClaude)
 		path := env.writeClaudeSession(t, "test-proj", "pd-real.jsonl",
 			parseDiffClaudeContent("real prompt", "real reply"))
@@ -2361,7 +2479,7 @@ func TestParseDiffClaudeMissingRowsRequireLegacyForkEvidence(t *testing.T) {
 		})
 
 		parentID := "pd-real"
-		require.NoError(t, env.db.UpsertSession(db.Session{
+		require.NoError(t, env.db.UpsertSession(t.Context(), db.Session{
 			ID: "pd-legacy-fork", Project: "test-proj", Machine: "local",
 			Agent: "claude", ParentSessionID: &parentID,
 			RelationshipType: "fork", FilePath: &path,
@@ -2383,6 +2501,7 @@ func TestParseDiffClaudeMissingRowsRequireLegacyForkEvidence(t *testing.T) {
 	})
 
 	t.Run("stale fork outside CWD filter is policy-preserved", func(t *testing.T) {
+		t.Parallel()
 		env := setupSingleAgentTestEnv(t, parser.AgentClaude)
 		content := testjsonl.NewSessionBuilder().
 			AddClaudeUser(
@@ -2398,13 +2517,13 @@ func TestParseDiffClaudeMissingRowsRequireLegacyForkEvidence(t *testing.T) {
 		})
 
 		parentID := "pd-real"
-		require.NoError(t, env.db.UpsertSession(db.Session{
+		require.NoError(t, env.db.UpsertSession(t.Context(), db.Session{
 			ID: "pd-filtered-fork", Project: "test-proj", Machine: "local",
 			Agent: "claude", Cwd: "/workspace/personal/project",
 			ParentSessionID: &parentID, RelationshipType: "fork", FilePath: &path,
 		}), "insert filtered legacy fork")
 
-		diffEngine := sync.NewDiffEngine(env.db, sync.EngineConfig{
+		diffEngine := sync.NewDiffEngine(t.Context(), env.db, sync.EngineConfig{
 			AgentDirs:          parseDiffAgentDirs(env),
 			Machine:            "local",
 			IncludeCwdPrefixes: []string{"/workspace/work"},

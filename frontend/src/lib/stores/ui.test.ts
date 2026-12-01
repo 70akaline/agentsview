@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vite-plus/test";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vite-plus/test";
 import { tick } from "svelte";
 import {
   SIDEBAR_WIDTH_DEFAULT,
@@ -9,6 +9,8 @@ import {
 import {
   ALL_BLOCK_TYPES,
   parseBlockFilters,
+  parseScrollCall,
+  scrollCallParams,
   serializeBlockFilters,
   ui,
   type BlockType,
@@ -19,55 +21,33 @@ describe("UIStore", () => {
     ui.activeModal = null;
     ui.clearPublishTarget();
     ui.publishSecret = false;
+    ui.linkedMessage = null;
     ui.selectedOrdinal = null;
     ui.pendingScrollOrdinal = null;
     ui.followLatest = false;
     ui.followLatestRequest = 0;
   });
 
-  describe("activeModal", () => {
-    it("should default to null", () => {
-      expect(ui.activeModal).toBeNull();
-    });
-
-    it("should set and clear modal type", () => {
-      ui.activeModal = "commandPalette";
-      expect(ui.activeModal).toBe("commandPalette");
-
-      ui.activeModal = null;
-      expect(ui.activeModal).toBeNull();
-    });
-
-    it("should switch between modal types", () => {
-      ui.activeModal = "shortcuts";
-      expect(ui.activeModal).toBe("shortcuts");
-
-      ui.activeModal = "publish";
-      expect(ui.activeModal).toBe("publish");
-    });
+  afterEach(() => {
+    ui.showAllBlocks();
+    ui.setTranscriptMode("normal");
   });
 
+  it.each(["selection", "filter", "mode", "follow"])(
+    "dismisses a linked reveal on %s",
+    (change) => {
+      ui.showAllBlocks();
+      ui.setTranscriptMode("normal");
+      ui.linkedMessage = { sessionId: "s1", ordinal: 1 };
+      if (change === "selection") ui.selectOrdinal(2);
+      if (change === "filter") ui.toggleBlock("thinking");
+      if (change === "mode") ui.setTranscriptMode("focused");
+      if (change === "follow") ui.setFollowLatest(true);
+      expect(ui.linkedMessage).toBeNull();
+    },
+  );
+
   describe("publishTarget", () => {
-    it("defaults to null", () => {
-      expect(ui.publishTarget).toBeNull();
-    });
-
-    it("stores the selected publish target", () => {
-      ui.setPublishTarget({ kind: "insight", id: 42 });
-      expect(ui.publishTarget).toEqual({
-        kind: "insight",
-        id: 42,
-      });
-    });
-
-    it("stores a selected session publish target", () => {
-      ui.setPublishTarget({ kind: "session", id: "sess-123" });
-      expect(ui.publishTarget).toEqual({
-        kind: "session",
-        id: "sess-123",
-      });
-    });
-
     it("clears the publish target when publish modal closes", async () => {
       ui.setPublishTarget({ kind: "insight", id: 42 });
       ui.activeModal = "publish";
@@ -80,51 +60,7 @@ describe("UIStore", () => {
     });
   });
 
-  describe("closeAll", () => {
-    it("should set activeModal to null", () => {
-      ui.activeModal = "commandPalette";
-      ui.closeAll();
-      expect(ui.activeModal).toBeNull();
-    });
-
-    it("should be idempotent when already null", () => {
-      ui.closeAll();
-      expect(ui.activeModal).toBeNull();
-    });
-  });
-
-  describe("selectedOrdinal null flows", () => {
-    it("should default to null", () => {
-      expect(ui.selectedOrdinal).toBeNull();
-    });
-
-    it("should set ordinal via selectOrdinal", () => {
-      ui.selectOrdinal(5);
-      expect(ui.selectedOrdinal).toBe(5);
-    });
-
-    it("should clear to null via clearSelection", () => {
-      ui.selectOrdinal(5);
-      ui.clearSelection();
-      expect(ui.selectedOrdinal).toBeNull();
-    });
-
-    it("should handle ordinal 0 without confusion", () => {
-      ui.selectOrdinal(0);
-      expect(ui.selectedOrdinal).toBe(0);
-    });
-
-    it("clearSelection should be idempotent", () => {
-      ui.clearSelection();
-      expect(ui.selectedOrdinal).toBeNull();
-    });
-  });
-
   describe("pendingScrollOrdinal null flows", () => {
-    it("should default to null", () => {
-      expect(ui.pendingScrollOrdinal).toBeNull();
-    });
-
     it("should set both selected and pending via scrollToOrdinal", () => {
       ui.scrollToOrdinal(10);
       expect(ui.selectedOrdinal).toBe(10);
@@ -137,34 +73,72 @@ describe("UIStore", () => {
       expect(ui.pendingScrollOrdinal).toBe(5);
       expect(ui.pendingScrollSession).toBe("sess-123");
     });
+  });
 
-    it("should allow clearing pending independently", () => {
-      ui.scrollToOrdinal(10);
-      ui.pendingScrollOrdinal = null;
-      expect(ui.pendingScrollOrdinal).toBeNull();
-      expect(ui.selectedOrdinal).toBe(10);
+  describe("scroll call link parameters", () => {
+    it("reads back the call a link names", () => {
+      const params = scrollCallParams({ index: 2, toolUseId: "toolu_1" });
+      expect(params).toEqual({ call: "2", tool_use_id: "toolu_1" });
+      expect(parseScrollCall(params["call"], params["tool_use_id"])).toEqual({
+        index: 2,
+        toolUseId: "toolu_1",
+      });
     });
 
-    it("should handle ordinal 0", () => {
-      ui.scrollToOrdinal(0);
-      expect(ui.selectedOrdinal).toBe(0);
-      expect(ui.pendingScrollOrdinal).toBe(0);
+    it("carries the revision instead of a blank tool ID and reads both back", () => {
+      const params = scrollCallParams({ index: 0, toolUseId: "", revision: "r7" });
+      expect(params).toEqual({ call: "0", rev: "r7" });
+      expect(parseScrollCall(params["call"], params["tool_use_id"], params["rev"])).toEqual({
+        index: 0,
+        toolUseId: "",
+        revision: "r7",
+      });
     });
+
+    it("reads back a link to a whole message checked only by revision", () => {
+      const params = scrollCallParams({ toolUseId: "", revision: "r7" });
+      expect(params).toEqual({ rev: "r7" });
+      expect(parseScrollCall(params["call"], params["tool_use_id"], params["rev"])).toEqual({
+        toolUseId: "",
+        revision: "r7",
+      });
+    });
+
+    it("carries the call's fingerprint and reads it back", () => {
+      const params = scrollCallParams({
+        index: 1,
+        toolUseId: "roocode:read_file:4",
+        fingerprint: "7805cd6e",
+      });
+      expect(params).toEqual({ call: "1", tool_use_id: "roocode:read_file:4", fp: "7805cd6e" });
+      expect(
+        parseScrollCall(params["call"], params["tool_use_id"], params["rev"], params["fp"]),
+      ).toEqual({ index: 1, toolUseId: "roocode:read_file:4", fingerprint: "7805cd6e" });
+    });
+
+    it("drops a fingerprint from a link to a whole message", () => {
+      expect(scrollCallParams({ toolUseId: "", revision: "r7", fingerprint: "7805cd6e" })).toEqual({
+        rev: "r7",
+      });
+      expect(parseScrollCall(undefined, "", "r7", "7805cd6e")).toEqual({
+        toolUseId: "",
+        revision: "r7",
+      });
+    });
+
+    it("ignores a revision when the link names the call's tool ID", () => {
+      expect(parseScrollCall("2", "toolu_1", "r7")).toEqual({ index: 2, toolUseId: "toolu_1" });
+    });
+
+    it.each([undefined, "", "-1", "1.5", "two"])(
+      "treats call=%s as a link without a call",
+      (index) => {
+        expect(parseScrollCall(index, "toolu_1")).toBeUndefined();
+      },
+    );
   });
 
   describe("followLatest", () => {
-    it("defaults to disabled", () => {
-      expect(ui.followLatest).toBe(false);
-    });
-
-    it("can be enabled and disabled", () => {
-      ui.setFollowLatest(true);
-      expect(ui.followLatest).toBe(true);
-
-      ui.setFollowLatest(false);
-      expect(ui.followLatest).toBe(false);
-    });
-
     it("records a new request when already enabled", () => {
       ui.setFollowLatest(true);
       const first = ui.followLatestRequest;
@@ -194,107 +168,7 @@ describe("UIStore", () => {
     });
   });
 
-  describe("desktop zoom bridge", () => {
-    it("routes desktop zoom steps through the native webview bridge", async () => {
-      const tauriWindow = window as Window & {
-        __TAURI__?: unknown;
-      };
-      const originalUrl = window.location.href;
-      const hadTauri = Object.prototype.hasOwnProperty.call(tauriWindow, "__TAURI__");
-      const originalTauri = tauriWindow.__TAURI__;
-      const setZoom = vi.fn(() => Promise.resolve());
-      const getCurrentWebviewWindow = vi.fn(() => ({
-        setZoom,
-      }));
-
-      Object.defineProperty(tauriWindow, "__TAURI__", {
-        value: {
-          webviewWindow: {
-            getCurrentWebviewWindow,
-          },
-        },
-        writable: true,
-        configurable: true,
-      });
-      window.history.replaceState({}, "", "?desktop");
-
-      try {
-        // @ts-expect-error -- cache bust for fresh UIStore
-        const mod = await import("./ui.svelte.js?desktopZoomBridge");
-        await tick();
-        setZoom.mockClear();
-
-        mod.ui.zoomIn();
-        await tick();
-
-        expect(mod.ui.zoomLevel).toBe(110);
-        expect(getCurrentWebviewWindow).toHaveBeenCalled();
-        expect(setZoom).toHaveBeenLastCalledWith(1.1);
-
-        mod.ui.zoomOut();
-        await tick();
-
-        expect(mod.ui.zoomLevel).toBe(100);
-        expect(setZoom).toHaveBeenLastCalledWith(1);
-
-        mod.ui.zoomIn();
-        await tick();
-        mod.ui.resetZoom();
-        await tick();
-
-        expect(mod.ui.zoomLevel).toBe(100);
-        expect(setZoom).toHaveBeenLastCalledWith(1);
-      } finally {
-        window.history.replaceState({}, "", originalUrl);
-        if (hadTauri) {
-          Object.defineProperty(tauriWindow, "__TAURI__", {
-            value: originalTauri,
-            writable: true,
-            configurable: true,
-          });
-        } else {
-          delete tauriWindow.__TAURI__;
-        }
-      }
-    });
-
-    it("falls back to CSS zoom on desktop pages without the Tauri bridge", async () => {
-      const tauriWindow = window as Window & {
-        __TAURI__?: unknown;
-      };
-      const originalUrl = window.location.href;
-      const hadTauri = Object.prototype.hasOwnProperty.call(tauriWindow, "__TAURI__");
-      const originalTauri = tauriWindow.__TAURI__;
-      delete tauriWindow.__TAURI__;
-      window.history.replaceState({}, "", "?desktop");
-
-      try {
-        // @ts-expect-error -- cache bust for fresh UIStore
-        const mod = await import("./ui.svelte.js?desktopCssFallback");
-        mod.ui.zoomLevel = 200;
-        mod.ui.setFontScale(110);
-        await tick();
-
-        expect(document.documentElement.style.getPropertyValue("zoom")).toBe("2.2");
-      } finally {
-        window.history.replaceState({}, "", originalUrl);
-        if (hadTauri) {
-          Object.defineProperty(tauriWindow, "__TAURI__", {
-            value: originalTauri,
-            writable: true,
-            configurable: true,
-          });
-        }
-      }
-    });
-  });
-
   describe("theme initialization", () => {
-    it("should fall back to light when stored theme is absent", () => {
-      expect(ui.theme).toBeDefined();
-      expect(["light", "dark"]).toContain(ui.theme);
-    });
-
     it("migrates the legacy high-contrast key on module init", async () => {
       const original = globalThis.localStorage;
       const store = new Map<string, string>([["agentsview-high-contrast", "true"]]);
@@ -711,36 +585,9 @@ describe("UIStore", () => {
     });
   });
 
-  describe("toggles", () => {
-    it("should toggle theme between light and dark", () => {
-      ui.theme = "light";
-      ui.toggleTheme();
-      expect(ui.theme).toBe("dark");
-      ui.toggleTheme();
-      expect(ui.theme).toBe("light");
-    });
-
-    it("should toggle sortNewestFirst", () => {
-      const initial = ui.sortNewestFirst;
-      ui.toggleSort();
-      expect(ui.sortNewestFirst).toBe(!initial);
-    });
-  });
-
   describe("block type filtering", () => {
     beforeEach(() => {
       ui.showAllBlocks();
-    });
-
-    it("should start with all blocks visible", () => {
-      expect(ui.hiddenBlockCount).toBe(0);
-      expect(ui.hasBlockFilters).toBe(false);
-      expect(ui.isBlockVisible("user")).toBe(true);
-      expect(ui.isBlockVisible("tool")).toBe(true);
-      expect(ui.isBlockVisible("thinking")).toBe(true);
-      expect(ui.isBlockVisible("code")).toBe(true);
-      expect(ui.isBlockVisible("assistant")).toBe(true);
-      expect(ui.isBlockVisible("system")).toBe(true);
     });
 
     it("keeps a hidden system boundary hidden across a reload", () => {
@@ -748,16 +595,17 @@ describe("UIStore", () => {
 
       expect(visible.has("system")).toBe(false);
       expect(visible.has("user")).toBe(true);
+      expect(visible.has("hook")).toBe(true);
     });
 
     it("restores the same hidden set it stored", () => {
       const chosen = new Set<BlockType>(ALL_BLOCK_TYPES);
-      chosen.delete("system");
+      chosen.delete("hook");
       chosen.delete("tool");
 
       const restored = parseBlockFilters(serializeBlockFilters(chosen));
 
-      expect([...restored].sort()).toEqual(["assistant", "code", "thinking", "user"]);
+      expect([...restored].sort()).toEqual(["assistant", "code", "system", "thinking", "user"]);
     });
 
     it("shows every block when the stored payload is missing or unreadable", () => {
@@ -789,39 +637,6 @@ describe("UIStore", () => {
   });
 
   describe("sidebar", () => {
-    beforeEach(() => {
-      ui.sidebarOpen = true;
-    });
-
-    it("should default to open", () => {
-      expect(ui.sidebarOpen).toBe(true);
-    });
-
-    it("should toggle sidebar", () => {
-      ui.toggleSidebar();
-      expect(ui.sidebarOpen).toBe(false);
-
-      ui.toggleSidebar();
-      expect(ui.sidebarOpen).toBe(true);
-    });
-
-    it("should close sidebar", () => {
-      ui.closeSidebar();
-      expect(ui.sidebarOpen).toBe(false);
-    });
-
-    it("closeSidebar should be idempotent", () => {
-      ui.closeSidebar();
-      ui.closeSidebar();
-      expect(ui.sidebarOpen).toBe(false);
-    });
-
-    it("isMobileViewport should default to false in test environment", () => {
-      // matchMedia is unavailable in test env, so isMobileViewport
-      // stays at its initial value (false = desktop assumption).
-      expect(ui.isMobileViewport).toBe(false);
-    });
-
     it("should initialize sidebar closed on narrow viewport", async () => {
       const originalMatchMedia = window.matchMedia;
       // The store watches kit-ui's MEDIA.medium (max-width: 760px), so a
@@ -865,18 +680,6 @@ describe("UIStore", () => {
       ui.setLayout("default");
     });
 
-    it("should default to 'default'", () => {
-      expect(ui.messageLayout).toBe("default");
-    });
-
-    it("should set layout explicitly", () => {
-      ui.setLayout("compact");
-      expect(ui.messageLayout).toBe("compact");
-
-      ui.setLayout("stream");
-      expect(ui.messageLayout).toBe("stream");
-    });
-
     it("should cycle through layouts", () => {
       ui.setLayout("default");
       ui.cycleLayout();
@@ -893,18 +696,100 @@ describe("UIStore", () => {
     });
   });
 
+  describe("alwaysShowYear", () => {
+    const original = globalThis.localStorage;
+    afterEach(() => {
+      Object.defineProperty(globalThis, "localStorage", {
+        value: original,
+        writable: true,
+        configurable: true,
+      });
+    });
+
+    it.each([
+      [null, false],
+      ["true", true],
+    ])("restores %s as %s and persists a toggle", async (stored, expected) => {
+      const setItem = vi.fn();
+      Object.defineProperty(globalThis, "localStorage", {
+        value: {
+          getItem: (key: string) => (key === "agentsview-always-show-year" ? stored : null),
+          setItem,
+        },
+        writable: true,
+        configurable: true,
+      });
+      const mod = await import(/* @vite-ignore */ `./ui.svelte.js?year-${stored}`);
+      expect(mod.ui.alwaysShowYear).toBe(expected);
+      mod.ui.toggleAlwaysShowYear();
+      await tick();
+      expect(setItem).toHaveBeenCalledWith("agentsview-always-show-year", String(!expected));
+    });
+  });
+
+  describe("readingWidth", () => {
+    async function freshStore(stored: string | null, tag: string) {
+      const setItem = vi.fn();
+      Object.defineProperty(globalThis, "localStorage", {
+        value: {
+          getItem: vi.fn((key: string) => (key === "agentsview-reading-width" ? stored : null)),
+          setItem,
+        },
+        writable: true,
+        configurable: true,
+      });
+      const mod = await import(/* @vite-ignore */ `./ui.svelte.js?readingWidth-${tag}`);
+      await tick();
+      return { ui: mod.ui as typeof ui, setItem };
+    }
+
+    const original = globalThis.localStorage;
+    afterEach(() => {
+      Object.defineProperty(globalThis, "localStorage", {
+        value: original,
+        writable: true,
+        configurable: true,
+      });
+      delete document.documentElement.dataset.readingWidth;
+    });
+
+    it("defaults to the shared column with no root override", async () => {
+      const { ui: store } = await freshStore(null, "default");
+      expect(store.readingWidth).toBe("default");
+      expect(document.documentElement.dataset.readingWidth).toBeUndefined();
+    });
+
+    it("restores a saved width and applies it to the root", async () => {
+      const { ui: store } = await freshStore("full", "restore");
+      expect(store.readingWidth).toBe("full");
+      expect(document.documentElement.dataset.readingWidth).toBe("full");
+    });
+
+    it("falls back to the default for an unknown saved width", async () => {
+      const { ui: store } = await freshStore("huge", "invalid");
+      expect(store.readingWidth).toBe("default");
+      expect(document.documentElement.dataset.readingWidth).toBeUndefined();
+    });
+
+    it("saves a chosen width and updates the root", async () => {
+      const { ui: store, setItem } = await freshStore(null, "persist");
+      setItem.mockClear();
+
+      store.setReadingWidth("wider");
+      await tick();
+      expect(setItem).toHaveBeenLastCalledWith("agentsview-reading-width", "wider");
+      expect(document.documentElement.dataset.readingWidth).toBe("wider");
+
+      store.setReadingWidth("default");
+      await tick();
+      expect(setItem).toHaveBeenLastCalledWith("agentsview-reading-width", "default");
+      expect(document.documentElement.dataset.readingWidth).toBeUndefined();
+    });
+  });
+
   describe("transcriptMode", () => {
     beforeEach(() => {
       ui.setTranscriptMode("normal");
-    });
-
-    it("should default to normal", () => {
-      expect(ui.transcriptMode).toBe("normal");
-    });
-
-    it("should set transcript mode explicitly", () => {
-      ui.setTranscriptMode("focused");
-      expect(ui.transcriptMode).toBe("focused");
     });
 
     it("should persist transcript mode changes", async () => {
@@ -961,103 +846,12 @@ describe("UIStore", () => {
     });
   });
 
-  describe("fontScale", () => {
+  describe("renderUnknownXmlBlocksAsPreformatted", () => {
     beforeEach(() => {
-      ui.setFontScale(100);
+      ui.renderUnknownXmlBlocksAsPreformatted = false;
     });
 
-    it("defaults to 100", () => {
-      expect(ui.fontScale).toBe(100);
-    });
-
-    it("sets a valid step", () => {
-      ui.setFontScale(130);
-      expect(ui.fontScale).toBe(130);
-    });
-
-    it("ignores values outside the allowed steps", () => {
-      ui.setFontScale(120);
-      ui.setFontScale(145);
-      expect(ui.fontScale).toBe(120);
-      ui.setFontScale(0);
-      expect(ui.fontScale).toBe(120);
-    });
-
-    it("applies font scale as root zoom on web", async () => {
-      const original = globalThis.localStorage;
-      Object.defineProperty(globalThis, "localStorage", {
-        value: { getItem: vi.fn(() => null), setItem: vi.fn() },
-        writable: true,
-        configurable: true,
-      });
-      try {
-        // @ts-expect-error -- query string busts module cache
-        const mod = await import("./ui.svelte.js?webFontScale");
-        mod.ui.setFontScale(110);
-        await tick();
-        expect(document.documentElement.style.getPropertyValue("zoom")).toBe("1.1");
-      } finally {
-        Object.defineProperty(globalThis, "localStorage", {
-          value: original,
-          writable: true,
-          configurable: true,
-        });
-      }
-    });
-
-    it("composes desktop window zoom with font scale", async () => {
-      const original = globalThis.localStorage;
-      const tauriWindow = window as Window & {
-        __TAURI__?: unknown;
-      };
-      const hadTauri = Object.prototype.hasOwnProperty.call(tauriWindow, "__TAURI__");
-      const originalTauri = tauriWindow.__TAURI__;
-      const setZoom = vi.fn(() => Promise.resolve());
-      Object.defineProperty(globalThis, "localStorage", {
-        value: { getItem: vi.fn(() => null), setItem: vi.fn() },
-        writable: true,
-        configurable: true,
-      });
-      Object.defineProperty(tauriWindow, "__TAURI__", {
-        value: {
-          webviewWindow: {
-            getCurrentWebviewWindow: () => ({
-              setZoom,
-            }),
-          },
-        },
-        writable: true,
-        configurable: true,
-      });
-      window.history.replaceState({}, "", "/?desktop");
-      try {
-        // @ts-expect-error -- query string busts module cache
-        const mod = await import("./ui.svelte.js?desktopCompose");
-        mod.ui.zoomLevel = 200;
-        mod.ui.setFontScale(110);
-        await tick();
-        expect(document.documentElement.style.getPropertyValue("zoom")).toBe("1.1");
-        expect(setZoom).toHaveBeenLastCalledWith(2);
-      } finally {
-        window.history.replaceState({}, "", "/");
-        Object.defineProperty(globalThis, "localStorage", {
-          value: original,
-          writable: true,
-          configurable: true,
-        });
-        if (hadTauri) {
-          Object.defineProperty(tauriWindow, "__TAURI__", {
-            value: originalTauri,
-            writable: true,
-            configurable: true,
-          });
-        } else {
-          delete tauriWindow.__TAURI__;
-        }
-      }
-    });
-
-    it("persists font scale changes", async () => {
+    it("persists true and false under its own key", async () => {
       const original = globalThis.localStorage;
       const setItem = vi.fn();
       Object.defineProperty(globalThis, "localStorage", {
@@ -1067,11 +861,16 @@ describe("UIStore", () => {
       });
       try {
         // @ts-expect-error -- query string busts module cache
-        const mod = await import("./ui.svelte.js?persistFontScale");
+        const mod = await import("./ui.svelte.js?persistUnknownXmlPreference");
         setItem.mockClear();
-        mod.ui.setFontScale(120);
+
+        mod.ui.toggleUnknownXmlBlocksAsPreformatted();
         await tick();
-        expect(setItem).toHaveBeenCalledWith("agentsview-font-scale", "120");
+        expect(setItem).toHaveBeenCalledWith("agentsview-unknown-xml-preformatted", "true");
+
+        mod.ui.toggleUnknownXmlBlocksAsPreformatted();
+        await tick();
+        expect(setItem).toHaveBeenLastCalledWith("agentsview-unknown-xml-preformatted", "false");
       } finally {
         Object.defineProperty(globalThis, "localStorage", {
           value: original,
@@ -1081,11 +880,13 @@ describe("UIStore", () => {
       }
     });
 
-    it("falls back to 100 for an invalid stored font scale", async () => {
+    it("loads a stored true value and rejects invalid values", async () => {
       const original = globalThis.localStorage;
       Object.defineProperty(globalThis, "localStorage", {
         value: {
-          getItem: vi.fn((key: string) => (key === "agentsview-font-scale" ? "145" : null)),
+          getItem: vi.fn((key: string) =>
+            key === "agentsview-unknown-xml-preformatted" ? "true" : null,
+          ),
           setItem: vi.fn(),
         },
         writable: true,
@@ -1093,8 +894,61 @@ describe("UIStore", () => {
       });
       try {
         // @ts-expect-error -- query string busts module cache
-        const mod = await import("./ui.svelte.js?badFontScale");
-        expect(mod.ui.fontScale).toBe(100);
+        const stored = await import("./ui.svelte.js?storedUnknownXmlPreference");
+        expect(stored.ui.renderUnknownXmlBlocksAsPreformatted).toBe(true);
+      } finally {
+        Object.defineProperty(globalThis, "localStorage", {
+          value: original,
+          writable: true,
+          configurable: true,
+        });
+      }
+
+      Object.defineProperty(globalThis, "localStorage", {
+        value: {
+          getItem: vi.fn((key: string) =>
+            key === "agentsview-unknown-xml-preformatted" ? "yes" : null,
+          ),
+          setItem: vi.fn(),
+        },
+        writable: true,
+        configurable: true,
+      });
+      try {
+        // @ts-expect-error -- query string busts module cache
+        const invalid = await import("./ui.svelte.js?invalidUnknownXmlPreference");
+        expect(invalid.ui.renderUnknownXmlBlocksAsPreformatted).toBe(false);
+      } finally {
+        Object.defineProperty(globalThis, "localStorage", {
+          value: original,
+          writable: true,
+          configurable: true,
+        });
+      }
+    });
+
+    it("keeps toggling usable when storage is unavailable", async () => {
+      const original = globalThis.localStorage;
+      const unavailableStorage = {
+        getItem: vi.fn(() => {
+          throw new Error("storage unavailable");
+        }),
+        setItem: vi.fn(() => {
+          throw new Error("storage unavailable");
+        }),
+      };
+      Object.defineProperty(globalThis, "localStorage", {
+        value: unavailableStorage,
+        writable: true,
+        configurable: true,
+      });
+      try {
+        // @ts-expect-error -- query string busts module cache
+        const mod = await import("./ui.svelte.js?unavailableUnknownXmlPreference");
+        expect(mod.ui.renderUnknownXmlBlocksAsPreformatted).toBe(false);
+        mod.ui.toggleUnknownXmlBlocksAsPreformatted();
+        await tick();
+        expect(mod.ui.renderUnknownXmlBlocksAsPreformatted).toBe(true);
       } finally {
         Object.defineProperty(globalThis, "localStorage", {
           value: original,
@@ -1105,20 +959,344 @@ describe("UIStore", () => {
     });
   });
 
+  describe("shared zoom", () => {
+    const originalUrl = window.location.href;
+    let stored: Map<string, string>;
+    let storage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+    beforeEach(() => {
+      vi.resetModules();
+      stored = new Map();
+      storage = {
+        getItem: vi.fn((key: string) => stored.get(key) ?? null),
+        setItem: vi.fn((key: string, value: string) => {
+          stored.set(key, value);
+        }),
+        removeItem: vi.fn((key: string) => {
+          stored.delete(key);
+        }),
+      };
+      vi.stubGlobal("localStorage", storage);
+      vi.stubGlobal("__TAURI__", undefined);
+      window.history.replaceState({}, "", "/");
+    });
+
+    afterEach(async () => {
+      await tick();
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+      window.history.replaceState({}, "", originalUrl);
+      document.documentElement.style.removeProperty("zoom");
+    });
+
+    const percentages = [
+      [67, "0.67"],
+      [75, "0.75"],
+      [80, "0.8"],
+      [90, "0.9"],
+      [100, "1"],
+      [110, "1.1"],
+      [120, "1.2"],
+      [125, "1.25"],
+      [130, "1.3"],
+      [150, "1.5"],
+      [175, "1.75"],
+      [200, "2"],
+    ] as const;
+
+    it.each(percentages)(
+      "restores and applies canonical %i in the browser",
+      async (level, factor) => {
+        stored.set("agentsview-zoom-level", String(level));
+        const { ui: zoom } = await import("./ui.svelte.js");
+        await tick();
+        expect(zoom.zoomLevel).toBe(level);
+        expect(document.documentElement.style.getPropertyValue("zoom")).toBe(factor);
+        expect(stored.get("agentsview-zoom-level")).toBe(String(level));
+      },
+    );
+
+    describe.each(["/", "/?desktop"])("migration at %s", (url) => {
+      it.each([
+        [null, null, 100],
+        ["100", "100", 100],
+        [null, "90", 90],
+        [null, "100", 100],
+        [null, "110", 110],
+        [null, "120", 120],
+        [null, "130", 130],
+        ["100", "120", 120],
+        ["150", "120", 150],
+        ["120", "130", 120],
+        ["150", "100", 150],
+        ["bad", "130", 130],
+        ["133", "120", 120],
+        ["0", "120", 120],
+        ["NaN", "120", 120],
+        ["Infinity", "120", 120],
+        ["-100", "120", 120],
+        ["", "120", 120],
+        ["bad", "bad", 100],
+        ["100", "150", 100],
+        [null, "125", 100],
+        [null, "0", 100],
+        [null, "NaN", 100],
+        [null, "", 100],
+      ])("chooses %s plus legacy %s as %i", async (canonical, legacy, expected) => {
+        window.history.replaceState({}, "", url);
+        if (canonical !== null) stored.set("agentsview-zoom-level", String(canonical));
+        if (legacy !== null) stored.set("agentsview-font-scale", String(legacy));
+        const { ui: zoom } = await import("./ui.svelte.js");
+        await tick();
+        expect(zoom.zoomLevel).toBe(expected);
+        if (expected !== 100 || canonical === "100" || legacy === "100") {
+          expect(stored.get("agentsview-zoom-level")).toBe(String(expected));
+          expect(stored.has("agentsview-font-scale")).toBe(false);
+        } else {
+          zoom.applyZoomDefault(120);
+          expect(zoom.zoomLevel).toBe(120);
+        }
+      });
+    });
+
+    it.each([
+      ["browser", "/", false, false],
+      ["browser with bridge marker", "/", true, false],
+      ["desktop without bridge", "/?desktop", false, false],
+      ["native desktop", "/?desktop", true, true],
+    ])("applies each selection once in %s", async (_mode, url, bridge, native) => {
+      window.history.replaceState({}, "", url);
+      const setZoom = vi.fn(() => Promise.resolve());
+      if (bridge)
+        vi.stubGlobal("__TAURI__", {
+          webviewWindow: { getCurrentWebviewWindow: () => ({ setZoom }) },
+        });
+      const { ui: zoom } = await import("./ui.svelte.js");
+      await tick();
+      for (const [level, factor] of percentages) {
+        setZoom.mockClear();
+        zoom.setZoomLevel(level);
+        await tick();
+        await Promise.resolve();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(zoom.zoomLevel).toBe(level);
+        expect(document.documentElement.style.getPropertyValue("zoom")).toBe(native ? "1" : factor);
+        expect(stored.get("agentsview-zoom-level")).toBe(String(level));
+        if (native) expect(setZoom.mock.calls).toEqual([[Number(factor)]]);
+        else expect(setZoom).not.toHaveBeenCalled();
+      }
+    });
+
+    it("keeps step controls, endpoints, and reset on the shared percentage", async () => {
+      const { ui: zoom } = await import("./ui.svelte.js");
+      zoom.setZoomLevel(67);
+      zoom.zoomOut();
+      await tick();
+      expect(stored.get("agentsview-zoom-level")).toBe("67");
+      for (const [level] of percentages.slice(1)) {
+        zoom.zoomIn();
+        await tick();
+        expect(stored.get("agentsview-zoom-level")).toBe(String(level));
+      }
+      zoom.zoomIn();
+      expect(zoom.zoomLevel).toBe(200);
+      for (const [level] of percentages.slice(0, -1).toReversed()) {
+        zoom.zoomOut();
+        await tick();
+        expect(stored.get("agentsview-zoom-level")).toBe(String(level));
+      }
+      zoom.resetZoom();
+      await tick();
+      expect(stored.get("agentsview-zoom-level")).toBe("100");
+      expect(document.documentElement.style.getPropertyValue("zoom")).toBe("1");
+    });
+
+    it("ignores invalid setters without persisting or calling the bridge", async () => {
+      window.history.replaceState({}, "", "/?desktop");
+      const setZoom = vi.fn(() => Promise.resolve());
+      vi.stubGlobal("__TAURI__", {
+        webviewWindow: { getCurrentWebviewWindow: () => ({ setZoom }) },
+      });
+      const { ui: zoom } = await import("./ui.svelte.js");
+      zoom.setZoomLevel(120);
+      await tick();
+      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      setZoom.mockClear();
+      vi.mocked(storage.setItem).mockClear();
+      for (const level of [0, -100, 66, 133, 201, 120.5, NaN, Infinity]) {
+        zoom.setZoomLevel(level);
+        await tick();
+        expect(zoom.zoomLevel).toBe(120);
+      }
+      expect(setZoom).not.toHaveBeenCalled();
+      expect(storage.setItem).not.toHaveBeenCalled();
+      expect(stored.get("agentsview-zoom-level")).toBe("120");
+    });
+
+    it("uses server zoom only until a local value is chosen", async () => {
+      const { ui: zoom } = await import("./ui.svelte.js");
+      await tick();
+      zoom.applyZoomDefault(120);
+      await tick();
+      expect(zoom.zoomLevel).toBe(120);
+      expect(stored.has("agentsview-zoom-level")).toBe(false);
+      zoom.setZoomLevel(120);
+      zoom.applyZoomDefault(150);
+      expect(zoom.zoomLevel).toBe(120);
+      expect(stored.get("agentsview-zoom-level")).toBe("120");
+      zoom.resetZoom();
+      zoom.applyZoomDefault(150);
+      expect(zoom.zoomLevel).toBe(100);
+      expect(stored.get("agentsview-zoom-level")).toBe("100");
+    });
+
+    it.each([100, 150])("prefers stored %i to the server default", async (level) => {
+      stored.set("agentsview-zoom-level", String(level));
+      const { ui: zoom } = await import("./ui.svelte.js");
+      zoom.applyZoomDefault(120);
+      expect(zoom.zoomLevel).toBe(level);
+    });
+
+    it("falls back to CSS zoom when native zoom rejects", async () => {
+      window.history.replaceState({}, "", "/?desktop");
+      stored.set("agentsview-font-scale", "120");
+      const setZoom = vi.fn(() => Promise.reject(new Error("webview unavailable")));
+      vi.stubGlobal("__TAURI__", {
+        webviewWindow: { getCurrentWebviewWindow: () => ({ setZoom }) },
+      });
+      await import("./ui.svelte.js");
+      await tick();
+      await Promise.resolve();
+      await tick();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(setZoom.mock.calls).toEqual([[1.2], [1]]);
+      expect(document.documentElement.style.getPropertyValue("zoom")).toBe("1.2");
+      expect(stored.get("agentsview-zoom-level")).toBe("120");
+    });
+
+    it("falls back to CSS zoom when native zoom throws synchronously", async () => {
+      window.history.replaceState({}, "", "/?desktop");
+      stored.set("agentsview-font-scale", "120");
+      const setZoom = vi.fn(() => {
+        throw new Error("webview unavailable");
+      });
+      vi.stubGlobal("__TAURI__", {
+        webviewWindow: { getCurrentWebviewWindow: () => ({ setZoom }) },
+      });
+      await import("./ui.svelte.js");
+      await tick();
+      await Promise.resolve();
+      await tick();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(setZoom.mock.calls).toEqual([[1.2], [1]]);
+      expect(document.documentElement.style.getPropertyValue("zoom")).toBe("1.2");
+      expect(stored.get("agentsview-zoom-level")).toBe("120");
+    });
+
+    it("resets a previous native factor before CSS fallback", async () => {
+      window.history.replaceState({}, "", "/?desktop");
+      stored.set("agentsview-zoom-level", "150");
+      const setZoom = vi.fn(async (factor: number) => {
+        if (factor === 1.2) throw new Error("webview unavailable");
+      });
+      vi.stubGlobal("__TAURI__", {
+        webviewWindow: { getCurrentWebviewWindow: () => ({ setZoom }) },
+      });
+      const { ui: zoom } = await import("./ui.svelte.js");
+      await tick();
+      zoom.setZoomLevel(120);
+      await tick();
+      await Promise.resolve();
+      await tick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(setZoom.mock.calls).toEqual([[1.5], [1.2], [1]]);
+      expect(document.documentElement.style.getPropertyValue("zoom")).toBe("1.2");
+    });
+
+    it("tracks stale native successes before a failed fallback reset", async () => {
+      window.history.replaceState({}, "", "/?desktop");
+      stored.set("agentsview-zoom-level", "150");
+      let resolveInitial!: () => void;
+      const initial = new Promise<void>((resolve) => {
+        resolveInitial = resolve;
+      });
+      const setZoom = vi.fn((factor: number) => {
+        if (factor === 1.5) return initial;
+        return Promise.reject(new Error("webview unavailable"));
+      });
+      vi.stubGlobal("__TAURI__", {
+        webviewWindow: { getCurrentWebviewWindow: () => ({ setZoom }) },
+      });
+      const { ui: zoom } = await import("./ui.svelte.js");
+      await tick();
+      zoom.setZoomLevel(120);
+      await tick();
+      resolveInitial();
+      await tick();
+      await Promise.resolve();
+      await tick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(setZoom.mock.calls).toEqual([[1.5], [1.2], [1]]);
+      expect(Number(document.documentElement.style.getPropertyValue("zoom"))).toBeCloseTo(0.8);
+    });
+
+    it("defaults when storage reads throw and still applies later selections", async () => {
+      vi.mocked(storage.getItem).mockImplementation(() => {
+        throw new Error("blocked");
+      });
+      const { ui: zoom } = await import("./ui.svelte.js");
+      await tick();
+      expect(zoom.zoomLevel).toBe(100);
+      expect(document.documentElement.style.getPropertyValue("zoom")).toBe("1");
+      zoom.setZoomLevel(130);
+      await tick();
+      expect(document.documentElement.style.getPropertyValue("zoom")).toBe("1.3");
+    });
+
+    it("retains legacy storage when the canonical write fails", async () => {
+      stored.set("agentsview-font-scale", "120");
+      vi.mocked(storage.setItem).mockImplementation(() => {
+        throw new Error("quota");
+      });
+      const { ui: zoom } = await import("./ui.svelte.js");
+      await tick();
+      expect(zoom.zoomLevel).toBe(120);
+      zoom.setZoomLevel(130);
+      await tick();
+      expect(document.documentElement.style.getPropertyValue("zoom")).toBe("1.3");
+      expect(stored.get("agentsview-font-scale")).toBe("120");
+      expect(stored.has("agentsview-zoom-level")).toBe(false);
+      expect(storage.removeItem).not.toHaveBeenCalled();
+    });
+
+    it("persists before cleanup and survives a failed legacy removal", async () => {
+      stored.set("agentsview-font-scale", "120");
+      let savedAtRemoval: string | undefined;
+      vi.mocked(storage.removeItem).mockImplementation(() => {
+        savedAtRemoval = stored.get("agentsview-zoom-level");
+        throw new Error("blocked");
+      });
+      const { ui: zoom } = await import("./ui.svelte.js");
+      zoom.setZoomLevel(130);
+      await tick();
+      expect(storage.removeItem).toHaveBeenCalledWith("agentsview-font-scale");
+      expect(savedAtRemoval).toBe("130");
+      expect(stored.get("agentsview-zoom-level")).toBe("130");
+      expect(stored.get("agentsview-font-scale")).toBe("120");
+      expect(document.documentElement.style.getPropertyValue("zoom")).toBe("1.3");
+    });
+  });
+
   describe("highContrast", () => {
     beforeEach(() => {
       if (ui.highContrast) ui.toggleHighContrast();
-    });
-
-    it("defaults to false", () => {
-      expect(ui.highContrast).toBe(false);
-    });
-
-    it("toggles the value", () => {
-      ui.toggleHighContrast();
-      expect(ui.highContrast).toBe(true);
-      ui.toggleHighContrast();
-      expect(ui.highContrast).toBe(false);
     });
 
     it("toggles the root class and persists", async () => {

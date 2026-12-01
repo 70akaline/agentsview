@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM node:24-bookworm AS frontend-build
+FROM --platform=$BUILDPLATFORM node:24.22.1-bookworm AS frontend-build
 
 WORKDIR /src/frontend
 
@@ -11,18 +11,14 @@ COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 
 COPY frontend/ ./
+COPY internal/importer/browser_requests/ /src/internal/importer/browser_requests/
 RUN npm run build
 
-FROM golang:1.27.0-bookworm AS build
+FROM golang:1.27.4-bookworm AS build
 
-COPY docker/debian-*.list /etc/apt/mirrors/
-RUN sed -i \
-      -e 's#URIs: http://deb.debian.org/debian$#URIs: mirror+file:/etc/apt/mirrors/debian-mirrors.list#' \
-      -e 's#URIs: http://deb.debian.org/debian-security$#URIs: mirror+file:/etc/apt/mirrors/debian-security-mirrors.list#' \
-      /etc/apt/sources.list.d/debian.sources \
-    && timeout 90s apt-get -o Acquire::http::Timeout=10 update \
-    && timeout 90s apt-get -o Acquire::http::Timeout=10 install -y --no-install-recommends build-essential ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+ENV GOPROXY="https://proxy.golang.org|direct"
+
+# The Go Bookworm image already includes the C/C++ toolchain and CA bundle.
 
 WORKDIR /src
 
@@ -60,24 +56,25 @@ RUN /out/agentsview --version
 
 FROM debian:bookworm-slim
 
-COPY docker/debian-*.list /etc/apt/mirrors/
-RUN sed -i \
-      -e 's#URIs: http://deb.debian.org/debian$#URIs: mirror+file:/etc/apt/mirrors/debian-mirrors.list#' \
-      -e 's#URIs: http://deb.debian.org/debian-security$#URIs: mirror+file:/etc/apt/mirrors/debian-security-mirrors.list#' \
-      /etc/apt/sources.list.d/debian.sources \
-    && timeout 90s apt-get -o Acquire::http::Timeout=10 update \
-    && timeout 90s apt-get -o Acquire::http::Timeout=10 install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /data /agents
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+RUN mkdir -p /data /agents
 
-ENV AGENTSVIEW_DATA_DIR=/data
+# Docbank, the content store under the data directory, finds its lock
+# directory through the passwd entry of the effective uid. Runtimes that pick
+# an arbitrary non-root uid (Kubernetes runAsUser, docker --user) have no such
+# entry, so point it at the data volume, which must already be writable.
+ENV AGENTSVIEW_DATA_DIR=/data \
+    DOCBANK_LOCK_DIR=/data/docbank-locks \
+    AGENTSVIEW_MODE=serve \
+    AGENTSVIEW_HOST=0.0.0.0 \
+    AGENTSVIEW_REQUIRE_AUTH=true \
+    AGENTSVIEW_NO_BROWSER=true
 
 COPY --from=build /out/agentsview /usr/local/bin/agentsview
-COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-RUN chmod +x /usr/local/bin/agentsview /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/agentsview
 
 EXPOSE 8080
 
-ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
-CMD ["--host", "0.0.0.0", "--no-browser"]
+ENTRYPOINT ["/usr/local/bin/agentsview"]
+CMD []

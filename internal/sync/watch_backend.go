@@ -1,6 +1,10 @@
 package sync
 
-import "slices"
+import (
+	"path/filepath"
+	"slices"
+	"strings"
+)
 
 // WatchScope identifies one configured provider root whose changes are covered
 // by a logical watcher root. A physical root may cover multiple configured
@@ -16,8 +20,53 @@ type WatchScope struct {
 type WatchRoot struct {
 	Path      string
 	Recursive bool
-	Exists    bool
-	Scopes    []WatchScope
+	// MaxDepth limits a recursive root to directories at most MaxDepth
+	// levels below Path; zero means no limit.
+	MaxDepth int
+	// ExtraDirectories lists directories relative to Path that stay watched
+	// below MaxDepth. Segments are separated by "/". "*" matches one
+	// directory name. Ignored when MaxDepth is zero.
+	ExtraDirectories []string
+	Exists           bool
+	Scopes           []WatchScope
+}
+
+// MergeExtraDirectories unions the extra-directory lists of two plans for the
+// same path. Order follows the first plan, then any pattern only the second
+// plan requested.
+func MergeExtraDirectories(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := append([]string(nil), a...)
+	for _, pattern := range b {
+		if pattern == "" || slices.Contains(out, pattern) {
+			continue
+		}
+		out = append(out, pattern)
+	}
+	return out
+}
+
+// MergeWatchDepth combines the depth limits of two plans for the same path.
+// Only recursive plans contribute: an unlimited recursive plan wins, otherwise
+// the deeper limit wins so neither plan loses coverage it asked for.
+func MergeWatchDepth(
+	recursiveA bool, depthA int, recursiveB bool, depthB int,
+) int {
+	switch {
+	case recursiveA && recursiveB:
+		if depthA == 0 || depthB == 0 {
+			return 0
+		}
+		return max(depthA, depthB)
+	case recursiveA:
+		return depthA
+	case recursiveB:
+		return depthB
+	default:
+		return 0
+	}
 }
 
 // RegisterRoots passes the complete desired root plan to the watcher before
@@ -172,7 +221,14 @@ type watchRootPlanObserver interface {
 // work.
 type createdSubtreePathFilter interface {
 	shouldEnumerateCreatedSubtree(root, path string) bool
-	includeCreatedSubtreePath(root, path string) bool
+	includeCreatedSubtreePath(root, path string, isDir bool) bool
+}
+
+// nativeEventLossBackend reports that a native stream lost events for one
+// root, so event-dependent freshness trust can be revoked before that root is
+// reconciled without the archive-wide reset of lost-events recovery.
+type nativeEventLossBackend interface {
+	bindNativeEventsLost(func())
 }
 
 // pollingOwnershipBackend reports independently keyed polling obligations so
@@ -182,4 +238,65 @@ type pollingOwnershipBackend interface {
 		func(PollingObligation) error,
 		func(string) error,
 	)
+}
+
+func normalizeExcludePatterns(patterns []string) []string {
+	if len(patterns) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(patterns))
+	for _, pattern := range patterns {
+		pattern = strings.TrimSpace(filepath.Clean(pattern))
+		if pattern == "" || pattern == "." {
+			continue
+		}
+		if !slices.Contains(out, pattern) {
+			out = append(out, pattern)
+		}
+	}
+	return out
+}
+
+func pathAtOrBelow(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	return rel == "." ||
+		(rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func shouldExcludeForRoot(excludes []string, path string, root string) bool {
+	if len(excludes) == 0 {
+		return false
+	}
+	clean := filepath.Clean(path)
+	root = filepath.Clean(root)
+	rel, err := filepath.Rel(root, clean)
+	if err != nil {
+		return false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	rel = filepath.Clean(rel)
+	if rel == "." {
+		return false
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+
+	for _, pattern := range excludes {
+		if strings.Contains(pattern, string(filepath.Separator)) {
+			if ok, _ := filepath.Match(pattern, rel); ok {
+				return true
+			}
+			continue
+		}
+		for _, part := range parts {
+			if ok, _ := filepath.Match(pattern, part); ok {
+				return true
+			}
+		}
+	}
+	return false
 }

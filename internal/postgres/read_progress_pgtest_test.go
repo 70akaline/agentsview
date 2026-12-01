@@ -3,7 +3,6 @@
 package postgres
 
 import (
-	"context"
 	"encoding/json/v2"
 	"path/filepath"
 	"testing"
@@ -15,18 +14,17 @@ import (
 )
 
 func TestPushSessionTranscriptRevisionRoundTrip(t *testing.T) {
-	pgURL := testPGURL(t)
-	const schema = "agentsview_read_progress_test"
-	pg, err := Open(pgURL, schema, true)
+	t.Parallel()
+	const schema = pgPushTestSchema
+	pgURL := testPGSchemaURL(t, schema)
+	pg, err := Open(t.Context(), pgURL, schema, true)
 	require.NoError(t, err)
 	defer pg.Close()
 
-	ctx := context.Background()
-	_, err = pg.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`)
-	require.NoError(t, err)
+	ctx := t.Context()
 	require.NoError(t, EnsureSchema(ctx, pg, schema))
 
-	localDB, err := db.Open(filepath.Join(t.TempDir(), "local.db"))
+	localDB, err := db.Open(t.Context(), filepath.Join(t.TempDir(), "local.db"))
 	require.NoError(t, err)
 	defer localDB.Close()
 	syncer := &Sync{
@@ -39,8 +37,8 @@ func TestPushSessionTranscriptRevisionRoundTrip(t *testing.T) {
 		Agent: "claude", MessageCount: 1, UserMessageCount: 1,
 		CreatedAt: "2026-07-12T12:00:00Z", LocalModifiedAt: &modified,
 	}
-	require.NoError(t, localDB.UpsertSession(sess))
-	require.NoError(t, localDB.InsertMessages([]db.Message{{
+	require.NoError(t, localDB.UpsertSession(t.Context(), sess))
+	require.NoError(t, localDB.InsertMessages(t.Context(), []db.Message{{
 		SessionID: sess.ID, Ordinal: 0, Role: "user",
 		Content: "hello", ContentLength: len("hello"),
 	}}))
@@ -55,14 +53,14 @@ func TestPushSessionTranscriptRevisionRoundTrip(t *testing.T) {
 		`UPDATE sessions SET transcript_revision = '0' WHERE id = $1`, sess.ID,
 	)
 	require.NoError(t, err)
-	require.NoError(t, localDB.SetSyncState(
+	require.NoError(t, localDB.SetSyncState(t.Context(),
 		transcriptRevisionBackfillStateKey, "",
 	))
 	result, err = syncer.Push(ctx, false, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, result.SessionsPushed)
 
-	store, err := NewStore(pgURL, schema, true)
+	store, err := NewStore(t.Context(), pgURL, schema, true)
 	require.NoError(t, err)
 	defer store.Close()
 	detail, err := store.GetSession(ctx, sess.ID)

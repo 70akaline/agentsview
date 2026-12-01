@@ -11,16 +11,21 @@ import (
 )
 
 func TestScanSecretsFromMessages(t *testing.T) {
+	t.Parallel()
 	sess := db.Session{ID: "s1"}
 	msgs := []db.Message{
-		{SessionID: "s1", Ordinal: 0, Role: "user",
-			Content: "my key AKIA7QHWN2DKR4FYPLJM here"},
-		{SessionID: "s1", Ordinal: 1, Role: "assistant", Content: "running",
+		{
+			SessionID: "s1", Ordinal: 0, Role: "user",
+			Content: "my key AKIA7QHWN2DKR4FYPLJM here",
+		},
+		{
+			SessionID: "s1", Ordinal: 1, Role: "assistant", Content: "running",
 			ToolCalls: []db.ToolCall{{
 				ToolName: "Bash", ToolUseID: "tu1",
 				InputJSON:     `{"command":"printenv"}`,
 				ResultContent: "AWS_SECRET=sk-ant-api03-Xa9Kd03Lm5Qp7Rt2Vw8Zb4",
-			}}},
+			}},
+		},
 	}
 	findings, leak := scanSecretsFromMessages(sess, msgs, secrets.Scan)
 	require.GreaterOrEqual(t, leak, 1, "expected >=1 definite finding, got leak=%d", leak)
@@ -38,6 +43,7 @@ func TestScanSecretsFromMessages(t *testing.T) {
 }
 
 func TestScanSecretsDedupEventsVsResult(t *testing.T) {
+	t.Parallel()
 	sess := db.Session{ID: "s1"}
 	// Tool call WITH result events: result_content must be skipped.
 	msgs := []db.Message{{
@@ -67,6 +73,7 @@ func TestScanSecretsDedupEventsVsResult(t *testing.T) {
 // the ToolResultEvent.EventIndex field, so SecretFindingSource can re-locate
 // the source after a round-trip.
 func TestScanSecretsResultEventIndexIsSlicePosition(t *testing.T) {
+	t.Parallel()
 	sess := db.Session{ID: "s1"}
 	// The secret is in the second event (slice position 1); its EventIndex
 	// field is a non-positional value to prove the scanner ignores it.
@@ -99,6 +106,7 @@ func TestScanSecretsResultEventIndexIsSlicePosition(t *testing.T) {
 // rules version, keeping the FP-prone, CPU-heavy candidate regexes out of the
 // sync hot path.
 func TestComputeSignalsAndSecretsDefiniteOnly(t *testing.T) {
+	t.Parallel()
 	sess := db.Session{ID: "s1"}
 	msgs := []db.Message{{
 		SessionID: "s1", Ordinal: 0, Role: "user",
@@ -120,16 +128,19 @@ func TestComputeSignalsAndSecretsDefiniteOnly(t *testing.T) {
 // adds candidate findings, and stamps the full version (so a second backfill is
 // a no-op).
 func TestInlineScanThenBackfillStoresCandidates(t *testing.T) {
+	t.Parallel()
 	fx := newEngineFixture(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	const id = "s1"
-	require.NoError(t, fx.db.UpsertSession(db.Session{
+	require.NoError(t, fx.db.UpsertSession(ctx, db.Session{
 		ID: id, Project: "proj", Machine: "m", Agent: "claude",
 		MessageCount: 1, UserMessageCount: 1,
 	}))
-	require.NoError(t, fx.db.ReplaceSessionMessages(id, []db.Message{
-		{SessionID: id, Ordinal: 0, Role: "user",
-			Content: "aws AKIA7QHWN2DKR4FYPLJM and SECRET=Xa9Kd03Lm5Qp7Rt2Vw8Zb4Nc6"},
+	require.NoError(t, fx.db.ReplaceSessionMessages(ctx, id, []db.Message{
+		{
+			SessionID: id, Ordinal: 0, Role: "user",
+			Content: "aws AKIA7QHWN2DKR4FYPLJM and SECRET=Xa9Kd03Lm5Qp7Rt2Vw8Zb4Nc6",
+		},
 	}))
 
 	// Inline sync path: definite-only findings, definite version.
@@ -157,41 +168,77 @@ func TestInlineScanThenBackfillStoresCandidates(t *testing.T) {
 // and candidate findings separately while preserving the existing
 // WithSecrets semantic (sessions with ≥1 definite finding).
 func TestScanSecretsBreakdown(t *testing.T) {
+	t.Parallel()
 	fx := newEngineFixture(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	const id = "s1"
-	if err := fx.db.UpsertSession(db.Session{
+	if err := fx.db.UpsertSession(ctx, db.Session{
 		ID: id, Project: "proj", Machine: "m", Agent: "claude",
 		MessageCount: 1, UserMessageCount: 1,
 	}); err != nil {
-		t.Fatalf("UpsertSession: %v", err)
+		require.FailNowf(t, "test failed", "UpsertSession: %v", err)
 	}
 	// One message containing both a definite AWS key and a candidate
 	// high-entropy assignment.
-	if err := fx.db.ReplaceSessionMessages(id, []db.Message{
-		{SessionID: id, Ordinal: 0, Role: "user",
-			Content: "aws AKIA7QHWN2DKR4FYPLJM and SECRET=Xa9Kd03Lm5Qp7Rt2Vw8Zb4Nc6"},
+	if err := fx.db.ReplaceSessionMessages(ctx, id, []db.Message{
+		{
+			SessionID: id, Ordinal: 0, Role: "user",
+			Content: "aws AKIA7QHWN2DKR4FYPLJM and SECRET=Xa9Kd03Lm5Qp7Rt2Vw8Zb4Nc6",
+		},
 	}); err != nil {
-		t.Fatalf("ReplaceSessionMessages: %v", err)
+		require.FailNowf(t, "test failed", "ReplaceSessionMessages: %v", err)
 	}
 	sum, err := fx.engine.ScanSecrets(ctx, SecretScanInput{Backfill: true}, nil)
 	if err != nil {
-		t.Fatalf("ScanSecrets: %v", err)
+		require.FailNowf(t, "test failed", "ScanSecrets: %v", err)
 	}
 	if sum.Scanned != 1 {
-		t.Fatalf("Scanned = %d, want 1", sum.Scanned)
+		require.FailNowf(t, "test failed", "Scanned = %d, want 1", sum.Scanned)
 	}
 	if sum.DefiniteFindings != 1 {
-		t.Errorf("DefiniteFindings = %d, want 1", sum.DefiniteFindings)
+		assert.Failf(t, "test failed", "DefiniteFindings = %d, want 1", sum.DefiniteFindings)
 	}
 	if sum.CandidateFindings != 1 {
-		t.Errorf("CandidateFindings = %d, want 1", sum.CandidateFindings)
+		assert.Failf(t, "test failed", "CandidateFindings = %d, want 1", sum.CandidateFindings)
 	}
 	if sum.TotalFindings != 2 {
-		t.Errorf("TotalFindings = %d, want 2", sum.TotalFindings)
+		assert.Failf(t, "test failed", "TotalFindings = %d, want 2", sum.TotalFindings)
 	}
 	if sum.WithSecrets != 1 {
-		t.Errorf("WithSecrets = %d, want 1 (session has ≥1 definite finding)", sum.WithSecrets)
+		assert.Failf(t, "test failed", "WithSecrets = %d, want 1 (session has ≥1 definite finding)", sum.WithSecrets)
+	}
+}
+
+// TestScanSecretsFromMessagesStampsRulesVersion pins that every finding the
+// inline scanner builds carries the current definite rules version. The
+// incremental persist path (applySignalDeltaTx) inserts f.RulesVersion
+// verbatim — unlike replaceSecretFindingsTx, which overrides it — so a
+// missing stamp here would persist empty-version findings invisible to
+// current-version listings.
+func TestScanSecretsFromMessagesStampsRulesVersion(t *testing.T) {
+	t.Parallel()
+	sess := db.Session{ID: "s1"}
+	msgs := []db.Message{
+		{
+			SessionID: "s1", Ordinal: 0, Role: "user",
+			Content: "AKIA7QHWN2DKR4FYPLJM",
+		},
+		{
+			SessionID: "s1", Ordinal: 1, Role: "assistant",
+			ToolCalls: []db.ToolCall{{
+				ToolName: "Bash", ToolUseID: "tu1",
+				InputJSON:     `{"command":"x"}`,
+				ResultContent: "AKIA7QHWN2DKR4FYPLJM",
+			}},
+		},
+	}
+	findings, _ := scanSecretsFromMessages(
+		sess, msgs, secrets.ScanDefinite,
+	)
+	require.NotEmpty(t, findings, "expected definite findings")
+	for _, f := range findings {
+		assert.Equal(t, secrets.DefiniteRulesVersion(), f.RulesVersion,
+			"finding %s/%s has no rules version", f.LocationKind, f.RuleName)
 	}
 }
 
@@ -206,18 +253,21 @@ func countConfidence(findings []db.SecretFinding, confidence string) int {
 }
 
 func TestEngineScanSecretsBackfillResumable(t *testing.T) {
+	t.Parallel()
 	fx := newEngineFixture(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	// Seed two sessions with secret-bearing content directly, bypassing the
 	// sync scan path, so secrets_rules_version stays "" (unscanned).
 	for _, id := range []string{"s1", "s2"} {
-		require.NoError(t, fx.db.UpsertSession(db.Session{
+		require.NoError(t, fx.db.UpsertSession(ctx, db.Session{
 			ID: id, Project: "proj", Machine: "m", Agent: "claude",
 			MessageCount: 1, UserMessageCount: 1,
 		}))
-		require.NoError(t, fx.db.ReplaceSessionMessages(id, []db.Message{
-			{SessionID: id, Ordinal: 0, Role: "user",
-				Content: "my key AKIA7QHWN2DKR4FYPLJM here"},
+		require.NoError(t, fx.db.ReplaceSessionMessages(ctx, id, []db.Message{
+			{
+				SessionID: id, Ordinal: 0, Role: "user",
+				Content: "my key AKIA7QHWN2DKR4FYPLJM here",
+			},
 		}))
 	}
 	ticks := 0
@@ -243,20 +293,23 @@ func TestEngineScanSecretsBackfillResumable(t *testing.T) {
 // scan run with a canceled context must return that error rather than report a
 // partial scan as success, and must persist nothing.
 func TestScanSecretsCanceledContextReturnsError(t *testing.T) {
+	t.Parallel()
 	fx := newEngineFixture(t)
-	require.NoError(t, fx.db.UpsertSession(db.Session{
+	require.NoError(t, fx.db.UpsertSession(t.Context(), db.Session{
 		ID: "s1", Project: "proj", Machine: "m", Agent: "claude",
 		MessageCount: 1, UserMessageCount: 1,
 	}))
-	require.NoError(t, fx.db.ReplaceSessionMessages("s1", []db.Message{
-		{SessionID: "s1", Ordinal: 0, Role: "user",
-			Content: "my key AKIA7QHWN2DKR4FYPLJM here"},
+	require.NoError(t, fx.db.ReplaceSessionMessages(t.Context(), "s1", []db.Message{
+		{
+			SessionID: "s1", Ordinal: 0, Role: "user",
+			Content: "my key AKIA7QHWN2DKR4FYPLJM here",
+		},
 	}))
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, err := fx.engine.ScanSecrets(ctx, SecretScanInput{Backfill: true}, nil)
 	require.ErrorIs(t, err, context.Canceled)
-	s, err := fx.db.GetSession(context.Background(), "s1")
+	s, err := fx.db.GetSession(t.Context(), "s1")
 	require.NoError(t, err)
 	require.NotNil(t, s)
 	assert.Zero(t, s.SecretLeakCount, "SecretLeakCount = %d, want 0 (canceled scan persisted nothing)", s.SecretLeakCount)

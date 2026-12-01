@@ -1,10 +1,13 @@
+import { SettingsUpdateRequestZoomLevel as ZoomLevel } from "../api/generated/models/settingsUpdateRequestZoomLevel.js";
 import {
   getHighContrast,
+  getThemeMode,
   initTheme,
   isDark,
   MEDIA,
   setHighContrast,
   setThemeMode,
+  type ThemeMode,
 } from "@kenn-io/kit-ui";
 import {
   SIDEBAR_WIDTH_DEFAULT,
@@ -17,6 +20,8 @@ import {
 
 type Theme = "light" | "dark";
 export type MessageLayout = "default" | "compact" | "stream" | "skim";
+/** How wide the transcript reading column is; see --reading-column in app.css. */
+export type ReadingWidth = "default" | "wider" | "full";
 export type TranscriptMode = "normal" | "focused";
 export type PublishTarget =
   | { kind: "session"; id: string }
@@ -25,15 +30,55 @@ export type PublishTarget =
 type ModalType =
   | "about"
   | "commandPalette"
+  | "goToSession"
   | "shortcuts"
   | "publish"
   | "resync"
   | "update"
   | "confirmDelete"
+  | "toolImage"
   | null;
 
+/** A tool call a jump expects at its target message; a rewrite can renumber messages, so the jump checks it. */
+export interface ScrollCall {
+  /** The call's position in its message; undefined when the jump targets the message itself. */
+  index?: number;
+  toolUseId: string;
+  /** Without a tool ID, the transcript revision the link was made from, since position alone can't tell calls apart. */
+  revision?: string;
+  /** The call's tool name and input fingerprint, since some agents derive tool IDs from the call's position. */
+  fingerprint?: string;
+}
+
+/** URL parameters that carry a ScrollCall in a message link. */
+export function scrollCallParams(call: ScrollCall): Record<string, string> {
+  const params: Record<string, string> = {};
+  if (call.index !== undefined) params["call"] = String(call.index);
+  if (call.toolUseId) params["tool_use_id"] = call.toolUseId;
+  else if (call.revision) params["rev"] = call.revision;
+  if (call.index !== undefined && call.fingerprint) params["fp"] = call.fingerprint;
+  return params;
+}
+
+/** Read a ScrollCall back from message-link parameters; undefined when the link names no call or revision. */
+export function parseScrollCall(
+  index?: string,
+  toolUseId?: string,
+  revision?: string,
+  fingerprint?: string,
+): ScrollCall | undefined {
+  const position = index !== undefined && /^\d+$/.test(index) ? Number(index) : undefined;
+  if (position === undefined) return revision ? { toolUseId: "", revision } : undefined;
+  let call: ScrollCall;
+  if (toolUseId) call = { index: position, toolUseId };
+  else if (revision) call = { index: position, toolUseId: "", revision };
+  else call = { index: position, toolUseId: "" };
+  if (fingerprint) call.fingerprint = fingerprint;
+  return call;
+}
+
 /** Block types that can be toggled visible/hidden. */
-export type BlockType = "user" | "assistant" | "thinking" | "tool" | "code" | "system";
+export type BlockType = "user" | "assistant" | "thinking" | "tool" | "code" | "system" | "hook";
 
 export const ALL_BLOCK_TYPES: BlockType[] = [
   "user",
@@ -42,10 +87,13 @@ export const ALL_BLOCK_TYPES: BlockType[] = [
   "tool",
   "code",
   "system",
+  "hook",
 ];
 
 const BLOCK_FILTER_KEY = "agentsview-block-filters";
 const TRANSCRIPT_MODE_KEY = "agentsview-transcript-mode";
+const ALWAYS_SHOW_YEAR_KEY = "agentsview-always-show-year";
+const UNKNOWN_XML_PREFORMATTED_KEY = "agentsview-unknown-xml-preformatted";
 const VITALS_KEY = "agentsview-session-vitals";
 const VITALS_CALLS_EXPANDED_KEY = "agentsview-session-vitals-calls-expanded";
 const SIGNAL_PANEL_KEY = "agentsview-signal-panel";
@@ -90,18 +138,25 @@ function readBlockFilters(): Set<BlockType> {
 }
 
 const LAYOUT_KEY = "agentsview-message-layout";
+const READING_WIDTH_KEY = "agentsview-reading-width";
 const ZOOM_KEY = "agentsview-zoom-level";
 const VALID_TRANSCRIPT_MODES: TranscriptMode[] = ["normal", "focused"];
 
 const IS_DESKTOP =
   typeof window !== "undefined" && new URLSearchParams(window.location.search).has("desktop");
 
-const ZOOM_STEPS = [67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+export const ZOOM_STEPS = Object.values(ZoomLevel);
+
+function isZoomLevel(level: number): level is ZoomLevel {
+  return ZOOM_STEPS.some((step) => step === level);
+}
 const ZOOM_DEFAULT = 100;
 const FONT_SCALE_KEY = "agentsview-font-scale";
 const HIGH_CONTRAST_KEY = "agentsview-high-contrast";
-export const FONT_SCALE_STEPS = [90, 100, 110, 120, 130];
-const FONT_SCALE_DEFAULT = 100;
+const LEGACY_FONT_SCALE_STEPS = [90, 100, 110, 120, 130];
+let zoomRequest = 0;
+let nativeZoomQueue = Promise.resolve();
+let confirmedNativeZoom = 1;
 
 type DesktopTauriWebviewWindow = {
   setZoom(scaleFactor: number): Promise<void>;
@@ -119,51 +174,39 @@ function currentDesktopWebviewWindow(): DesktopTauriWebviewWindow | undefined {
   return tauri?.webviewWindow?.getCurrentWebviewWindow?.();
 }
 
-function syncDesktopZoom(scaleFactor: number): boolean {
+function syncDesktopZoom(scaleFactor: number): Promise<void> | undefined {
   const webview = currentDesktopWebviewWindow();
-  if (!webview) return false;
-  void webview.setZoom(scaleFactor).catch(() => {
-    // ignore
-  });
-  return true;
+  if (!webview) return;
+  nativeZoomQueue = nativeZoomQueue
+    .catch(() => {})
+    .then(async () => {
+      await webview.setZoom(scaleFactor);
+      confirmedNativeZoom = scaleFactor;
+    });
+  return nativeZoomQueue;
 }
 
-function composedRootZoom(fontScale: number, zoomLevel: number): string {
-  let scale = fontScale / 100;
-  if (IS_DESKTOP && !currentDesktopWebviewWindow()) {
-    scale *= zoomLevel / 100;
-  }
-  return String(scale);
+function setCssZoom(factor: number): void {
+  document.documentElement.style.setProperty("zoom", String(factor));
+  document.documentElement.style.setProperty("--agentsview-zoom-compensation", String(1 / factor));
 }
 
-function readStoredZoom(): number {
-  if (!IS_DESKTOP) return ZOOM_DEFAULT;
+function readStoredZoom(): ZoomLevel | undefined {
   try {
-    const raw = localStorage?.getItem(ZOOM_KEY);
-    if (raw) {
-      const val = Number(raw);
-      if (ZOOM_STEPS.includes(val)) return val;
-    }
+    const zoom = Number(localStorage?.getItem(ZOOM_KEY));
+    if (isZoomLevel(zoom) && zoom !== ZOOM_DEFAULT) return zoom;
+    // Prefer a saved text size over the old store's automatic 100%.
+    const legacy = Number(localStorage?.getItem(FONT_SCALE_KEY));
+    if (isZoomLevel(legacy) && LEGACY_FONT_SCALE_STEPS.includes(legacy)) return legacy;
+    if (isZoomLevel(zoom)) return zoom;
   } catch {
     // ignore
   }
-  return ZOOM_DEFAULT;
-}
-
-function readStoredFontScale(): number {
-  try {
-    const raw = localStorage?.getItem(FONT_SCALE_KEY);
-    if (raw) {
-      const val = Number(raw);
-      if (FONT_SCALE_STEPS.includes(val)) return val;
-    }
-  } catch {
-    // ignore
-  }
-  return FONT_SCALE_DEFAULT;
+  return undefined;
 }
 
 const VALID_LAYOUTS: MessageLayout[] = ["default", "compact", "stream", "skim"];
+export const READING_WIDTHS: ReadingWidth[] = ["default", "wider", "full"];
 // Theme state lives in kit-ui's theme store (mode/high-contrast persistence,
 // root class management, and OS-preference tracking in "system" mode). Reuse
 // the app's historical "theme" storage key — its stored "light"/"dark" values
@@ -195,6 +238,18 @@ function readStoredLayout(): MessageLayout {
     const raw = localStorage?.getItem(LAYOUT_KEY);
     if (raw && VALID_LAYOUTS.includes(raw as MessageLayout)) {
       return raw as MessageLayout;
+    }
+  } catch {
+    // ignore
+  }
+  return "default";
+}
+
+function readStoredReadingWidth(): ReadingWidth {
+  try {
+    const raw = localStorage?.getItem(READING_WIDTH_KEY);
+    if (raw && READING_WIDTHS.includes(raw as ReadingWidth)) {
+      return raw as ReadingWidth;
     }
   } catch {
     // ignore
@@ -251,6 +306,15 @@ class UIStore {
     setThemeMode(value);
   }
 
+  /** The chosen appearance, including "system" (match the device). */
+  get themeMode(): ThemeMode {
+    return getThemeMode();
+  }
+
+  set themeMode(value: ThemeMode) {
+    setThemeMode(value);
+  }
+
   get highContrast(): boolean {
     return getHighContrast();
   }
@@ -261,6 +325,7 @@ class UIStore {
 
   sortNewestFirst: boolean = $state(false);
   messageLayout: MessageLayout = $state(readStoredLayout());
+  readingWidth: ReadingWidth = $state(readStoredReadingWidth());
   transcriptMode: TranscriptMode = $state(readStoredTranscriptMode());
   sidebarWidth: number = $state(readStoredSidebarWidth());
   vitalsWidth: number = $state(readStoredVitalsWidth());
@@ -269,11 +334,18 @@ class UIStore {
   publishSecret: boolean = $state(false);
   publishTarget: PublishTarget = $state(null);
   selectedOrdinal: number | null = $state(null);
+  linkedMessage: { sessionId: string; ordinal: number } | null = $state(null);
   pendingScrollOrdinal: number | null = $state(null);
   pendingScrollSession: string | null = $state(null);
+  /** The tool call a pending jump expects at its message; null when any message at the ordinal will do. */
+  pendingScrollCall: ScrollCall | null = $state(null);
 
-  zoomLevel: number = $state(readStoredZoom());
-  fontScale: number = $state(readStoredFontScale());
+  private localZoomLevel = readStoredZoom();
+  zoomLevel: ZoomLevel = $state(this.localZoomLevel ?? ZOOM_DEFAULT);
+  alwaysShowYear: boolean = $state(readStoredBool(ALWAYS_SHOW_YEAR_KEY, false));
+  renderUnknownXmlBlocksAsPreformatted: boolean = $state(
+    readStoredBool(UNKNOWN_XML_PREFORMATTED_KEY, false),
+  );
 
   sidebarOpen: boolean = $state(true);
   isMobileViewport: boolean = $state(false);
@@ -287,12 +359,29 @@ class UIStore {
   visibleBlocks: Set<BlockType> = $state(readBlockFilters());
 
   constructor() {
+    if (this.localZoomLevel !== undefined) this.persistZoomPreference();
     $effect.root(() => {
       // Theme and high-contrast classes/persistence are owned by kit-ui's
       // theme store (initTheme above); no effects needed here.
       $effect(() => {
         try {
           localStorage?.setItem(LAYOUT_KEY, this.messageLayout);
+        } catch {
+          // ignore
+        }
+      });
+
+      // The root attribute selects the --reading-column width in app.css, so
+      // the transcript, session header, find bar, and panels follow it.
+      $effect(() => {
+        const width = this.readingWidth;
+        if (width === "default") {
+          delete document.documentElement.dataset.readingWidth;
+        } else {
+          document.documentElement.dataset.readingWidth = width;
+        }
+        try {
+          localStorage?.setItem(READING_WIDTH_KEY, width);
         } catch {
           // ignore
         }
@@ -322,29 +411,59 @@ class UIStore {
         }
       });
 
-      // Apply the root font scale in the document; desktop zoom
-      // falls back to CSS when the native webview bridge is absent.
       $effect(() => {
-        (document.documentElement.style as unknown as Record<string, string>).zoom =
-          composedRootZoom(this.fontScale, this.zoomLevel);
-      });
-
-      // Persist the desktop window zoom (desktop only).
-      $effect(() => {
-        if (IS_DESKTOP) {
-          syncDesktopZoom(this.zoomLevel / 100);
-          try {
-            localStorage?.setItem(ZOOM_KEY, String(this.zoomLevel));
-          } catch {
-            // ignore
-          }
+        const factor = this.zoomLevel / 100;
+        const request = ++zoomRequest;
+        const nativeZoom = syncDesktopZoom(factor);
+        if (nativeZoom) {
+          document.documentElement.style.setProperty("zoom", "1");
+          document.documentElement.style.setProperty("--agentsview-zoom-compensation", "1");
+          void nativeZoom.then(
+            () => {
+              if (request === zoomRequest) {
+                confirmedNativeZoom = factor;
+                setCssZoom(1);
+              }
+            },
+            () => {
+              if (request !== zoomRequest) return;
+              const reset = syncDesktopZoom(1);
+              if (!reset) {
+                setCssZoom(factor / confirmedNativeZoom);
+                return;
+              }
+              void reset.then(
+                () => {
+                  if (request === zoomRequest) {
+                    confirmedNativeZoom = 1;
+                    setCssZoom(factor);
+                  }
+                },
+                () => {
+                  if (request === zoomRequest) setCssZoom(factor / confirmedNativeZoom);
+                },
+              );
+            },
+          );
+        } else {
+          setCssZoom(factor);
         }
       });
 
-      // Persist the font scale (web and desktop).
       $effect(() => {
         try {
-          localStorage?.setItem(FONT_SCALE_KEY, String(this.fontScale));
+          localStorage?.setItem(ALWAYS_SHOW_YEAR_KEY, String(this.alwaysShowYear));
+        } catch {
+          // ignore
+        }
+      });
+
+      $effect(() => {
+        try {
+          localStorage?.setItem(
+            UNKNOWN_XML_PREFORMATTED_KEY,
+            String(this.renderUnknownXmlBlocksAsPreformatted),
+          );
         } catch {
           // ignore
         }
@@ -430,6 +549,7 @@ class UIStore {
   }
 
   setBlockVisible(type: BlockType, visible: boolean) {
+    if (this.visibleBlocks.has(type) !== visible) this.linkedMessage = null;
     const next = new Set(this.visibleBlocks);
     if (visible) {
       next.add(type);
@@ -441,6 +561,7 @@ class UIStore {
   }
 
   toggleBlock(type: BlockType) {
+    this.linkedMessage = null;
     const next = new Set(this.visibleBlocks);
     if (next.has(type)) {
       next.delete(type);
@@ -452,6 +573,7 @@ class UIStore {
   }
 
   showAllBlocks() {
+    if (this.hasBlockFilters) this.linkedMessage = null;
     this.visibleBlocks = new Set(ALL_BLOCK_TYPES);
     this.persistBlockFilters();
   }
@@ -485,8 +607,21 @@ class UIStore {
     this.messageLayout = layout;
   }
 
+  setReadingWidth(width: ReadingWidth) {
+    this.readingWidth = width;
+  }
+
   setTranscriptMode(mode: TranscriptMode) {
+    if (this.transcriptMode !== mode) this.linkedMessage = null;
     this.transcriptMode = mode;
+  }
+
+  toggleAlwaysShowYear() {
+    this.alwaysShowYear = !this.alwaysShowYear;
+  }
+
+  toggleUnknownXmlBlocksAsPreformatted() {
+    this.renderUnknownXmlBlocksAsPreformatted = !this.renderUnknownXmlBlocksAsPreformatted;
   }
 
   setSidebarWidth(width: number) {
@@ -506,33 +641,46 @@ class UIStore {
   }
 
   selectOrdinal(ordinal: number) {
+    if (this.linkedMessage?.ordinal !== ordinal) this.linkedMessage = null;
     this.selectedOrdinal = ordinal;
   }
 
   clearSelection() {
+    this.linkedMessage = null;
     this.selectedOrdinal = null;
   }
 
   clearScrollState() {
+    this.linkedMessage = null;
     this.selectedOrdinal = null;
     this.pendingScrollOrdinal = null;
     this.pendingScrollSession = null;
+    this.pendingScrollCall = null;
   }
 
-  scrollToOrdinal(ordinal: number, sessionId?: string) {
+  scrollToOrdinal(ordinal: number, sessionId?: string, call?: ScrollCall) {
+    if (
+      this.linkedMessage &&
+      (this.linkedMessage.ordinal !== ordinal ||
+        (sessionId && this.linkedMessage.sessionId !== sessionId))
+    )
+      this.linkedMessage = null;
     this.followLatest = false;
     this.selectedOrdinal = ordinal;
     this.pendingScrollOrdinal = ordinal;
     this.pendingScrollSession = sessionId ?? null;
+    this.pendingScrollCall = call ?? null;
   }
 
   setFollowLatest(enabled: boolean) {
     this.followLatest = enabled;
     if (enabled) {
+      this.linkedMessage = null;
       this.followLatestRequest += 1;
       this.selectedOrdinal = null;
       this.pendingScrollOrdinal = null;
       this.pendingScrollSession = null;
+      this.pendingScrollCall = null;
     }
   }
 
@@ -543,24 +691,39 @@ class UIStore {
   zoomIn() {
     const idx = ZOOM_STEPS.indexOf(this.zoomLevel);
     if (idx < ZOOM_STEPS.length - 1) {
-      this.zoomLevel = ZOOM_STEPS[idx + 1]!;
+      this.setZoomLevel(ZOOM_STEPS[idx + 1]!);
     }
   }
 
   zoomOut() {
     const idx = ZOOM_STEPS.indexOf(this.zoomLevel);
     if (idx > 0) {
-      this.zoomLevel = ZOOM_STEPS[idx - 1]!;
+      this.setZoomLevel(ZOOM_STEPS[idx - 1]!);
     }
   }
 
   resetZoom() {
-    this.zoomLevel = ZOOM_DEFAULT;
+    this.setZoomLevel(ZOOM_DEFAULT);
   }
 
-  setFontScale(scale: number) {
-    if (FONT_SCALE_STEPS.includes(scale)) {
-      this.fontScale = scale;
+  setZoomLevel(level: number) {
+    if (!isZoomLevel(level)) return;
+    this.localZoomLevel = level;
+    this.zoomLevel = level;
+    this.persistZoomPreference();
+  }
+
+  applyZoomDefault(level?: number) {
+    this.zoomLevel =
+      this.localZoomLevel ?? (level !== undefined && isZoomLevel(level) ? level : ZOOM_DEFAULT);
+  }
+
+  private persistZoomPreference() {
+    try {
+      localStorage?.setItem(ZOOM_KEY, String(this.zoomLevel));
+      localStorage?.removeItem(FONT_SCALE_KEY);
+    } catch {
+      // ignore
     }
   }
 

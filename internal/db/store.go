@@ -10,15 +10,15 @@ import (
 
 // ErrReadOnly is returned by write methods on read-only store
 // implementations (e.g. the PostgreSQL reader).
-var ErrReadOnly = errReadOnly{}
+var ErrReadOnly = readOnlyError{}
 
-type errReadOnly struct{}
+type readOnlyError struct{}
 
-func (errReadOnly) Error() string { return "not available in remote mode" }
+func (readOnlyError) Error() string { return "not available in remote mode" }
 
 // Store is the interface the HTTP server uses for all data access.
 // Any new server-visible query or mutation belongs here, not only on
-// the SQLite *DB type, so PostgreSQL and DuckDB fail compilation until
+// the SQLite *DB type, so PostgreSQL and ClickHouse fail compilation until
 // they implement the same capability surface. The backendcontract package
 // centralizes compile-time assertions for every concrete provider.
 type Store interface {
@@ -34,6 +34,9 @@ type Store interface {
 	GetSessionFull(ctx context.Context, id string) (*Session, error)
 	// FindSessionIDsByPartial uses literal, case-sensitive substring matching.
 	FindSessionIDsByPartial(ctx context.Context, partial string, limit int) ([]string, error)
+	// FindSessionIDsByRawSuffix matches an exact stored ID or a literal
+	// colon/tilde-delimited suffix before applying limit.
+	FindSessionIDsByRawSuffix(ctx context.Context, raw string, limit int) ([]string, error)
 	GetChildSessions(ctx context.Context, parentID string) ([]Session, error)
 
 	// Messages.
@@ -47,8 +50,9 @@ type Store interface {
 	GetSessionTiming(ctx context.Context, sessionID string) (*SessionTiming, error)
 
 	// Search.
-	HasFTS() bool
+	HasFTS(ctx context.Context) bool
 	HasSemantic() bool
+	// Search pages may be shared; callers must not modify them.
 	Search(ctx context.Context, f SearchFilter) (SearchPage, error)
 	SearchSession(ctx context.Context, sessionID, query string) ([]int, error)
 	SearchContent(ctx context.Context, f ContentSearchFilter) (ContentSearchPage, error)
@@ -56,7 +60,8 @@ type Store interface {
 	SecretFindingSource(ctx context.Context, f SecretFinding) (string, bool, error)
 
 	// SSE change detection.
-	GetSessionVersion(id string) (count int, version int64, ok bool)
+	GetSessionVersion(ctx context.Context, id string) (count int, version int64, ok bool)
+	GetSessionTreeMarker(ctx context.Context, id string) (SessionTreeSnapshot, error)
 
 	// Metadata.
 	GetStats(ctx context.Context, excludeOneShot, excludeAutomated bool) (Stats, error)
@@ -64,12 +69,15 @@ type Store interface {
 	GetActiveProjectLabels(ctx context.Context) ([]string, error)
 	GetAgents(ctx context.Context, excludeOneShot, excludeAutomated bool) ([]AgentInfo, error)
 	GetMachines(ctx context.Context, excludeOneShot, excludeAutomated bool) ([]string, error)
+	GetMatchingMachineIDs(ctx context.Context, candidates []string) ([]string, error)
+	GetMachineLabels(ctx context.Context) (map[string]string, error)
+	GetMachineAliases(ctx context.Context) (map[string]string, error)
 	GetBranches(ctx context.Context, excludeOneShot, excludeAutomated bool) ([]BranchInfo, error)
 	ListProjectIdentityObservations(ctx context.Context, labels []string) ([]export.ProjectIdentityObservation, error)
 	BuildProjectIdentityMap(ctx context.Context, labels []string) (map[string]export.ProjectMapEntry, error)
 
 	// Data (archive inventory).
-	GetProjectInventory(ctx context.Context) (ProjectInventory, error)
+	GetProjectInventory(ctx context.Context, filter ProjectDateFilter) (ProjectInventory, error)
 	ListProjectRules(ctx context.Context, machine string) (ProjectRules, error)
 	ListArchiveWorktreeCandidates(
 		ctx context.Context, request ArchiveWorktreeCandidateRequest,
@@ -82,6 +90,7 @@ type Store interface {
 	GetAnalyticsProjects(ctx context.Context, f AnalyticsFilter) (ProjectsAnalyticsResponse, error)
 	GetAnalyticsHourOfWeek(ctx context.Context, f AnalyticsFilter) (HourOfWeekResponse, error)
 	GetAnalyticsSessionShape(ctx context.Context, f AnalyticsFilter) (SessionShapeResponse, error)
+	// Tools, Velocity, Signals, and Trends reports may be shared; callers must not modify them.
 	GetAnalyticsTools(ctx context.Context, f AnalyticsFilter) (ToolsAnalyticsResponse, error)
 	GetAnalyticsSkills(ctx context.Context, f AnalyticsFilter, granularity string) (SkillsAnalyticsResponse, error)
 	GetAnalyticsVelocity(ctx context.Context, f AnalyticsFilter) (VelocityResponse, error)
@@ -97,34 +106,39 @@ type Store interface {
 	GetTopSessionsByCost(ctx context.Context, f UsageFilter, limit int) ([]TopSessionEntry, error)
 	GetUsageSessionCounts(ctx context.Context, f UsageFilter) (UsageSessionCounts, error)
 	GetUsageMatchingSessionCount(ctx context.Context, f UsageFilter) (int, error)
+	GetPlanUsageSessionCounts(ctx context.Context, f UsageFilter) (PlanUsageSessionCounts, error)
 	GetSessionUsage(ctx context.Context, sessionID string, includeBreakdown bool) (*SessionUsage, error)
+	GetSessionPlanUsage(ctx context.Context, sessionID string) (*SessionPlanUsage, error)
 
 	// Stars.
-	StarSession(sessionID string) (bool, error)
-	UnstarSession(sessionID string) error
+	StarSession(ctx context.Context, sessionID string) (bool, error)
+	UnstarSession(ctx context.Context, sessionID string) error
 	ListStarredSessionIDs(ctx context.Context) ([]string, error)
-	BulkStarSessions(sessionIDs []string) error
+	BulkStarSessions(ctx context.Context, sessionIDs []string) error
 
 	// Pins.
-	PinMessage(sessionID string, messageID int64, note *string) (int64, error)
-	UnpinMessage(sessionID string, messageID int64) error
+	PinMessage(ctx context.Context, sessionID string, messageID int64, note *string) (int64, error)
+	UnpinMessage(ctx context.Context, sessionID string, messageID int64) error
 	ListPinnedMessages(ctx context.Context, sessionID string, project string) ([]PinnedMessage, error)
 
 	// Insights.
 	ListInsights(ctx context.Context, f InsightFilter) ([]Insight, error)
 	GetInsight(ctx context.Context, id int64) (*Insight, error)
 	GetCachedInsight(ctx context.Context, cacheKey string) (*Insight, error)
-	InsertInsight(s Insight) (int64, error)
-	DeleteInsight(id int64) error
+	InsertInsight(ctx context.Context, s Insight) (int64, error)
+	DeleteInsight(ctx context.Context, id int64) error
 
 	// RecallEntries.
 	ListRecallEntries(ctx context.Context, q RecallQuery) ([]RecallEntry, error)
 	GetRecallEntry(ctx context.Context, id string) (*RecallEntry, error)
+	ReviewRecallEntry(
+		ctx context.Context, id string, action RecallReviewAction,
+	) (RecallEntry, error)
 	QueryRecallEntries(ctx context.Context, q RecallQuery) (RecallPage, error)
 	RecordRecallQueryEvent(
 		ctx context.Context, event RecallQueryEvent,
 	) (string, error)
-	InsertRecallEntry(m RecallEntry) (string, error)
+	InsertRecallEntry(ctx context.Context, m RecallEntry) (string, error)
 	ImportAcceptedRecallEntriesJSONL(ctx context.Context, r io.Reader) (RecallImportResult, error)
 	ImportAcceptedRecallEntriesJSONLWithOptions(
 		ctx context.Context, r io.Reader, opts RecallImportOptions,
@@ -134,18 +148,18 @@ type Store interface {
 	) (EvalTrajectoryIngestResult, error)
 
 	// Session management.
-	RenameSession(id string, displayName *string) error
-	SoftDeleteSession(id string) error
-	SoftDeleteSessions(ids []string) (int, error)
-	RestoreSession(id string) (int64, error)
-	DeleteSessionIfTrashed(id string) (int64, error)
+	RenameSession(ctx context.Context, id string, displayName *string) error
+	SoftDeleteSession(ctx context.Context, id string) error
+	SoftDeleteSessions(ctx context.Context, ids []string) (int, error)
+	RestoreSession(ctx context.Context, id string) (int64, error)
+	DeleteSessionIfTrashed(ctx context.Context, id string) (int64, error)
 	ListTrashedSessions(ctx context.Context) ([]Session, error)
-	EmptyTrash() (int, error)
+	EmptyTrash(ctx context.Context) (int, error)
 
 	// Upload (local-only; PG returns ErrReadOnly).
-	UpsertSession(s Session) error
-	ReplaceSessionMessages(sessionID string, msgs []Message) error
-	WriteSessionBatchAtomic(
+	UpsertSession(ctx context.Context, s Session) error
+	ReplaceSessionMessages(ctx context.Context, sessionID string, msgs []Message) error
+	WriteSessionBatchAtomic(ctx context.Context,
 		writes []SessionBatchWrite,
 		beforeCommit ...func() error,
 	) (SessionBatchResult, error)

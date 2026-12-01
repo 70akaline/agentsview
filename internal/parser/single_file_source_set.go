@@ -49,19 +49,24 @@ type singleFileConfig struct {
 	// tombstones.
 	classifyPath func(root, path string, allowMissing bool) (singleFileMatch, bool)
 	// findFile resolves a raw session ID to its source under one root.
-	findFile func(root, rawID string) (singleFileMatch, bool)
+	findFile func(ctx context.Context, root, rawID string) (singleFileMatch, bool)
 	// fingerprint returns the source freshness fingerprint (Size/MTime/Hash);
 	// the base supplies the Key. Sidecar/composite folding lives here.
-	fingerprint func(src singleFileSource) (SourceFingerprint, error)
+	fingerprint func(ctx context.Context, src singleFileSource) (SourceFingerprint, error)
 	// parseFile parses the single file into zero or more sessions plus the IDs
 	// of any sessions to exclude (remove). Empty results with no exclusions is a
 	// clean no-session. The full ParseRequest is passed so the closure can apply
 	// its own fingerprint stamping and project-hint fallback.
-	parseFile func(src singleFileSource, req ParseRequest) ([]ParseResult, []string, error)
+	parseFile func(ctx context.Context, src singleFileSource, req ParseRequest) ([]ParseResult, []string, error)
 	// alwaysComplete reports the result set as complete even when parseFile
 	// yields nothing, instead of emitting SkipNoSession. Providers whose parse
 	// drives session removal through exclusions (cowork) set this.
 	alwaysComplete bool
+	// storedSourceHintScope is the optional stored-source-hint-scope hook
+	// (WithFileStoredSourceHintScope). When unset, StoredSourceHintScopes
+	// resolves to nothing and the engine keeps its existing exact-file
+	// ownership scope.
+	storedSourceHintScope func(root, path string) (StoredSourceHintScope, bool)
 }
 
 type SingleFileOption func(*singleFileConfig)
@@ -91,21 +96,32 @@ func WithFileChangedPathClassifier(
 }
 
 func WithFileLookup(
-	fn func(root, rawID string) (singleFileMatch, bool),
+	fn func(ctx context.Context, root, rawID string) (singleFileMatch, bool),
 ) SingleFileOption {
 	return func(c *singleFileConfig) { c.findFile = fn }
 }
 
 func WithFileFingerprint(
-	fn func(src singleFileSource) (SourceFingerprint, error),
+	fn func(ctx context.Context, src singleFileSource) (SourceFingerprint, error),
 ) SingleFileOption {
 	return func(c *singleFileConfig) { c.fingerprint = fn }
 }
 
 func WithFileParse(
-	fn func(src singleFileSource, req ParseRequest) ([]ParseResult, []string, error),
+	fn func(ctx context.Context, src singleFileSource, req ParseRequest) ([]ParseResult, []string, error),
 ) SingleFileOption {
 	return func(c *singleFileConfig) { c.parseFile = fn }
+}
+
+// WithFileStoredSourceHintScope registers the optional stored-source-hint
+// scope hook that maps a changed or stored path back to the bounded
+// stored-source scope the source owns. Cline enables it with its session
+// directory; other single-file providers leave it unset and keep their
+// existing exact-file ownership.
+func WithFileStoredSourceHintScope(
+	fn func(root, path string) (StoredSourceHintScope, bool),
+) SingleFileOption {
+	return func(c *singleFileConfig) { c.storedSourceHintScope = fn }
 }
 
 // WithAlwaysCompleteResultSet reports the result set as complete even when a
@@ -204,6 +220,24 @@ func (s singleFileSourceSet) WatchRoots(
 	return watchRootMetadata(s.cfg.watchRoots(s.roots)), nil
 }
 
+// StoredSourceHintScopes implements StoredSourceHintScopeProvider for
+// single-file providers with the optional WithFileStoredSourceHintScope hook
+// (Cline). Sources without the hook return nothing so the engine keeps its
+// existing exact-file ownership scope.
+func (s singleFileSourceSet) StoredSourceHintScopes(
+	req ChangedPathRequest,
+) []StoredSourceHintScope {
+	if s.cfg.storedSourceHintScope == nil {
+		return nil
+	}
+	for _, root := range s.roots {
+		if scope, ok := s.cfg.storedSourceHintScope(root, req.Path); ok {
+			return []StoredSourceHintScope{scope}
+		}
+	}
+	return nil
+}
+
 func (s singleFileSourceSet) SourcesForChangedPath(
 	ctx context.Context,
 	req ChangedPathRequest,
@@ -271,7 +305,7 @@ func (s singleFileSourceSet) FindSource(
 		if err := ctx.Err(); err != nil {
 			return SourceRef{}, false, err
 		}
-		if match, ok := s.cfg.findFile(root, req.RawSessionID); ok {
+		if match, ok := s.cfg.findFile(ctx, root, req.RawSessionID); ok {
 			return s.sourceRef(root, match), true, nil
 		}
 	}
@@ -291,7 +325,7 @@ func (s singleFileSourceSet) Fingerprint(
 			"%s source path unavailable", s.agent,
 		)
 	}
-	fingerprint, err := s.cfg.fingerprint(src)
+	fingerprint, err := s.cfg.fingerprint(ctx, src)
 	if err != nil {
 		return SourceFingerprint{}, err
 	}
@@ -316,7 +350,7 @@ func (s singleFileSourceSet) Parse(
 	if !ok {
 		return ParseOutcome{}, fmt.Errorf("%s source path unavailable", s.agent)
 	}
-	results, excluded, err := s.cfg.parseFile(src, req)
+	results, excluded, err := s.cfg.parseFile(ctx, src, req)
 	if err != nil {
 		return ParseOutcome{}, err
 	}
@@ -327,7 +361,9 @@ func (s singleFileSourceSet) Parse(
 		}, nil
 	}
 	out := make([]ParseResultOutcome, 0, len(results))
+	replace := len(results) > 0
 	for i := range results {
+		replace = replace && results[i].replacesStored
 		out = append(out, ParseResultOutcome{
 			Result:      results[i],
 			DataVersion: DataVersionCurrent,
@@ -337,6 +373,7 @@ func (s singleFileSourceSet) Parse(
 		Results:            out,
 		ExcludedSessionIDs: excluded,
 		ResultSetComplete:  true,
+		ForceReplace:       replace,
 	}, nil
 }
 

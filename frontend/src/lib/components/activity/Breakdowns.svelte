@@ -1,15 +1,21 @@
 <script lang="ts">
+  import { formatCount } from "../../utils/format.js";
   import { m } from "../../i18n/index.js";
   import { router } from "../../stores/router.svelte.js";
   import type { Report } from "../../api/types.js";
   import type { ActivityKeyMinutes } from "../../api/generated/index";
   import { formatMoney, moneyFromMicrodollars } from "../../money.js";
+  import { PROJECT_MAPPING_WORKSPACE_ENABLED } from "../../feature-flags.js";
 
   interface Props {
     report: Report;
+    projectWorkspaceEnabled?: boolean;
   }
 
-  let { report }: Props = $props();
+  let {
+    report,
+    projectWorkspaceEnabled = PROJECT_MAPPING_WORKSPACE_ENABLED,
+  }: Props = $props();
 
   type Metric = "minutes" | "cost";
   let metric = $state<Metric>("minutes");
@@ -24,12 +30,15 @@
     return metric === "cost" ? row.cost.microdollars : row.agent_minutes;
   }
 
-  // Per-row automation split for the active metric. Interactive + automated
-  // sum to rowValue, so the two bar segments stack to the full bar width.
+  // Each session belongs to one class, so the three segments sum to the row.
   function interactiveValue(row: ActivityKeyMinutes): number {
     return metric === "cost"
       ? row.interactive_cost.microdollars
       : row.interactive_agent_minutes;
+  }
+
+  function subagentValue(row: ActivityKeyMinutes): number {
+    return metric === "cost" ? row.subagent_cost.microdollars : row.subagent_agent_minutes;
   }
 
   function automatedValue(row: ActivityKeyMinutes): number {
@@ -94,7 +103,7 @@
   }
 
   function fmtMinutes(v: number): string {
-    return Math.round(v).toLocaleString();
+    return formatCount(Math.round(v));
   }
 
   function fmtValue(row: ActivityKeyMinutes): string {
@@ -118,15 +127,20 @@
     return total;
   }
 
-  function showTip(e: MouseEvent, row: ActivityKeyMinutes, total: number) {
-    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  // The hover tooltip and the bar's accessible name share this text.
+  function rowSummary(row: ActivityKeyMinutes, total: number): string {
     const pct = total > 0 ? Math.round((rowValue(row) / total) * 100) : 0;
     const unit = metric === "cost" ? "" : m.activity_min_unit();
-    const split = m.activity_int_auto_split({ int: fmtSeg(interactiveValue(row)), auto: fmtSeg(automatedValue(row)) });
+    const split = m.activity_class_split({ int: fmtSeg(interactiveValue(row)), sub: fmtSeg(subagentValue(row)), auto: fmtSeg(automatedValue(row)) });
+    return `${row.key} · ${fmtValue(row)}${unit} · ${pct}% · ${split}`;
+  }
+
+  function showTip(e: MouseEvent, row: ActivityKeyMinutes, total: number) {
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     tooltip = {
       x: rect.left + rect.width / 2,
       y: rect.top - 4,
-      text: `${row.key} · ${fmtValue(row)}${unit} · ${pct}% · ${split}`,
+      text: rowSummary(row, total),
     };
   }
 
@@ -142,6 +156,9 @@
       <div class="legend" aria-hidden="true">
         <span class="legend-item">
           <span class="swatch interactive"></span>{m.activity_interactive()}
+        </span>
+        <span class="legend-item">
+          <span class="swatch subagent"></span>{m.activity_subagents()}
         </span>
         <span class="legend-item">
           <span class="swatch automated"></span>{m.activity_automated()}
@@ -177,15 +194,15 @@
       <div class="breakdown-panel">
         <h4 class="panel-title">{panel.title}</h4>
         {#if panel.rows.length > 0}
-          <div class="bar-list">
+          <div class="bar-list" role="list">
             {#each panel.rows as row (rowIdentity(row, panel.projectRows))}
-              <!-- svelte-ignore a11y_no_static_element_interactions -->
               <div
                 class="bar-row"
+                role="listitem"
                 onmouseenter={(e) => showTip(e, row, total)}
                 onmouseleave={hideTip}
               >
-                {#if panel.projectRows}
+                {#if panel.projectRows && projectWorkspaceEnabled}
                   <a
                     class="bar-label"
                     href={projectHref(row)}
@@ -199,10 +216,14 @@
                     {truncate(row.key, 22)}
                   </span>
                 {/if}
-                <div class="bar-track">
+                <div class="bar-track" role="img" aria-label={rowSummary(row, total)}>
                   <div
                     class="bar-seg interactive"
                     style="width: {barWidth(interactiveValue(row), max)}%"
+                  ></div>
+                  <div
+                    class="bar-seg subagent"
+                    style="width: {barWidth(subagentValue(row), max)}%"
                   ></div>
                   <div
                     class="bar-seg automated"
@@ -224,7 +245,7 @@
 
   {#if tooltip}
     <div class="tooltip" style="left: {tooltip.x}px; top: {tooltip.y}px;">
-      {tooltip.text}
+      <span>{tooltip.text}</span>
     </div>
   {/if}
 </div>
@@ -239,6 +260,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
     margin-bottom: 12px;
   }
 
@@ -251,12 +274,15 @@
   .panel-actions {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
+    min-width: 0;
     gap: 12px;
   }
 
   .legend {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: var(--space-5);
   }
 
@@ -264,7 +290,7 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    font-size: 10px;
+    font-size: 11px;
     color: var(--text-muted);
   }
 
@@ -278,23 +304,32 @@
     background: var(--accent-blue);
   }
 
+  .swatch.subagent,
+  .bar-seg.subagent {
+    background: var(--accent-violet);
+  }
+
   .swatch.automated {
     background: var(--accent-orange);
   }
 
+  /* Same choice-group idiom as every other chart toggle: inset track,
+     raised selected pill (app.css tokens). */
   .metric-toggle {
     display: inline-flex;
-    border: 1px solid var(--border-muted);
-    border-radius: var(--radius-sm);
-    overflow: hidden;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--radius-md);
+    background: var(--bg-inset);
   }
 
   .metric-btn {
-    padding: 3px 10px;
-    font-size: 10px;
-    font-weight: 600;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 500;
     color: var(--text-muted);
-    background: var(--bg-inset);
+    background: transparent;
+    border-radius: var(--radius-sm);
     cursor: pointer;
     border: none;
   }
@@ -304,12 +339,10 @@
   }
 
   .metric-btn.active {
-    background: var(--accent-blue);
-    color: var(--accent-blue-foreground);
-  }
-
-  .metric-btn + .metric-btn {
-    border-left: 1px solid var(--border-muted);
+    background: var(--selected-strong-bg);
+    box-shadow: var(--selected-strong-edge);
+    color: var(--text-primary);
+    font-weight: var(--selected-strong-weight);
   }
 
   .breakdown-grid {
@@ -389,7 +422,7 @@
     flex-shrink: 0;
     width: 56px;
     text-align: right;
-    font-size: 10px;
+    font-size: 11px;
     font-family: var(--font-mono);
     color: var(--text-muted);
   }
@@ -406,7 +439,7 @@
     padding: 4px 8px;
     background: var(--text-primary);
     color: var(--bg-primary);
-    font-size: 10px;
+    font-size: 11px;
     border-radius: var(--radius-sm);
     white-space: nowrap;
     pointer-events: none;

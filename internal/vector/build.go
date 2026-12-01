@@ -6,10 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"go.kenn.io/kit/embedclient"
+	"go.kenn.io/kit/embedmodel"
 	kitvec "go.kenn.io/kit/vector"
 	"go.kenn.io/kit/vector/sqlitevec"
 )
@@ -28,6 +32,8 @@ const repairStatusCountTimeout = 2 * time.Second
 const CorpusFingerprintParam = "corpus_fingerprint"
 
 const corpusFingerprintMetaKey = "corpus_fingerprint"
+
+const runMaxRunesMetaKey = "run_max_runes"
 
 const completedCorpusRevisionMetaKey = "completed_corpus_revision:"
 
@@ -52,6 +58,10 @@ type BuildOptions struct {
 	// than the refresh watermark are picked up. It does not force a re-embed
 	// of documents that stay in scope.
 	IncludeAutomated bool
+	// Agents limits message scans to these agent IDs; an empty list includes all.
+	Agents []string
+	// Roles limits message scans to these roles; an empty list includes both.
+	Roles []string
 	// BatchSize is the encode batch size (config batch_size).
 	BatchSize int
 	// ModelContextTokens is the maximum tokens accepted for one input.
@@ -70,6 +80,11 @@ type BuildOptions struct {
 	// Progress, if non-nil, is called at most ~every 2s with incremental
 	// embedding progress, plus once more after the run completes.
 	Progress func(BuildProgress)
+	// Space, when set, recognizes existing generations of the configured
+	// embedding space (see embedmodel.Descriptor.Matches), so an active
+	// generation it matches is topped up instead of rebuilt. A zero Space
+	// matches only the generation's own fingerprint.
+	Space embedmodel.Descriptor
 }
 
 // BuildProgress reports incremental embedding progress during Build. Done
@@ -112,13 +127,13 @@ func (ix *Index) Build(
 		return BuildResult{}, err
 	}
 	if o.RepairInvalid && o.FullRebuild {
-		return BuildResult{}, fmt.Errorf("repair-invalid and full-rebuild are mutually exclusive")
+		return BuildResult{}, errors.New("repair-invalid and full-rebuild are mutually exclusive")
 	}
 	if o.RepairInvalid && o.Backstop {
-		return BuildResult{}, fmt.Errorf("repair-invalid and backstop are mutually exclusive")
+		return BuildResult{}, errors.New("repair-invalid and backstop are mutually exclusive")
 	}
 	if o.RepairInvalid {
-		return ix.buildInvalidRepair(ctx, enc, gen, o)
+		return ix.repairWithScope(ctx, enc, gen, o)
 	}
 
 	firstEver, err := ix.noWatermarkYet(ctx)
@@ -137,7 +152,14 @@ func (ix *Index) Build(
 	// in-scope automated sessions older than the watermark) get resolved,
 	// then setIncludeAutomatedScope below stamps the key so every later
 	// build compares against a real stored scope again.
-	scopeChanged := !hasScope || storedScope != o.IncludeAutomated
+	storedAgents, _, err := ix.metaGet(ctx, scopeAgentsKey)
+	if err != nil {
+		return BuildResult{}, err
+	}
+	agents := normalizedAgents(o.Agents)
+	roles := normalizedRoles(o.Roles)
+	scopeAgents := scopeValue(agents, roles)
+	scopeChanged := !hasScope || storedScope != o.IncludeAutomated || storedAgents != scopeAgents
 	corpusFingerprint := gen.Params[CorpusFingerprintParam]
 	storedCorpusFingerprint, hasCorpusFingerprint, err := ix.metaGet(
 		ctx, corpusFingerprintMetaKey,
@@ -147,11 +169,48 @@ func (ix *Index) Build(
 	}
 	corpusChanged := corpusFingerprint != "" &&
 		(!hasCorpusFingerprint || storedCorpusFingerprint != corpusFingerprint)
-	full := o.FullRebuild || o.Backstop || firstEver || scopeChanged || corpusChanged
+	var runCap string
+	var capChanged bool
+	if ix.spec.Name == "messages" {
+		runCap = strconv.Itoa(RunMaxRunes(ix.split.MaxRunes))
+		storedCap, hasCap, err := ix.metaGet(ctx, runMaxRunesMetaKey)
+		if err != nil {
+			return BuildResult{}, fmt.Errorf("reading run cap: %w", err)
+		}
+		capChanged = !hasCap || storedCap != runCap
+	}
+	full := o.FullRebuild || o.Backstop || firstEver || scopeChanged || corpusChanged || capChanged
+	if scopeChanged {
+		// A failed reconciliation must be retried even if the old scope returns.
+		if err := ix.metaDelete(ctx, scopeIncludeAutomatedKey); err != nil {
+			return BuildResult{}, fmt.Errorf("clearing scope: %w", err)
+		}
+	}
+	if capChanged {
+		// A partial reshape must still reconcile fully if the old cap is restored.
+		if err := ix.metaDelete(ctx, runMaxRunesMetaKey); err != nil {
+			return BuildResult{}, fmt.Errorf("clearing run cap: %w", err)
+		}
+	}
 	fp := gen.Fingerprint()
+	selected, activeMatches, err := ix.selectBuildTarget(ctx, fp, o.Space)
+	if err != nil {
+		return BuildResult{}, err
+	}
 	if full {
 		if err := ix.clearCompletedCorpusRevision(ctx, fp); err != nil {
 			return BuildResult{}, err
+		}
+	}
+	var seed *reuseGeneration
+	if ix.spec.Name == "messages" && !o.FullRebuild {
+		var g reuseGeneration
+		g.ordinal, g.dimension, err = ix.generationOrdinalDimension(ctx, selected)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return BuildResult{}, err
+		}
+		if err == nil {
+			seed = &g
 		}
 	}
 	// Report the scanning phase before the mirror refresh: on a large archive
@@ -161,8 +220,16 @@ func (ix *Index) Build(
 	if o.Progress != nil {
 		o.Progress(BuildProgress{Phase: "scanning"})
 	}
-	refreshStats, err := ix.Refresh(ctx, src, full, o.IncludeAutomated)
+	refreshStats, err := ix.refresh(ctx, src, full, o.IncludeAutomated, agents, roles, seed)
 	if err != nil {
+		return BuildResult{}, err
+	}
+	if ix.spec.Name == "messages" {
+		if err := ix.metaSet(ctx, runMaxRunesMetaKey, runCap); err != nil {
+			return BuildResult{}, fmt.Errorf("storing run cap: %w", err)
+		}
+	}
+	if err := ix.metaSet(ctx, scopeAgentsKey, scopeAgents); err != nil {
 		return BuildResult{}, err
 	}
 	if err := ix.setIncludeAutomatedScope(ctx, o.IncludeAutomated); err != nil {
@@ -174,26 +241,45 @@ func (ix *Index) Build(
 		}
 	}
 
-	target, wasBuilding, err := ix.resolveBuildTarget(ctx, gen, fp, o.FullRebuild)
+	target, wasBuilding, err := ix.resolveBuildTarget(ctx, gen, selected, activeMatches, o.FullRebuild)
 	if err != nil {
 		return BuildResult{}, err
 	}
 	result := BuildResult{Fingerprint: target, Refresh: refreshStats}
+
+	var ordinal int64
+	if ix.spec.Name == "messages" {
+		var dimension int
+		ordinal, dimension, err = ix.generationOrdinalDimension(ctx, target)
+		if err != nil {
+			return result, err
+		}
+		if !o.FullRebuild {
+			seed = &reuseGeneration{ordinal: ordinal, dimension: dimension}
+			if err := ix.backfillChunkText(ctx, ordinal); err != nil {
+				return result, err
+			}
+		}
+	}
 
 	total, err := ix.countPending(ctx, target)
 	if err != nil {
 		return result, err
 	}
 
-	wrapped, finish := ix.wrapProgress(validatingEncoder(enc), total, o.Progress)
+	if seed != nil {
+		enc = ix.reuseEncoder(enc, *seed)
+	}
+	wrapped, finish := ix.wrapProgress(enc, total, o.Progress)
 	fillStore := &repairQueueCompletingStore{
 		Store: ix.store,
 		db:    ix.db,
 		spec:  ix.spec,
 	}
-	fillStats, fillErr := kitvec.Fill[string, string](ctx, fillStore, target, wrapped,
+	reuseStore := &reuseCompletingStore{repairQueueCompletingStore: fillStore, ix: ix, ordinal: ordinal}
+	fillStats, fillErr := kitvec.Fill[string, string](ctx, reuseStore, target, wrapped,
 		kitvec.WithFillSplit[string](ix.split),
-		kitvec.WithFillBatch[string](o.encodeBatchOptions()...),
+		kitvec.WithFillBatch[string](o.EncodeBatchOptions()...),
 		kitvec.WithFillConcurrency[string](o.Concurrency),
 		// A positive BatchSize packs chunks from several documents into one
 		// encode call, so a permanent rejection arrives without knowing which
@@ -209,6 +295,46 @@ func (ix *Index) Build(
 	result.Fill = fillStats
 	if fillErr != nil {
 		return result, fillErr
+	}
+
+	if ix.spec.Name == "messages" {
+		tx, err := ix.db.BeginTx(ctx, nil)
+		if err != nil {
+			return result, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+ix.spec.reuseTable()+` WHERE ordinal = ? AND NOT EXISTS (SELECT 1 FROM `+ix.spec.DocsTable+` d WHERE d.doc_key = `+ix.spec.reuseTable()+`.doc_key)`, ordinal); err != nil {
+			return result, err
+		}
+		// A previous fill can save documents before a later document fails. On
+		// retry those completed documents are no longer passed to SaveVectors.
+		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT d.doc_key, d.content, EXISTS (SELECT 1 FROM `+ix.spec.chunksTable()+` c WHERE c.ordinal = ? AND c.doc_key = d.doc_key) FROM `+ix.spec.reuseTable()+` r JOIN `+ix.spec.DocsTable+` d ON d.doc_key = r.doc_key JOIN `+ix.spec.stampsTable()+` s ON s.ordinal = r.ordinal AND s.doc_key = r.doc_key AND s.revision = d.content_hash WHERE r.ordinal = ?`, ordinal, ordinal)
+		if err != nil {
+			return result, err
+		}
+		defer rows.Close()
+		var completed []string
+		for rows.Next() {
+			var key, content string
+			var hasChunks bool
+			if err := rows.Scan(&key, &content, &hasChunks); err != nil {
+				return result, err
+			}
+			if hasChunks || len(kitvec.Split(content, ix.split)) == 0 {
+				completed = append(completed, key)
+			}
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return result, err
+		}
+		for _, key := range completed {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM `+ix.spec.reuseTable()+` WHERE ordinal = ? AND doc_key = ?`, ordinal, key); err != nil {
+				return result, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return result, err
+		}
 	}
 
 	activated, err := ix.maybeActivate(ctx, target, wasBuilding)
@@ -227,6 +353,26 @@ func (ix *Index) Build(
 		}
 	}
 	return result, nil
+}
+
+func (ix *Index) repairWithScope(
+	ctx context.Context, enc kitvec.EncodeFunc, gen kitvec.Generation, o BuildOptions,
+) (BuildResult, error) {
+	if ix.spec.Name == "messages" {
+		storedAgents, hasAgents, err := ix.metaGet(ctx, scopeAgentsKey)
+		if err != nil {
+			return BuildResult{Fingerprint: gen.Fingerprint()}, err
+		}
+		_, hasScope, err := ix.metaGet(ctx, scopeIncludeAutomatedKey)
+		if err != nil {
+			return BuildResult{Fingerprint: gen.Fingerprint()}, err
+		}
+		scope := scopeValue(normalizedAgents(o.Agents), normalizedRoles(o.Roles))
+		if storedAgents != scope || (hasAgents && !hasScope) {
+			return BuildResult{Fingerprint: gen.Fingerprint()}, errors.New("scope changed; run an embeddings build before repairing invalid vectors")
+		}
+	}
+	return ix.buildInvalidRepair(ctx, enc, gen, o)
 }
 
 // buildInvalidRepair is separate from the ordinary build path so repair cannot
@@ -272,10 +418,10 @@ func (ix *Index) buildInvalidRepair(
 		return result, errors.Join(err, countErr)
 	}
 
-	wrapped, finish := ix.wrapProgress(validatingEncoder(enc), total, o.Progress)
+	wrapped, finish := ix.wrapProgress(enc, total, o.Progress)
 	fill, fillErr := fillRepairQueue(ctx, store, target, wrapped, repairFillOptions{
 		Split:       ix.split,
-		Batch:       o.encodeBatchOptions(),
+		Batch:       o.EncodeBatchOptions(),
 		Concurrency: o.Concurrency,
 	})
 	finish()
@@ -293,7 +439,7 @@ func (ix *Index) buildInvalidRepair(
 	}
 	if fill.Failed > 0 {
 		return result, fmt.Errorf(
-			"invalid vector repair incomplete: %d permanently rejected targets remain queued; first failure: %v",
+			"invalid vector repair incomplete: %d permanently rejected targets remain queued; first failure: %w",
 			fill.Failed, fill.FirstFailure)
 	}
 	if remaining > 0 {
@@ -303,19 +449,26 @@ func (ix *Index) buildInvalidRepair(
 	return result, nil
 }
 
-// encodeBatchOptions configures kit to treat the model context window as the
+// EncodeBatchOptions configures kit to treat the model context window as the
 // conservative upper bound for every input. Providers may truncate oversized
 // inputs to that length, so the bound keeps the request within their aggregate
 // token cap without depending on provider tokenization.
-func (o BuildOptions) encodeBatchOptions() []kitvec.BatchOption {
+//
+// Without a configured budget, batch_size alone bounds a request: each input
+// is charged one token against a budget of batch_size, which leaves the batch
+// size as the only limit and keeps kit's default token estimate out of it.
+func (o BuildOptions) EncodeBatchOptions() []kitvec.BatchOption {
 	options := []kitvec.BatchOption{
 		kitvec.WithBatchSize(o.BatchSize),
 		kitvec.WithBatchConcurrency(1),
 	}
-	if o.ModelContextTokens > 0 && o.MaxBatchTokens > 0 {
+	switch {
+	case o.ModelContextTokens > 0 && o.MaxBatchTokens > 0:
 		options = append(options, kitvec.WithBatchTokenBudget(
 			o.MaxBatchTokens, o.ModelContextTokens,
 		))
+	case o.BatchSize > 0:
+		options = append(options, kitvec.WithBatchTokenBudget(o.BatchSize, 1))
 	}
 	return options
 }
@@ -334,19 +487,6 @@ func repairRemaining(
 		return fallback, false, err
 	}
 	return remaining, true, nil
-}
-
-func validatingEncoder(enc kitvec.EncodeFunc) kitvec.EncodeFunc {
-	return func(ctx context.Context, texts []string) ([][]float32, error) {
-		vectors, err := enc(ctx, texts)
-		if err != nil {
-			return nil, err
-		}
-		if err := validateEmbeddings(vectors); err != nil {
-			return nil, err
-		}
-		return vectors, nil
-	}
 }
 
 // skipPermanentEncodeError handles WithFillEncodeError: a
@@ -372,18 +512,18 @@ func skipPermanentEncodeError(doc string, err error) bool {
 }
 
 // isPermanentEncodeError reports whether err rejects one specific input in a
-// way retrying can never fix. kitvec.ErrEmptyEmbeddingInput is kit's own
-// pre-flight refusal of blank chunk text; it is raised before any HTTP call
-// and replaces sniffing each provider's wording for the same rejection.
-// Ordinary fills never trigger it — kitvec.Split drops blank windows, so a
-// blank document is stamped with no vectors — but a chunk that reaches an
-// encode call blank is still permanently unembeddable, not a transient fault.
+// way retrying can never fix: kit's pre-flight refusal of blank chunk text, or
+// an endpoint response kit classifies as too long or refused by policy. A 400
+// kit cannot attribute to the input, such as a wrong model or an unsupported
+// field, is not an input rejection, so it aborts the fill. Credential,
+// route, rate-limit, and server failures are not input-specific and abort the
+// fill so a later build retries the document.
 func isPermanentEncodeError(err error) bool {
 	if errors.Is(err, kitvec.ErrEmptyEmbeddingInput) {
 		return true
 	}
-	var statusErr *HTTPStatusError
-	return errors.As(err, &statusErr) && statusErr != nil && statusErr.Permanent()
+	apiErr, ok := errors.AsType[*embedclient.APIError](err)
+	return ok && apiErr.InputRejected()
 }
 
 // noWatermarkYet reports whether Refresh has never advanced the stored
@@ -396,27 +536,31 @@ func (ix *Index) noWatermarkYet(ctx context.Context) (bool, error) {
 	return watermark == "", nil
 }
 
-// resolveBuildTarget decides which generation fingerprint Build should fill
-// and whether it is a newly (or still) building generation that should be
-// auto-activated once it fully covers the mirror. See the package's build
-// brief for the exact decision table.
-//
-// FullRebuild resets the target generation whenever it already exists —
-// active, building, or retired — not only when it happens to be the active
-// one: a fingerprint that already exists as a retired (or still building)
-// generation carries stamps and vectors from its earlier life, and without
-// a reset EnsureGeneration would reuse them, letting Fill skip every
-// document and silently reactivate stale embeddings instead of performing
-// the requested full rebuild.
-func (ix *Index) resolveBuildTarget(
-	ctx context.Context, gen kitvec.Generation, fp string, fullRebuild bool,
-) (target string, wasBuilding bool, err error) {
+// selectBuildTarget picks the active matching generation or the new fingerprint.
+func (ix *Index) selectBuildTarget(ctx context.Context, fp string, space embedmodel.Descriptor) (string, bool, error) {
 	active, hasActive, err := ix.ActiveFingerprint(ctx)
 	if err != nil {
 		return "", false, err
 	}
+	activeMatches := hasActive && active == fp
+	if hasActive && !activeMatches && len(space.Legacy) > 0 {
+		if activeMatches, err = space.Matches(active); err != nil {
+			return "", false, fmt.Errorf("matching active generation: %w", err)
+		}
+	}
+	if activeMatches {
+		return active, true, nil
+	}
+	return fp, false, nil
+}
 
-	if hasActive && active == fp {
+// resolveBuildTarget prepares the selected generation and resets it for a full
+// rebuild, including when the generation was previously retired.
+func (ix *Index) resolveBuildTarget(
+	ctx context.Context, gen kitvec.Generation, fp string,
+	activeMatches, fullRebuild bool,
+) (target string, wasBuilding bool, err error) {
+	if activeMatches {
 		if fullRebuild {
 			if err := ix.markActiveFullRebuildPending(ctx, fp); err != nil {
 				return "", false, err
@@ -491,16 +635,22 @@ func (ix *Index) clearCompletedCorpusRevision(ctx context.Context, fp string) er
 // abandoned generation's stale coverage as BuildingError's percent instead
 // of the generation actually being built.
 //
-// This only changes state; kit's store has no API to drop a generation's
-// vec0 table, chunk map, or stamps, so an abandoned generation's rows stay
-// on disk (bloating vectors.db) until an operator rebuilds vectors.db from
-// scratch or a future kit API adds reclamation.
+// This only changes state. Retired generations keep their storage so a later
+// build can revive them (see reviveRetiredGeneration).
 func (ix *Index) retireAbandonedBuildingGenerations(ctx context.Context, keep string) error {
-	if _, err := ix.db.ExecContext(ctx,
-		`UPDATE `+ix.spec.generationsTable()+` SET state = ? WHERE state = ? AND gen_key != ?`,
-		string(sqlitevec.StateRetired), string(sqlitevec.StateBuilding), keep,
-	); err != nil {
+	generations, err := ix.store.Generations(ctx)
+	if err != nil {
 		return fmt.Errorf("retire abandoned building generations: %w", err)
+	}
+	for _, generation := range generations {
+		if generation.State != sqlitevec.StateBuilding || generation.Key == keep {
+			continue
+		}
+		if err := ix.store.SetGenerationState(
+			ctx, generation.Key, sqlitevec.StateRetired,
+		); err != nil {
+			return fmt.Errorf("retire abandoned building generation: %w", err)
+		}
 	}
 	return nil
 }
@@ -508,17 +658,13 @@ func (ix *Index) retireAbandonedBuildingGenerations(ctx context.Context, keep st
 // generationExists reports whether a generation with fingerprint fp has
 // already been registered, in any state.
 func (ix *Index) generationExists(ctx context.Context, fp string) (bool, error) {
-	var ordinal int64
-	err := ix.db.QueryRowContext(ctx,
-		`SELECT ordinal FROM `+ix.spec.generationsTable()+` WHERE gen_key = ?`, fp,
-	).Scan(&ordinal)
-	if err == sql.ErrNoRows {
-		return false, nil
-	}
+	generations, err := ix.store.Generations(ctx)
 	if err != nil {
 		return false, fmt.Errorf("check generation exists for fingerprint %s: %w", fp, err)
 	}
-	return true, nil
+	return slices.ContainsFunc(generations, func(g sqlitevec.GenerationInfo[string]) bool {
+		return g.Key == fp
+	}), nil
 }
 
 // countPending returns the total number of chunks the documents not yet
@@ -528,7 +674,7 @@ func (ix *Index) generationExists(ctx context.Context, fp string) (bool, error) 
 // in the same unit as BuildProgress.Done (chunks encoded so far); see
 // BuildProgress's doc comment for why a per-document count isn't reachable
 // from the encoder wrapper. It applies the same s.revision = d.content_hash
-// predicate generationCoverageQuery's Missing column uses, so a document
+// freshness rule kit's Coverage applies to Missing, so a document
 // whose content changed since it was last stamped (a stale revision) counts
 // as pending rather than complete — kit's Fill treats it as pending re-embed
 // for the same reason.
@@ -610,6 +756,17 @@ func (ix *Index) resetGeneration(ctx context.Context, fp string) error {
 		return fmt.Errorf("lookup generation ordinal for fingerprint %s: %w", fp, err)
 	}
 
+	if ix.spec.Name == "messages" {
+		for _, table := range []string{ix.spec.chunkTextTable(), ix.spec.reuseTable()} {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE ordinal = ?`, ordinal); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+ix.spec.MetaTable+` WHERE key = ?`, chunkTextMarker+strconv.FormatInt(ordinal, 10)); err != nil {
+			return err
+		}
+	}
+
 	vecTable := fmt.Sprintf("%s_v%d", ix.spec.VectorsPrefix, ordinal)
 	if _, err := tx.ExecContext(ctx, `DELETE FROM `+vecTable); err != nil {
 		return fmt.Errorf("clearing vec0 table: %w", err)
@@ -626,36 +783,43 @@ func (ix *Index) resetGeneration(ctx context.Context, fp string) error {
 	return nil
 }
 
-// maybeActivate activates target (retiring the previous active generation)
-// when it was a building generation whose fill just brought its coverage
-// of the mirror to zero Missing documents. It is a no-op, returning false,
-// for the active-generation top-up and full-rebuild-in-place cases, which
-// never pass wasBuilding=true.
+// maybeActivate activates target through kit's checked publication when it
+// was a building generation whose fill just covered every mirror document.
+// kit retires the previous active generation in the same transaction and
+// refuses while any document is still pending, which leaves target building.
+// It is a no-op, returning false, for the active-generation top-up and
+// full-rebuild-in-place cases, which never pass wasBuilding=true.
 func (ix *Index) maybeActivate(ctx context.Context, target string, wasBuilding bool) (bool, error) {
 	if !wasBuilding {
 		return false, nil
 	}
-	ordinal, err := ix.ordinalForFingerprint(ctx, target)
-	if err != nil {
+	if err := ix.store.Activate(ctx, target); err != nil {
+		if errors.Is(err, sqlitevec.ErrUncovered) {
+			return false, nil
+		}
 		return false, err
 	}
-	info, err := ix.GenerationByID(ctx, ordinal)
-	if err != nil {
-		return false, err
-	}
-	if info.Missing != 0 {
-		return false, nil
-	}
-	if err := ix.activateGeneration(ctx, target); err != nil {
+	if err := ix.metaDeleteUnless(ctx, activeFullRebuildKey, target); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-// activateGeneration retires whichever generation is currently active
-// (other than target, a no-op when there is none) and activates target,
-// in one transaction.
-func (ix *Index) activateGeneration(ctx context.Context, target string) error {
+// metaDeleteUnless deletes key unless it currently holds value.
+func (ix *Index) metaDeleteUnless(ctx context.Context, key, value string) error {
+	if _, err := ix.db.ExecContext(ctx,
+		`DELETE FROM `+ix.spec.MetaTable+` WHERE key = ? AND value != ?`, key, value,
+	); err != nil {
+		return fmt.Errorf("clear stale %s: %w", key, err)
+	}
+	return nil
+}
+
+// forceActivateGeneration retires whichever generation is currently active
+// (other than target) and activates target in one transaction, without kit's
+// coverage check. Operators use it through `embeddings activate --force` and
+// to reactivate a retired generation, which kit's Activate refuses.
+func (ix *Index) forceActivateGeneration(ctx context.Context, target string) error {
 	tx, err := ix.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin activate generation: %w", err)

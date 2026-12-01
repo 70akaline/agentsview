@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -81,6 +84,7 @@ func (p *liveActivityTestProvider) Parse(
 }
 
 func TestLiveActivityColdResumeAndOngoingAppend(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	dir := t.TempDir()
 	history := filepath.Join(dir, "history.jsonl")
@@ -143,7 +147,62 @@ func TestLiveActivityColdResumeAndOngoingAppend(t *testing.T) {
 	assert.Zero(t, provider.findSourceCalls)
 }
 
+func TestLiveActivityRecentSessionFollowsStoredPathMove(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1_800_000_000, 0).UTC()
+	dir := t.TempDir()
+	original := filepath.Join(dir, "rollout-original.jsonl")
+	revert := filepath.Join(dir, "rollout-revert.jsonl")
+	require.NoError(t, os.WriteFile(original, []byte("seed\n"), 0o644))
+	require.NoError(t, os.WriteFile(revert, []byte("seed\n"), 0o644))
+	stored := func(path string) LiveActivitySource {
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		return LiveActivitySource{
+			Path:          path,
+			StoredSize:    info.Size(),
+			StoredMTimeNS: info.ModTime().UnixNano(),
+			HasStoredStat: true,
+		}
+	}
+	provider := newLiveActivityTestProvider(filepath.Join(dir, "history.jsonl"))
+	storedSource := stored(original)
+	// An unknown ended_at arrives as the zero time and must still be polled.
+	recent := func(
+		context.Context, parser.AgentType, time.Time, int,
+	) ([]LiveActivityRecentSession, error) {
+		return []LiveActivityRecentSession{{
+			FullID: "codex:moved", Source: storedSource,
+		}}, nil
+	}
+	var syncCalls [][]string
+	poller := NewLiveActivityPoller([]LiveActivityTarget{{
+		Provider: provider, Hints: provider,
+	}}, nil, func(_ context.Context, paths []string) error {
+		syncCalls = append(syncCalls, append([]string(nil), paths...))
+		return nil
+	}, nil)
+	poller.SetRecentLookup(recent)
+
+	_, err := poller.PollOnce(t.Context(), now)
+	require.NoError(t, err)
+	assert.Empty(t, syncCalls, "an unchanged stored source is not synced")
+
+	// The session moves to a revert rollout that keeps growing; the old
+	// file stays on disk unchanged.
+	storedSource = stored(revert)
+	_, err = poller.PollOnce(t.Context(), now.Add(30*time.Second))
+	require.NoError(t, err)
+	assert.Empty(t, syncCalls)
+	appendFile(t, revert, "growth\n")
+	_, err = poller.PollOnce(t.Context(), now.Add(time.Minute))
+	require.NoError(t, err)
+	assert.Equal(t, [][]string{{revert}}, syncCalls,
+		"the poller must stat the session's current file, not the old one")
+}
+
 func TestLiveActivityBoundsRetriesAndExpiration(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	history := filepath.Join(t.TempDir(), "history.jsonl")
 	var records strings.Builder
@@ -182,6 +241,7 @@ func TestLiveActivityBoundsRetriesAndExpiration(t *testing.T) {
 }
 
 func TestLiveActivityHintBudgetIsGlobalAcrossSources(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	dir := t.TempDir()
 	first := filepath.Join(dir, "first.jsonl")
@@ -232,6 +292,7 @@ func TestLiveActivityHintBudgetIsGlobalAcrossSources(t *testing.T) {
 }
 
 func TestLiveActivityHintByteBudgetIsGlobalAcrossSources(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	dir := t.TempDir()
 	first := filepath.Join(dir, "first.jsonl")
@@ -278,6 +339,7 @@ func TestLiveActivityHintByteBudgetIsGlobalAcrossSources(t *testing.T) {
 }
 
 func TestLiveActivityNewHintRestartsExpiredLookupWindow(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	history := filepath.Join(t.TempDir(), "history.jsonl")
 	require.NoError(t, os.WriteFile(
@@ -309,6 +371,7 @@ func TestLiveActivityNewHintRestartsExpiredLookupWindow(t *testing.T) {
 }
 
 func TestLiveActivityOlderHintDoesNotRegressRetryTimestamp(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	history := filepath.Join(t.TempDir(), "history.jsonl")
 	require.NoError(t, os.WriteFile(
@@ -343,6 +406,7 @@ func TestLiveActivityOlderHintDoesNotRegressRetryTimestamp(t *testing.T) {
 }
 
 func TestLiveActivityRetriesHotSessionAfterLookupFailureAndMove(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	dir := t.TempDir()
 	history := filepath.Join(dir, "history.jsonl")
@@ -388,6 +452,7 @@ func TestLiveActivityRetriesHotSessionAfterLookupFailureAndMove(t *testing.T) {
 }
 
 func TestLiveActivityRetriesCanonicalRefreshWhileOldPathExists(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	dir := t.TempDir()
 	history := filepath.Join(dir, "history.jsonl")
@@ -435,6 +500,7 @@ func TestLiveActivityRetriesCanonicalRefreshWhileOldPathExists(t *testing.T) {
 }
 
 func TestLiveActivityOlderHintDoesNotRegressHotRefreshRetry(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	dir := t.TempDir()
 	history := filepath.Join(dir, "history.jsonl")
@@ -483,15 +549,16 @@ func TestLiveActivityOlderHintDoesNotRegressHotRefreshRetry(t *testing.T) {
 
 	require.Error(t, err)
 	require.NotNil(t, poller.hot["codex:active"].refreshRetry)
-	assert.Equal(
-		t, newerHint, poller.hot["codex:active"].refreshRetry.firstSeen,
+	assert.Equal(t,
+		newerHint, poller.hot["codex:active"].refreshRetry.firstSeen,
 	)
-	assert.Equal(
-		t, newerHint, poller.hot["codex:active"].refreshRetry.lastHint,
+	assert.Equal(t,
+		newerHint, poller.hot["codex:active"].refreshRetry.lastHint,
 	)
 }
 
 func TestLiveActivityRetriesHintWhoseIndexedPathIsMissing(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	dir := t.TempDir()
 	history := filepath.Join(dir, "history.jsonl")
@@ -536,6 +603,7 @@ func TestLiveActivityRetriesHintWhoseIndexedPathIsMissing(t *testing.T) {
 }
 
 func TestLiveActivityRetriesRepeatedMissingIndexedPaths(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	dir := t.TempDir()
 	history := filepath.Join(dir, "history.jsonl")
@@ -586,6 +654,7 @@ func TestLiveActivityRetriesRepeatedMissingIndexedPaths(t *testing.T) {
 func TestLiveActivityOlderReplayPreservesRetryAcrossRepeatedMissingPaths(
 	t *testing.T,
 ) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	dir := t.TempDir()
 	history := filepath.Join(dir, "history.jsonl")
@@ -642,6 +711,7 @@ func TestLiveActivityOlderReplayPreservesRetryAcrossRepeatedMissingPaths(
 }
 
 func TestLiveActivityPreservesRefreshRetryAcrossHotExpiration(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	dir := t.TempDir()
 	history := filepath.Join(dir, "history.jsonl")
@@ -681,6 +751,7 @@ func TestLiveActivityPreservesRefreshRetryAcrossHotExpiration(t *testing.T) {
 }
 
 func TestLiveActivityRefreshesCanonicalPathAndDropsMissing(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	dir := t.TempDir()
 	history := filepath.Join(dir, "history.jsonl")
@@ -720,6 +791,7 @@ func TestLiveActivityRefreshesCanonicalPathAndDropsMissing(t *testing.T) {
 }
 
 func TestLiveActivityDetectsEqualSizeMtimeSourceReplacement(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	dir := t.TempDir()
 	history := filepath.Join(dir, "history.jsonl")
@@ -768,6 +840,7 @@ func TestLiveActivityDetectsEqualSizeMtimeSourceReplacement(t *testing.T) {
 }
 
 func TestLiveActivityArchiveCardinalityDoesNotChangeWork(t *testing.T) {
+	t.Parallel()
 	small := runLiveActivityCardinalityCase(t, 10)
 	large := runLiveActivityCardinalityCase(t, 20_000)
 
@@ -781,6 +854,7 @@ func TestLiveActivityArchiveCardinalityDoesNotChangeWork(t *testing.T) {
 }
 
 func TestLiveActivityBoundsCursorMemoryAcrossManySources(t *testing.T) {
+	t.Parallel()
 	const (
 		sourceCount            = 320
 		expectedMaxCursors     = 256
@@ -824,21 +898,23 @@ func TestLiveActivityBoundsCursorMemoryAcrossManySources(t *testing.T) {
 }
 
 func TestLiveActivityRunStopsOnCancellation(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	poller := NewLiveActivityPoller(nil,
 		func(context.Context, string) (LiveActivitySource, bool, error) {
-			t.Fatal("lookup after cancellation")
+			require.FailNow(t, "lookup after cancellation")
 			return LiveActivitySource{}, false, nil
 		},
 		func(context.Context, []string) error {
-			t.Fatal("sync after cancellation")
+			require.FailNow(t, "sync after cancellation")
 			return nil
 		}, nil)
 	poller.Run(ctx)
 }
 
 func TestLiveActivityBoundsPathBytesByOldestActivity(t *testing.T) {
+	t.Parallel()
 	poller := NewLiveActivityPoller(nil, nil, nil, nil)
 	now := time.Unix(1_800_000_000, 0).UTC()
 	poller.hot["older"] = &liveActivityHotEntry{
@@ -862,6 +938,7 @@ func TestLiveActivityBoundsPathBytesByOldestActivity(t *testing.T) {
 }
 
 func TestLiveActivityEvictsQuiescentBeforePending(t *testing.T) {
+	t.Parallel()
 	poller := NewLiveActivityPoller(nil, nil, nil, nil)
 	now := time.Unix(1_800_000_000, 0).UTC()
 	poller.hot["older-pending"] = &liveActivityHotEntry{
@@ -885,6 +962,7 @@ func TestLiveActivityEvictsQuiescentBeforePending(t *testing.T) {
 }
 
 func TestLiveActivityDeduplicatesOverlappingHintSources(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	dir := t.TempDir()
 	firstHistory := filepath.Join(dir, "first-history.jsonl")
@@ -923,6 +1001,7 @@ func TestLiveActivityDeduplicatesOverlappingHintSources(t *testing.T) {
 }
 
 func TestLiveActivityLookupErrorDoesNotDuplicateHotEntry(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	history := filepath.Join(t.TempDir(), "history.jsonl")
 	require.NoError(t, os.WriteFile(history, []byte(hintRecord("active", now)), 0o644))
@@ -959,6 +1038,7 @@ func TestLiveActivityLookupErrorDoesNotDuplicateHotEntry(t *testing.T) {
 }
 
 func TestLiveActivityGrowthRefreshesHotExpiration(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	dir := t.TempDir()
 	history := filepath.Join(dir, "history.jsonl")
@@ -994,6 +1074,7 @@ func TestLiveActivityGrowthRefreshesHotExpiration(t *testing.T) {
 }
 
 func TestLiveActivityOlderHintReplayPreservesObservedGrowth(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	dir := t.TempDir()
 	history := filepath.Join(dir, "history.jsonl")
@@ -1044,6 +1125,7 @@ func TestLiveActivityOlderHintReplayPreservesObservedGrowth(t *testing.T) {
 }
 
 func TestLiveActivityStopsAfterHintReadCancellation(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	dir := t.TempDir()
 	var sources []parser.ActivityHintSource
@@ -1063,10 +1145,10 @@ func TestLiveActivityStopsAfterHintReadCancellation(t *testing.T) {
 		Hints:    decoder,
 		Sources:  sources,
 	}}, func(context.Context, string) (LiveActivitySource, bool, error) {
-		t.Fatal("lookup after hint cancellation")
+		require.FailNow(t, "lookup after hint cancellation")
 		return LiveActivitySource{}, false, nil
 	}, func(context.Context, []string) error {
-		t.Fatal("sync after hint cancellation")
+		require.FailNow(t, "sync after hint cancellation")
 		return nil
 	}, nil)
 
@@ -1080,6 +1162,7 @@ func TestLiveActivityStopsAfterHintReadCancellation(t *testing.T) {
 }
 
 func TestLiveActivityStopsAfterLookupCancellation(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	dir := t.TempDir()
 	history := filepath.Join(dir, "history.jsonl")
@@ -1113,6 +1196,7 @@ func TestLiveActivityStopsAfterLookupCancellation(t *testing.T) {
 }
 
 func TestLiveActivityThrottlesErrorsWithoutRecordContent(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0).UTC()
 	history := filepath.Join(t.TempDir(), "history.jsonl")
 	require.NoError(t, os.Mkdir(history, 0o755))
@@ -1152,6 +1236,7 @@ func runLiveActivityCardinalityCase(
 	unrelated int,
 ) LiveActivityPollStats {
 	t.Helper()
+
 	now := time.Unix(1_800_000_000, 0).UTC()
 	dir := t.TempDir()
 	for i := range unrelated {
@@ -1189,9 +1274,65 @@ func withoutHintBytes(stats LiveActivityPollStats) LiveActivityPollStats {
 
 func appendFile(t *testing.T, path string, content string) {
 	t.Helper()
+
 	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
 	require.NoError(t, err)
 	_, err = file.WriteString(content)
 	require.NoError(t, err)
 	require.NoError(t, file.Close())
+}
+
+func TestLiveActivityRunFollowsOwnerGap(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		provider := newLiveActivityTestProvider(filepath.Join(t.TempDir(), "history.jsonl"))
+		poller := NewLiveActivityPoller([]LiveActivityTarget{{
+			Provider: provider,
+			Hints:    provider,
+		}}, nil, nil, nil)
+		start := time.Now()
+		var polls []time.Duration
+		poller.SetRecentLookup(func(
+			context.Context, parser.AgentType, time.Time, int,
+		) ([]LiveActivityRecentSession, error) {
+			polls = append(polls, time.Since(start))
+			return nil, nil
+		})
+		var gap atomic.Int64
+		gap.Store(int64(10 * time.Minute))
+		poller.SetGap(func() time.Duration { return time.Duration(gap.Load()) })
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			poller.Run(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		time.Sleep(25 * time.Minute)
+		synctest.Wait()
+		assert.Equal(t, []time.Duration{0, 10 * time.Minute, 20 * time.Minute}, polls,
+			"a background gap skips the ticks in between")
+
+		gap.Store(0)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		assert.Equal(t, []time.Duration{
+			0, 10 * time.Minute, 20 * time.Minute,
+			25*time.Minute + 30*time.Second, 26 * time.Minute,
+		}, polls, "no gap polls on every tick")
+
+		gap.Store(math.MaxInt64)
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		assert.Len(t, polls, 5, "a paused owner stops polling")
+
+		poller.PollNow(t.Context())
+		assert.Len(t, polls, 6, "a reader's poll does not wait for the gap")
+		poller.PollNow(t.Context())
+		assert.Len(t, polls, 6, "readers poll no more often than the ticker")
+	})
 }

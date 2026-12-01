@@ -28,8 +28,8 @@ func invalidRecallEvidencef(format string, args ...any) error {
 }
 
 func isRecallEvidenceValidationError(err error) bool {
-	var validationErr *recallEvidenceValidationError
-	return errors.As(err, &validationErr)
+	_, hasValidationErr := errors.AsType[*recallEvidenceValidationError](err)
+	return hasValidationErr
 }
 
 const (
@@ -132,12 +132,6 @@ type RecallEvidenceSelectionMetadata struct {
 	ToolUseIDs             []string `json:"tool_use_ids,omitempty"`
 }
 
-type recallEvidenceQueryer interface {
-	QueryContext(
-		context.Context, string, ...any,
-	) (*sql.Rows, error)
-}
-
 // BuildRecallEvidenceWindow loads an exact, gap-free transcript range and
 // fingerprints the representation the host may supply to an extractor.
 func (db *DB) BuildRecallEvidenceWindow(
@@ -173,7 +167,7 @@ func (db *DB) BuildRecallEvidenceWindow(
 
 func buildRecallEvidenceWindow(
 	ctx context.Context,
-	queryer recallEvidenceQueryer,
+	queryer messageRowsQuerier,
 	sessionID string,
 	messageStartOrdinal int,
 	messageEndOrdinal int,
@@ -213,6 +207,7 @@ func buildRecallEvidenceWindow(
 			err,
 		)
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var message RecallEvidenceWindowMessage
 		if err := rows.Scan(
@@ -283,6 +278,7 @@ func buildRecallEvidenceWindow(
 			err,
 		)
 	}
+	defer toolRows.Close()
 	allowedToolUseIDs := make(map[string]struct{})
 	for toolRows.Next() {
 		var ordinal int
@@ -695,6 +691,15 @@ func reconcileRecallEvidenceForSessionTx(
 			}
 			continue
 		}
+		// The digest already matches. Rewriting unchanged pointers would fire
+		// the evidence trigger and invalidate open bounded-list cursors.
+		if startOrdinal == group.key.messageStartOrdinal && endOrdinal == group.key.messageEndOrdinal &&
+			metadata.MessageStartSourceUUID == group.key.messageStartSourceID && metadata.MessageEndSourceUUID == group.key.messageEndSourceID {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE recall_entries SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?`, group.key.entryID); err != nil {
+			return fmt.Errorf("updating reconciled recall entry %s: %w", group.key.entryID, err)
+		}
 		for _, evidenceID := range group.evidenceIDs {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE recall_evidence
@@ -865,6 +870,7 @@ func reconcileAllRecallEvidenceTx(
 	if err != nil {
 		return fmt.Errorf("querying recall evidence sessions: %w", err)
 	}
+	defer rows.Close()
 	var sessionIDs []string
 	for rows.Next() {
 		var sessionID string

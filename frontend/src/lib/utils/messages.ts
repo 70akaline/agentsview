@@ -1,4 +1,4 @@
-import type { Message } from "../api/types.js";
+import type { DbMessage as Message } from "../api/generated/index.js";
 
 const SYSTEM_MSG_PREFIXES = [
   "This session is being continued",
@@ -12,21 +12,49 @@ const SYSTEM_MSG_PREFIXES = [
 
 const SYSTEM_REMINDER_OPEN_TAG = "<system-reminder>";
 const SYSTEM_REMINDER_CLOSE_TAG = "</system-reminder>";
+// Preview-only: matches the bare open tag and the attributed form
+// (`<system-reminder data-role="user-context">`) that clients write
+// when they inject per-turn context as the first user message. The
+// literal constants above stay the classification matcher.
+const SYSTEM_REMINDER_OPEN_TAG_RE = /^<system-reminder(?:\s[^>]*)?>/;
 
 const LEGACY_GOAL_CONTEXT_PREFIX = "<goal_context>";
 const CODEX_INTERNAL_CONTEXT_TAG_PREFIX = "<codex_internal_context";
 const GOAL_CONTEXT_SOURCE_ATTR_RE = /(?:^|\s)source="goal"(?:\s|\/|$)/;
 
-// Subtypes the Claude parser promotes into visible system messages
-// that the SPA renders via SystemBoundaryCard. These must pass
-// through the MessageList filter even though is_system=true.
+export const HOOK_SUBTYPES = new Set([
+  "hook_success",
+  "hook_additional_context",
+  "hook_cancelled",
+  "stop_hook_summary",
+]);
+
+/** Subtype of a Pi `/skill:NAME` expansion stored as its own system row. */
+export const SKILL_INVOCATION_SUBTYPE = "skill_invocation";
+
+// Subtypes the parsers promote into visible system messages. Most render via
+// SystemBoundaryCard; skill_invocation renders as an ordinary message row
+// (see isSkillInvocationMessage). These must pass through the MessageList
+// filter even though is_system=true.
 const VISIBLE_SYSTEM_SUBTYPES = new Set([
+  SKILL_INVOCATION_SUBTYPE,
   "continuation",
   "resume",
   "interrupted",
   "task_notification",
   "stop_hook",
+  "peer_message",
+  ...HOOK_SUBTYPES,
 ]);
+
+/**
+ * Reports whether the message is a skill expansion row. It stays on role
+ * "user" but is not a prompt; the transcript renders its
+ * `[Skill: NAME]...[/Skill]` content as a collapsed skill block.
+ */
+export function isSkillInvocationMessage(m: Message): boolean {
+  return m.is_system === true && m.source_subtype === SKILL_INVOCATION_SUBTYPE;
+}
 
 /**
  * Reports whether the transcript renders this message as a system boundary
@@ -37,7 +65,18 @@ const VISIBLE_SYSTEM_SUBTYPES = new Set([
 export function isSystemBoundaryMessage(m: Message): m is Message & { source_subtype: string } {
   if (m.is_compact_boundary) return false;
   if (!m.is_system) return false;
+  if (isSkillInvocationMessage(m)) return false;
   return !!m.source_subtype && m.source_subtype !== "compact_boundary";
+}
+
+/** Reports whether the message carries imported hook output. */
+export function isHookSuccessMessage(m: Message): boolean {
+  return (
+    m.is_system === true &&
+    !!m.source_subtype &&
+    HOOK_SUBTYPES.has(m.source_subtype) &&
+    m.source_type === (m.source_subtype === "stop_hook_summary" ? "system" : "attachment")
+  );
 }
 
 /**
@@ -46,9 +85,11 @@ export function isSystemBoundaryMessage(m: Message): m is Message & { source_sub
  * then falls back to prefix detection for parsers that don't set it.
  *
  * Compact boundary messages and promoted system-subtype messages
- * (continuation, resume, interrupted, task_notification, stop_hook)
+ * (continuation, resume, interrupted, task_notification, stop_hook,
+ * peer_message)
  * are system-flagged but rendered as dividers/cards, so they are
- * kept visible here.
+ * kept visible here. Hook output rows are system-flagged too and are
+ * rendered as their own card, so they stay visible as well.
  */
 export function isSystemMessage(m: Message): boolean {
   if (m.is_compact_boundary) return false;
@@ -79,6 +120,28 @@ function stripLeadingReminderBlocks(content: string): {
   return { remainder: rest, stripped };
 }
 
+/**
+ * Removes leading `<system-reminder>` envelopes from preview text,
+ * including the attributed form the literal matcher above misses.
+ * Returns `content` unchanged when nothing was stripped, when an
+ * envelope is unclosed, or when the envelopes are the whole message,
+ * so a truncated tag and a context-only message both keep a
+ * non-empty label instead of collapsing to "".
+ */
+function stripLeadingReminderEnvelopes(content: string): string {
+  let rest = content.trimStart();
+  let stripped = false;
+  for (;;) {
+    const open = SYSTEM_REMINDER_OPEN_TAG_RE.exec(rest);
+    if (!open) break;
+    const closeIdx = rest.indexOf(SYSTEM_REMINDER_CLOSE_TAG, open[0].length);
+    if (closeIdx < 0) return content;
+    rest = rest.slice(closeIdx + SYSTEM_REMINDER_CLOSE_TAG.length).trimStart();
+    stripped = true;
+  }
+  return stripped && rest.length > 0 ? rest : content;
+}
+
 function isGoalContextMessage(trimmedContent: string): boolean {
   if (trimmedContent.startsWith(LEGACY_GOAL_CONTEXT_PREFIX)) {
     return true;
@@ -95,7 +158,8 @@ function isGoalContextMessage(trimmedContent: string): boolean {
 }
 
 export interface MessagePreview {
-  /** Display text, with Claude Code shell-shortcut wrappers
+  /** Display text, with leading system-reminder envelopes removed and
+   *  Claude Code shell-shortcut wrappers
    *  replaced: `<bash-input>cmd</bash-input>` becomes `!cmd`,
    *  stdout/stderr are unwrapped. */
   text: string;
@@ -106,8 +170,9 @@ export interface MessagePreview {
 }
 
 /**
- * Build a one-line preview of a session's first message, replacing
- * Claude Code's shell-shortcut wrappers with the human-typed form
+ * Build a one-line preview of a session's first message.
+ * A leading `<system-reminder>` envelope, bare or attributed, is dropped first.
+ * Claude Code's shell-shortcut wrappers are replaced with the human-typed form
  * and flagging whether the original was a shell shortcut so the
  * caller can render the label as code.
  *
@@ -116,13 +181,39 @@ export interface MessagePreview {
  */
 export function previewMessage(text: string | null | undefined): MessagePreview {
   if (!text) return { text: "", isShell: false };
-  const isShell = /<bash-(?:input|stdout|stderr)>/.test(text);
-  const out = text
+  const source = stripLeadingReminderEnvelopes(text);
+  const isShell = /<bash-(?:input|stdout|stderr)>/.test(source);
+  const out = source
     .replace(/<bash-input>([\s\S]*?)<\/bash-input>/g, (_, cmd: string) => `!${cmd.trim()}`)
     .replace(/<bash-(?:stdout|stderr)>([\s\S]*?)<\/bash-(?:stdout|stderr)>/g, (_, body: string) =>
       body.trim(),
     );
+  if (source !== text && !out.trim()) {
+    const originalIsShell = /<bash-(?:input|stdout|stderr)>/.test(text);
+    const originalOut = text
+      .replace(/<bash-input>([\s\S]*?)<\/bash-input>/g, (_, cmd: string) => `!${cmd.trim()}`)
+      .replace(/<bash-(?:stdout|stderr)>([\s\S]*?)<\/bash-(?:stdout|stderr)>/g, (_, body: string) =>
+        body.trim(),
+      );
+    return { text: originalOut, isShell: originalIsShell };
+  }
   return { text: out, isShell };
+}
+
+// Claude Code stores a shell shortcut's output as its own user row that
+// opens with its stdout or stderr block.
+const SHELL_OUTPUT_START_RE = /^\s*<bash-(?:stdout|stderr)>/;
+
+/**
+ * Reports whether a message is a prompt someone typed: not injected
+ * context, tool output stored on the user role, shell output, or a
+ * boundary card.
+ */
+export function isPromptMessage(m: Message): boolean {
+  if (m.role !== "user" || m.is_compact_boundary || m.is_system) return false;
+  if (m.source_subtype === "tool_result") return false;
+  if (SHELL_OUTPUT_START_RE.test(stripLeadingReminderEnvelopes(m.content))) return false;
+  return !isSystemMessage(m) && !isSystemBoundaryMessage(m);
 }
 
 /** Plain-text variant of `previewMessage` for non-visual callers

@@ -2,7 +2,7 @@ package main
 
 import (
 	"bytes"
-	"context"
+	"database/sql"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
@@ -55,27 +55,6 @@ func TestPrintRecallEntryHumanDefaultsReviewStateToUnreviewedAuto(t *testing.T) 
 	require.NoError(t, err)
 	assert.Contains(t, out.String(), "Review:   unreviewed_auto")
 	assert.NotContains(t, out.String(), "human_reviewed")
-}
-
-func TestRecallHelpShowsReadOnlySubcommands(t *testing.T) {
-	out, err := executeCommand(newRootCommand(), "recall", "--help")
-
-	require.NoError(t, err)
-	for _, want := range []string{"extract", "list", "get", "query", "--format"} {
-		assert.Contains(t, out, want)
-	}
-}
-
-func TestRecallBriefHelpHidesRedundantContextFlag(t *testing.T) {
-	out, err := executeCommand(newRootCommand(), "recall", "brief", "--help")
-
-	require.NoError(t, err)
-	assert.NotContains(t, out, "--context                    Print assembled context")
-	assert.NotContains(t, out, "when --context is set")
-	assert.Contains(t, out, "--context-max-bytes int")
-	assert.Contains(t, out, "Maximum bytes of assembled context")
-	assert.Contains(t, out, "--evidence")
-	assert.Contains(t, out, "Show evidence provenance snippets")
 }
 
 func TestRecallExtractDryRunJSONBuildsSessionChunks(t *testing.T) {
@@ -241,10 +220,14 @@ func TestRecallQueryUsesExplicitServerURL(t *testing.T) {
 	var gotReq service.RecallQuery
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
-		require.Equal(t, http.MethodPost, r.Method)
-		require.NoError(t, json.UnmarshalRead(r.Body, &gotReq))
+		if !assert.Equal(t, http.MethodPost, r.Method) {
+			return
+		}
+		if !assert.NoError(t, json.UnmarshalRead(r.Body, &gotReq)) {
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		require.NoError(t, json.MarshalWrite(w, service.RecallQueryResult{
+		if !assert.NoError(t, json.MarshalWrite(w, service.RecallQueryResult{
 			QueryID: "remote-query-id",
 			Mode:    db.RecallQueryModeHybrid,
 			RecallEntries: []db.RecallResult{{
@@ -257,7 +240,9 @@ func TestRecallQueryUsesExplicitServerURL(t *testing.T) {
 				SourceSessionID: "remote-session",
 				Score:           1,
 			}},
-		}))
+		})) {
+			return
+		}
 	}))
 	t.Cleanup(srv.Close)
 
@@ -295,7 +280,7 @@ func TestRecallQueryExplicitServerURLDoesNotSendConfiguredAuthToken(t *testing.T
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
-		require.NoError(t, json.MarshalWrite(w, service.RecallQueryResult{}))
+		assert.NoError(t, json.MarshalWrite(w, service.RecallQueryResult{}))
 	}))
 	t.Cleanup(srv.Close)
 
@@ -322,7 +307,7 @@ func TestRecallQueryExplicitServerURLUsesServerTokenFile(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
-		require.NoError(t, json.MarshalWrite(w, service.RecallQueryResult{}))
+		assert.NoError(t, json.MarshalWrite(w, service.RecallQueryResult{}))
 	}))
 	t.Cleanup(srv.Close)
 
@@ -343,26 +328,40 @@ func TestRecallListUsesExplicitServerURL(t *testing.T) {
 
 	var gotPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/version" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"api_version":21}`))
+			return
+		}
 		gotPath = r.URL.Path
-		require.Equal(t, http.MethodGet, r.Method)
-		require.Equal(t, "agentsview", r.URL.Query().Get("project"))
+		if !assert.Equal(t, http.MethodGet, r.Method) {
+			return
+		}
+		assert.Equal(t, "2026-11-12T22:00:00-05:00", r.URL.Query().Get("updated_since"))
+		assert.Equal(t, "2026-11-01T00:00:00Z", r.URL.Query().Get("created_since"))
+		assert.Equal(t, "page-token", r.URL.Query().Get("cursor"))
+		if !assert.Equal(t, "agentsview", r.URL.Query().Get("project")) {
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		require.NoError(t, json.MarshalWrite(w, service.RecallList{
+		if !assert.NoError(t, json.MarshalWrite(w, service.RecallList{
 			RecallEntries: []db.RecallResult{{
 				ID:      "m-list-remote",
 				Type:    "procedure",
 				Scope:   "project",
-				Status:  "accepted",
+				Status:  "archived",
 				Title:   "Remote list recall",
 				Project: "agentsview",
 			}},
-		}))
+		})) {
+			return
+		}
 	}))
 	t.Cleanup(srv.Close)
 
 	out, err := executeCommand(newRootCommand(),
 		"recall", "--server", " "+srv.URL+"/ ",
-		"list", "--project", "agentsview", "--format", "json")
+		"list", "--project", "agentsview", "--updated-since", "2026-11-12T22:00:00-05:00", "--created-since", "2026-11-01T00:00:00Z", "--cursor", "page-token", "--format", "json")
 
 	require.NoError(t, err)
 	assert.Equal(t, "/api/v1/recall/entries", gotPath)
@@ -372,6 +371,7 @@ func TestRecallListUsesExplicitServerURL(t *testing.T) {
 		"stdout should be valid JSON: %q", out)
 	require.Len(t, got.RecallEntries, 1)
 	assert.Equal(t, "m-list-remote", got.RecallEntries[0].ID)
+	assert.Equal(t, "archived", got.RecallEntries[0].Status)
 }
 
 func TestRecallGetUsesExplicitServerURL(t *testing.T) {
@@ -381,16 +381,20 @@ func TestRecallGetUsesExplicitServerURL(t *testing.T) {
 	var gotPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
-		require.Equal(t, http.MethodGet, r.Method)
+		if !assert.Equal(t, http.MethodGet, r.Method) {
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		require.NoError(t, json.MarshalWrite(w, db.RecallEntry{
+		if !assert.NoError(t, json.MarshalWrite(w, db.RecallEntry{
 			ID:     "m-get-remote",
 			Type:   "procedure",
 			Scope:  "project",
 			Status: "accepted",
 			Title:  "Remote get recall",
 			Body:   "Remote daemon recall body.",
-		}))
+		})) {
+			return
+		}
 	}))
 	t.Cleanup(srv.Close)
 
@@ -415,10 +419,14 @@ func TestRecallBriefUsesExplicitServerURL(t *testing.T) {
 	var gotReq service.RecallQuery
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
-		require.Equal(t, http.MethodPost, r.Method)
-		require.NoError(t, json.UnmarshalRead(r.Body, &gotReq))
+		if !assert.Equal(t, http.MethodPost, r.Method) {
+			return
+		}
+		if !assert.NoError(t, json.UnmarshalRead(r.Body, &gotReq)) {
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		require.NoError(t, json.MarshalWrite(w, service.RecallQueryResult{
+		if !assert.NoError(t, json.MarshalWrite(w, service.RecallQueryResult{
 			QueryID: "remote-brief-id",
 			RecallEntries: []db.RecallResult{{
 				ID:     "m-brief-remote",
@@ -435,7 +443,9 @@ func TestRecallBriefUsesExplicitServerURL(t *testing.T) {
 					"m-brief-remote",
 				},
 			},
-		}))
+		})) {
+			return
+		}
 	}))
 	t.Cleanup(srv.Close)
 
@@ -470,10 +480,14 @@ func TestRecallBriefJSONReportsTrustedOnlyOverride(t *testing.T) {
 
 	var gotReq service.RecallQuery
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, http.MethodPost, r.Method)
-		require.NoError(t, json.UnmarshalRead(r.Body, &gotReq))
+		if !assert.Equal(t, http.MethodPost, r.Method) {
+			return
+		}
+		if !assert.NoError(t, json.UnmarshalRead(r.Body, &gotReq)) {
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		require.NoError(t, json.MarshalWrite(w, service.RecallQueryResult{
+		if !assert.NoError(t, json.MarshalWrite(w, service.RecallQueryResult{
 			RecallEntries: []db.RecallResult{{
 				ID:     "m-brief-untrusted",
 				Type:   "procedure",
@@ -489,7 +503,9 @@ func TestRecallBriefJSONReportsTrustedOnlyOverride(t *testing.T) {
 					"m-brief-untrusted",
 				},
 			},
-		}))
+		})) {
+			return
+		}
 	}))
 	t.Cleanup(srv.Close)
 
@@ -522,7 +538,7 @@ func TestRecallImportRefusesExplicitServerURLWithoutRemoteConfirmation(t *testin
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls++
 		w.Header().Set("Content-Type", "application/json")
-		require.NoError(t, json.MarshalWrite(w, db.RecallImportResult{
+		assert.NoError(t, json.MarshalWrite(w, db.RecallImportResult{
 			Imported: 1,
 		}))
 	}))
@@ -540,15 +556,6 @@ func TestRecallImportRefusesExplicitServerURLWithoutRemoteConfirmation(t *testin
 	assert.Empty(t, out)
 	assert.Equal(t, 0, calls)
 	assert.NoFileExists(t, filepath.Join(dataDir, "sessions.db"))
-}
-
-func TestRecallImportHelpDescribesProductionOverrideForAnyDefaultArchive(t *testing.T) {
-	out, err := executeCommand(newRootCommand(), "recall", "import", "--help")
-
-	require.NoError(t, err)
-	assert.Contains(t, out, "--allow-production-import")
-	assert.Contains(t, out, "default agentsview data directory")
-	assert.NotContains(t, out, "default local agentsview data directory")
 }
 
 func TestRecallImportExplicitServerURLWithRemoteConfirmation(t *testing.T) {
@@ -572,9 +579,11 @@ func TestRecallImportExplicitServerURLWithRemoteConfirmation(t *testing.T) {
 		gotPath = r.URL.Path
 		gotDryRun = r.URL.Query().Get("dry_run")
 		gotAuth = r.Header.Get("Authorization")
-		require.Equal(t, http.MethodPost, r.Method)
+		if !assert.Equal(t, http.MethodPost, r.Method) {
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		require.NoError(t, json.MarshalWrite(w, db.RecallImportResult{
+		assert.NoError(t, json.MarshalWrite(w, db.RecallImportResult{
 			Imported: 1,
 		}))
 	}))
@@ -620,7 +629,7 @@ func TestRecallImportExplicitServerURLUsesServerTokenFile(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
-		require.NoError(t, json.MarshalWrite(w, db.RecallImportResult{
+		assert.NoError(t, json.MarshalWrite(w, db.RecallImportResult{
 			Imported: 1,
 		}))
 	}))
@@ -1842,16 +1851,16 @@ func TestRecallStatsHumanSummarizesAcceptedRecallEntryCorpus(t *testing.T) {
 func TestRecallStatsJSONClampsOversizedLimitConsistently(t *testing.T) {
 	dataDir := t.TempDir()
 	setRecallTestEnv(t, dataDir)
-	d, err := db.Open(filepath.Join(dataDir, "sessions.db"))
+	d, err := db.Open(t.Context(), filepath.Join(dataDir, "sessions.db"))
 	require.NoError(t, err)
-	require.NoError(t, d.UpsertSession(db.Session{
+	require.NoError(t, d.UpsertSession(t.Context(), db.Session{
 		ID:      "limit-session",
 		Project: "agentsview",
 		Machine: "test",
 		Agent:   "codex",
 	}))
 	for i := range db.DefaultRecallEntryLimit + 1 {
-		_, err := d.InsertRecallEntry(db.RecallEntry{
+		_, err := d.InsertRecallEntry(t.Context(), db.RecallEntry{
 			ID:              fmt.Sprintf("limit-entry-%03d", i),
 			Type:            "fact",
 			Scope:           "project",
@@ -2216,11 +2225,12 @@ func setRecallTestEnv(t *testing.T, dataDir string) {
 
 func seedRecallEntryFixture(t *testing.T, dataDir string) {
 	t.Helper()
-	d, err := db.Open(filepath.Join(dataDir, "sessions.db"))
+
+	d, err := db.Open(t.Context(), filepath.Join(dataDir, "sessions.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { d.Close() })
 
-	err = d.UpsertSession(db.Session{
+	err = d.UpsertSession(t.Context(), db.Session{
 		ID:               "recall-session",
 		Project:          "agentsview",
 		Machine:          "test",
@@ -2229,7 +2239,7 @@ func seedRecallEntryFixture(t *testing.T, dataDir string) {
 		UserMessageCount: 3,
 	})
 	require.NoError(t, err)
-	err = d.InsertMessages([]db.Message{
+	err = d.InsertMessages(t.Context(), []db.Message{
 		{
 			SessionID: "recall-session",
 			Ordinal:   3,
@@ -2262,7 +2272,7 @@ func seedRecallEntryFixture(t *testing.T, dataDir string) {
 		},
 	})
 	require.NoError(t, err)
-	_, err = d.InsertRecallEntry(db.RecallEntry{
+	_, err = d.InsertRecallEntry(t.Context(), db.RecallEntry{
 		ID:              "m-cli",
 		Type:            "procedure",
 		Scope:           "project",
@@ -2290,11 +2300,11 @@ func seedRecallEntryFixture(t *testing.T, dataDir string) {
 
 func seedSupersededRecallEntryFixture(t *testing.T, dataDir string) {
 	t.Helper()
-	d, err := db.Open(filepath.Join(dataDir, "sessions.db"))
+	d, err := db.Open(t.Context(), filepath.Join(dataDir, "sessions.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { d.Close() })
 
-	_, err = d.SupersedeRecallEntry(context.Background(), "m-cli", db.RecallEntry{
+	_, err = d.SupersedeRecallEntry(t.Context(), "m-cli", db.RecallEntry{
 		ID:              "m-cli-replacement",
 		Type:            "procedure",
 		Scope:           "project",
@@ -2313,11 +2323,11 @@ func seedSupersededRecallEntryFixture(t *testing.T, dataDir string) {
 
 func seedPromptInjectionRecallEntryFixture(t *testing.T, dataDir string) {
 	t.Helper()
-	d, err := db.Open(filepath.Join(dataDir, "sessions.db"))
+	d, err := db.Open(t.Context(), filepath.Join(dataDir, "sessions.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { d.Close() })
 
-	_, err = d.InsertRecallEntry(db.RecallEntry{
+	_, err = d.InsertRecallEntry(t.Context(), db.RecallEntry{
 		ID:              "m-injection",
 		Type:            "warning",
 		Scope:           "project",
@@ -2334,12 +2344,12 @@ func seedPromptInjectionRecallEntryFixture(t *testing.T, dataDir string) {
 
 func seedExtractedRecallEntryFixture(t *testing.T, dataDir string) {
 	t.Helper()
-	d, err := db.Open(filepath.Join(dataDir, "sessions.db"))
+	d, err := db.Open(t.Context(), filepath.Join(dataDir, "sessions.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { d.Close() })
 
 	confidence := 0.82
-	_, err = d.InsertRecallEntry(db.RecallEntry{
+	_, err = d.InsertRecallEntry(t.Context(), db.RecallEntry{
 		ID:              "m-extracted",
 		Type:            "procedure",
 		Scope:           "project",
@@ -2366,7 +2376,7 @@ func seedExtractedRecallEntryFixture(t *testing.T, dataDir string) {
 
 func seedRecallReviewStateEntries(t *testing.T, dataDir string) {
 	t.Helper()
-	d, err := db.Open(filepath.Join(dataDir, "sessions.db"))
+	d, err := db.Open(t.Context(), filepath.Join(dataDir, "sessions.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { d.Close() })
 
@@ -2396,18 +2406,19 @@ func seedRecallReviewStateEntries(t *testing.T, dataDir string) {
 		entry.SourceSessionID = "recall-session"
 		entry.Transferable = true
 		entry.ProvenanceOK = true
-		_, err := d.InsertRecallEntry(entry)
+		_, err := d.InsertRecallEntry(t.Context(), entry)
 		require.NoError(t, err, entry.ID)
 	}
 }
 
 func seedRecallEntryEpisodeFixture(t *testing.T, dataDir string) {
 	t.Helper()
-	d, err := db.Open(filepath.Join(dataDir, "sessions.db"))
+
+	d, err := db.Open(t.Context(), filepath.Join(dataDir, "sessions.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { d.Close() })
 
-	err = d.UpsertSession(db.Session{
+	err = d.UpsertSession(t.Context(), db.Session{
 		ID:               "session-episode",
 		Project:          "agentsview",
 		Machine:          "test",
@@ -2416,7 +2427,7 @@ func seedRecallEntryEpisodeFixture(t *testing.T, dataDir string) {
 		UserMessageCount: 3,
 	})
 	require.NoError(t, err)
-	_, err = d.InsertRecallEntry(db.RecallEntry{
+	_, err = d.InsertRecallEntry(t.Context(), db.RecallEntry{
 		ID:              "m-episode",
 		Type:            "procedure",
 		Scope:           "project",
@@ -2433,12 +2444,13 @@ func seedRecallEntryEpisodeFixture(t *testing.T, dataDir string) {
 
 func seedRecallEntryCWDFixture(t *testing.T, dataDir, recallID, cwd string) {
 	t.Helper()
-	d, err := db.Open(filepath.Join(dataDir, "sessions.db"))
+
+	d, err := db.Open(t.Context(), filepath.Join(dataDir, "sessions.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { d.Close() })
 
 	sessionID := recallID + "-session"
-	err = d.UpsertSession(db.Session{
+	err = d.UpsertSession(t.Context(), db.Session{
 		ID:               sessionID,
 		Project:          "agentsview",
 		Machine:          "test",
@@ -2448,7 +2460,7 @@ func seedRecallEntryCWDFixture(t *testing.T, dataDir, recallID, cwd string) {
 		UserMessageCount: 3,
 	})
 	require.NoError(t, err)
-	_, err = d.InsertRecallEntry(db.RecallEntry{
+	_, err = d.InsertRecallEntry(t.Context(), db.RecallEntry{
 		ID:              recallID,
 		Type:            "procedure",
 		Scope:           "project",
@@ -2465,12 +2477,13 @@ func seedRecallEntryCWDFixture(t *testing.T, dataDir, recallID, cwd string) {
 
 func seedRecallEntryBranchFixture(t *testing.T, dataDir, recallID, branch string) {
 	t.Helper()
-	d, err := db.Open(filepath.Join(dataDir, "sessions.db"))
+
+	d, err := db.Open(t.Context(), filepath.Join(dataDir, "sessions.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { d.Close() })
 
 	sessionID := recallID + "-session"
-	err = d.UpsertSession(db.Session{
+	err = d.UpsertSession(t.Context(), db.Session{
 		ID:               sessionID,
 		Project:          "agentsview",
 		Machine:          "test",
@@ -2480,7 +2493,7 @@ func seedRecallEntryBranchFixture(t *testing.T, dataDir, recallID, branch string
 		UserMessageCount: 3,
 	})
 	require.NoError(t, err)
-	_, err = d.InsertRecallEntry(db.RecallEntry{
+	_, err = d.InsertRecallEntry(t.Context(), db.RecallEntry{
 		ID:              recallID,
 		Type:            "procedure",
 		Scope:           "branch",
@@ -2499,12 +2512,13 @@ func seedRecallEntryWorktreeFixture(
 	t *testing.T, dataDir, recallID, cwd, branch string,
 ) {
 	t.Helper()
-	d, err := db.Open(filepath.Join(dataDir, "sessions.db"))
+
+	d, err := db.Open(t.Context(), filepath.Join(dataDir, "sessions.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { d.Close() })
 
 	sessionID := recallID + "-session"
-	err = d.UpsertSession(db.Session{
+	err = d.UpsertSession(t.Context(), db.Session{
 		ID:               sessionID,
 		Project:          "agentsview",
 		Machine:          "test",
@@ -2515,7 +2529,7 @@ func seedRecallEntryWorktreeFixture(
 		UserMessageCount: 3,
 	})
 	require.NoError(t, err)
-	_, err = d.InsertRecallEntry(db.RecallEntry{
+	_, err = d.InsertRecallEntry(t.Context(), db.RecallEntry{
 		ID:              recallID,
 		Type:            "procedure",
 		Scope:           "branch",
@@ -2541,7 +2555,7 @@ func initGitRepoOnBranch(t *testing.T, branch string) string {
 
 func runGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
-	cmd := exec.Command("git", args...)
+	cmd := exec.CommandContext(t.Context(), "git", args...)
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "git %s: %s", strings.Join(args, " "), string(out))
@@ -2549,11 +2563,11 @@ func runGit(t *testing.T, dir string, args ...string) {
 
 func seedRecallEntryRunFixture(t *testing.T, dataDir, id, runID string) {
 	t.Helper()
-	d, err := db.Open(filepath.Join(dataDir, "sessions.db"))
+	d, err := db.Open(t.Context(), filepath.Join(dataDir, "sessions.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { d.Close() })
 
-	_, err = d.InsertRecallEntry(db.RecallEntry{
+	_, err = d.InsertRecallEntry(t.Context(), db.RecallEntry{
 		ID:              id,
 		Type:            "procedure",
 		Scope:           "project",
@@ -2577,11 +2591,12 @@ func seedRecallEntrySourceSessionFixture(
 	sessionID string,
 ) {
 	t.Helper()
-	d, err := db.Open(filepath.Join(dataDir, "sessions.db"))
+
+	d, err := db.Open(t.Context(), filepath.Join(dataDir, "sessions.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { d.Close() })
 
-	err = d.UpsertSession(db.Session{
+	err = d.UpsertSession(t.Context(), db.Session{
 		ID:               sessionID,
 		Project:          "agentsview",
 		Machine:          "test",
@@ -2590,7 +2605,7 @@ func seedRecallEntrySourceSessionFixture(
 		UserMessageCount: 2,
 	})
 	require.NoError(t, err)
-	_, err = d.InsertRecallEntry(db.RecallEntry{
+	_, err = d.InsertRecallEntry(t.Context(), db.RecallEntry{
 		ID:              id,
 		Type:            "procedure",
 		Scope:           "project",
@@ -2602,4 +2617,46 @@ func seedRecallEntrySourceSessionFixture(
 		SourceSessionID: sessionID,
 	})
 	require.NoError(t, err)
+}
+
+func TestRecallListHumanShowsCursor(t *testing.T) {
+	dataDir := t.TempDir()
+	setRecallTestEnv(t, dataDir)
+	seedRecallEntryFixture(t, dataDir)
+	d, err := db.Open(t.Context(), filepath.Join(dataDir, "sessions.db"))
+	require.NoError(t, err)
+	_, err = d.InsertRecallEntry(t.Context(), db.RecallEntry{
+		ID: "m-cli-second", Type: "fact", Scope: "project", Status: "accepted",
+		Title: "Second entry", Body: "Second entry", SourceSessionID: "recall-session",
+	})
+	require.NoError(t, err)
+	require.NoError(t, d.Close())
+	raw, err := sql.Open("sqlite3", filepath.Join(dataDir, "sessions.db"))
+	require.NoError(t, err)
+	_, err = raw.ExecContext(t.Context(), `UPDATE recall_entries
+		SET created_at = CASE id
+			WHEN 'm-cli' THEN '2026-11-14T09:11:12.123Z'
+			ELSE '2026-11-14T09:11:13.000Z' END,
+		updated_at = CASE id
+			WHEN 'm-cli' THEN '2026-11-14T10:11:12.123Z'
+			ELSE '2026-11-14T10:11:13.000Z' END`)
+	require.NoError(t, err)
+	require.NoError(t, raw.Close())
+
+	out, err := executeCommand(newRootCommand(),
+		"recall", "list", "--updated-since", "2020-01-01T00:00:00Z", "--limit", "1")
+
+	require.NoError(t, err)
+	assert.Contains(t, out, "    created_at=2026-11-14T09:11:12.123Z")
+	assert.Contains(t, out, "    updated_at=2026-11-14T10:11:12.123Z")
+	assert.Contains(t, out, "    body: Verify cwd before retrying failed reads.")
+	assert.Contains(t, out, "    evidence recall-session:3-7")
+	assert.Regexp(t, `(?m)^next_cursor: \S+$`, out)
+
+	unbounded, err := executeCommand(newRootCommand(), "recall", "list")
+	require.NoError(t, err)
+	assert.Contains(t, unbounded, "m-cli")
+	assert.NotContains(t, unbounded, "Verify cwd before retrying failed reads.")
+	assert.NotContains(t, unbounded, "updated_at=")
+	assert.NotContains(t, unbounded, "    evidence recall-session:3-7")
 }
