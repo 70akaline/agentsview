@@ -363,7 +363,7 @@ func (p *antigravityCLIProvider) parseSessionWithStatus(
 	var userCount int
 	var startedAt, endedAt time.Time
 	for _, m := range messages {
-		if m.Role == RoleUser {
+		if m.Role == RoleUser && len(m.ToolResults) == 0 {
 			userCount++
 			if firstMessage == "" && m.Content != "" {
 				firstMessage = truncate(
@@ -559,6 +559,23 @@ func applyAntigravityBrainStepMetadata(
 	msgs := make([]ParsedMessage, len(brainSteps))
 	for i, bs := range brainSteps {
 		msg := bs.msg
+		dbMsg, hasDBStep := dbStepByIdx[bs.stepIndex]
+		if hasDBStep && dbMsg.SourceType == "GENERIC" {
+			msgs[i] = dbMsg
+			continue
+		}
+		if hasDBStep && dbMsg.SourceType == "PLANNER_RESPONSE" {
+			// Brain logs omit call IDs and stringify argument values. The
+			// SQLite planner body retains both and separates reply from thought.
+			msg.Content = dbMsg.Content
+			msg.ContentLength = dbMsg.ContentLength
+			msg.ToolCalls = dbMsg.ToolCalls
+			msg.HasToolUse = dbMsg.HasToolUse
+			if msg.ThinkingText == "" {
+				msg.ThinkingText = dbMsg.ThinkingText
+				msg.HasThinking = dbMsg.HasThinking
+			}
+		}
 		msgs[i] = msg
 		if msg.Role != RoleAssistant {
 			continue
@@ -566,7 +583,7 @@ func applyAntigravityBrainStepMetadata(
 		if !msg.Timestamp.IsZero() {
 			brainTimeByIdx[bs.stepIndex] = msg.Timestamp
 		}
-		if dbMsg, ok := dbStepByIdx[bs.stepIndex]; ok {
+		if hasDBStep {
 			if msg.Model == "" && dbMsg.Model != "" {
 				msg.Model = dbMsg.Model
 			}
@@ -609,7 +626,7 @@ func mergeAntigravityDBHistoryMessages(
 	userCount := 0
 	unmatchedTypedPrompt := false
 	for _, msg := range dbMessages {
-		if msg.Role == RoleUser {
+		if msg.Role == RoleUser && len(msg.ToolResults) == 0 {
 			if msg.antigravityTypedPrompt && userCount < len(history) && normalizedAntigravityPrompt(msg.Content) != normalizedAntigravityPrompt(history[userCount].Content) {
 				unmatchedTypedPrompt = true
 			}

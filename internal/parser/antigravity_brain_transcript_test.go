@@ -163,11 +163,28 @@ func TestAntigravityBrainTranscriptFoldsIntoItsDBSession(t *testing.T) {
 
 	results := parseAntigravitySources(t, provider, sources)
 	require.Len(t, results, 1, "one session, not two")
-	assert.Equal(t, baseline[0].Session.MessageCount+4,
+	assert.Equal(t, 5,
 		results[0].Session.MessageCount,
-		"the transcript's entries join the database session")
+		"matching step indices are merged, with the separate plan artifact retained")
 	assert.Equal(t, baseline[0].Session.ID, results[0].Session.ID,
 		"the session keeps its conversation id")
+}
+
+func TestAntigravityBrainTranscriptGenericIsToolOutput(t *testing.T) {
+	root := t.TempDir()
+	id := "04385df3-99c4-4772-81a9-24fb6508046a"
+	path := testjsonl.WriteAntigravityBrainTranscript(t, root, id,
+		`{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"Inspect the result."}
+{"step_index":1,"source":"MODEL","type":"GENERIC","content":"Tool returned two files."}
+`)
+	_, msgs, err := parseAntigravityBrainTranscriptSession(path, id, "", "test")
+	require.NoError(t, err)
+	require.Len(t, msgs, 2)
+	assert.True(t, msgs[0].HasThinking)
+	assert.Empty(t, msgs[0].Content)
+	assert.Equal(t, RoleTool, msgs[1].Role)
+	assert.Equal(t, "Tool returned two files.", msgs[1].Content)
+	assert.Empty(t, msgs[1].ToolCalls, "a result without an ID must not invent a new invocation")
 }
 
 func mustDiscoverAntigravity(t *testing.T, provider Provider) []SourceRef {

@@ -173,16 +173,29 @@ func (p *antigravityProvider) parseSession(ctx context.Context,
 			filepath.Join(root, "brain", id),
 		)...,
 	)
-	// The brain's own transcript of this conversation, when it wrote one. It is
-	// folded in here rather than stored as a second session so one conversation
-	// stays one session.
-	brainMessages, err := collectAntigravityBrainTranscriptMessages(
+	// Join the brain log by native step index, not by appending a second copy
+	// of the conversation. A covering trajectory sidecar already owns it.
+	brainSteps, err := collectAntigravityBrainTranscriptSteps(
 		antigravityBrainTranscriptPath(root, id),
 	)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, nil, nil, err
 	}
-	messages = append(messages, brainMessages...)
+	if len(brainSteps) > 0 && !(sidecarOK && sidecarCovers) {
+		brainMessages, mergedUsage := applyAntigravityBrainStepMetadata(brainSteps, dbResult)
+		logged := make(map[int]bool, len(brainSteps))
+		for _, step := range brainSteps {
+			logged[step.stepIndex] = true
+		}
+		messages = brainMessages
+		for _, step := range dbResult.steps {
+			if step.decoded && !logged[step.idx] {
+				messages = append(messages, step.msg)
+			}
+		}
+		messages = append(messages, collectAntigravityBrainMessages(filepath.Join(root, "brain", id))...)
+		usageEvents = mergedUsage
+	}
 
 	sort.SliceStable(messages, func(i, j int) bool {
 		return messages[i].Timestamp.Before(messages[j].Timestamp)
@@ -195,7 +208,7 @@ func (p *antigravityProvider) parseSession(ctx context.Context,
 	var userCount int
 	var startedAt, endedAt time.Time
 	for _, m := range messages {
-		if m.Role == RoleUser {
+		if m.Role == RoleUser && len(m.ToolResults) == 0 {
 			userCount++
 			if firstMessage == "" && m.Content != "" {
 				firstMessage = truncate(
@@ -301,6 +314,9 @@ type antigravityStepKind int
 const (
 	antigravityStepKindUserInput       antigravityStepKind = 14
 	antigravityStepKindPlannerResponse antigravityStepKind = 15
+	antigravityStepKindCheckpoint      antigravityStepKind = 23
+	antigravityStepKindSystemMessage   antigravityStepKind = 101
+	antigravityStepKindGeneric         antigravityStepKind = 132
 )
 
 // These field numbers come from the FileDescriptorProto records embedded in
@@ -373,6 +389,10 @@ func roleForAntigravityStepKind(kind antigravityStepKind) RoleType {
 		return RoleUser
 	case antigravityStepKindPlannerResponse:
 		return RoleAssistant
+	case antigravityStepKindCheckpoint, antigravityStepKindSystemMessage:
+		return RoleSystem
+	case antigravityStepKindGeneric:
+		return RoleTool
 	default:
 		return RoleAssistant
 	}
@@ -1227,10 +1247,11 @@ func isPlausibleModelName(s string) bool {
 }
 
 // decodeAntigravityStep extracts a ParsedMessage from one step's
-// protobuf payload. Without an upstream .proto we use heuristics:
+// protobuf payload. Typed planner and generic tool bodies use the embedded
+// producer descriptors; older payload layouts retain the heuristic decoder:
 //   - role: protobuf field 1 carries CortexStepType when present;
-//     USER_INPUT (14) is user, and PLANNER_RESPONSE (15) plus other
-//     non-user step kinds are assistant.
+//     USER_INPUT (14) is user, PLANNER_RESPONSE (15) is assistant, and
+//     GENERIC (132) is a tool result when its typed body is present.
 //   - content: structured user-input text when available, otherwise
 //     best-effort human-facing strings found in the
 //     payload tree. Internal ids, local Antigravity config paths,
@@ -1253,6 +1274,18 @@ func decodeAntigravityStep(
 func decodeAntigravityParsedStep(
 	step antigravityStep,
 ) (ParsedMessage, bool) {
+	if step.kind == antigravityStepKindPlannerResponse {
+		if planner, ok := agProtoFind(step.fields, 20); ok && planner.Nested != nil {
+			return decodeAntigravityPlannerStep(step, planner.Nested)
+		}
+	}
+	if step.kind == antigravityStepKindGeneric {
+		generic, hasGeneric := agProtoFind(step.fields, 140)
+		_, hasError := agProtoFind(step.fields, 31)
+		if hasGeneric || hasError {
+			return decodeAntigravityGenericStep(step, generic.Nested)
+		}
+	}
 	// Extract tool calls for assistant steps before the content guard
 	// so that tool-only steps (no displayable text) are not silently
 	// dropped.
@@ -1290,6 +1323,7 @@ func decodeAntigravityParsedStep(
 	content := strings.Join(strs, "\n\n")
 	msg := ParsedMessage{
 		Role:          step.role,
+		IsSystem:      step.role == RoleSystem,
 		Content:       content,
 		ContentLength: len(content),
 		Timestamp:     step.timestamp,

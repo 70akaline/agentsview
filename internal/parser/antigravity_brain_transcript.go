@@ -256,6 +256,9 @@ func collectAntigravityBrainTranscriptSteps(
 	steps := make([]antigravityBrainTranscriptStep, 0, len(entries))
 	for _, entry := range entries {
 		role, isSystem := roleForAntigravityBrainSource(entry.source)
+		if entry.source == "MODEL" && entry.stepType == "GENERIC" {
+			role = RoleTool
+		}
 		content := entry.content
 		toolCalls := entry.toolCalls
 		if content == "" && len(toolCalls) > 0 {

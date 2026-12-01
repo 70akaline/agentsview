@@ -5624,6 +5624,30 @@ schemas keep their existing ordering behavior.
 
 ## Antigravity CLI (`antigravity-cli`)
 
+- **Dialogue, thinking, and tool results (reverified 2026-12-02):** The
+  installed official CLI 1.5.14 macOS ARM64 binary, SHA-256
+  `e8c2959bf4744580d0e5b8f938ec2dc3918a942b620a6262e53856400f14e5fb`,
+  embeds `trajectory.proto`, `cortex.proto`, and `codeium_common.proto`
+  descriptors. `Step.planner_response` (20) separates `response` (1),
+  `thinking` (3), and repeated `tool_calls` (7). Each `ChatToolCall` retains
+  its `id` (1), `name` (2), and `arguments_json` (3). `GENERIC` (132) steps
+  carry results at `generic.result.result` (140, 2, 1), linked through
+  `metadata.tool_call.id` (5, 4, 1). A bounded local SQLite/brain comparison
+  found 124 matching execution IDs; the brain log instead labels those
+  outputs `source: MODEL, type: GENERIC`, omits call IDs, and stringifies
+  argument values. `MODEL` therefore does not establish assistant dialogue.
+  Failed steps can lack result text and retain their error in `Step.error`
+  (31); status values `DONE` (3), `INVALID` (4), and `ERROR` (7) distinguish
+  completed and failed executions. `SYSTEM_MESSAGE` (101) and `CHECKPOINT`
+  (23) are system records, not assistant replies. Agentsview uses typed
+  SQLite calls/results alongside brain text at the same step index, and
+  keeps unlinked outputs as tool rows rather than inventing associations.
+  The IDE also joins matching brain/SQLite steps instead of duplicating
+  them. Data version 198 reparses both Antigravity providers in place,
+  preserving source and session identities. Descriptor names and local
+  artifacts are evidence, not a public persistence-writer specification;
+  the classification remains `no-public-source`.
+
 - **Format:** Newer per-session SQLite databases or older encrypted protobuf
   files, with trajectory/history/brain sidecars when present.
 - **Evidence:** `no-public-source`.
