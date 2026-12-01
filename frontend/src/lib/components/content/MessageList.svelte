@@ -749,6 +749,9 @@
       await raf();
       if (!isCurrent() || !targetHolds()) return endScrollOwnership(reqId);
     }
+    if (!isCurrent() || !targetHolds()) return endScrollOwnership(reqId);
+    if (ui.pendingScrollOrdinal !== null && ui.pendingScrollOrdinal !== ordinal) return endScrollOwnership(reqId);
+    ui.selectOrdinal(ordinal);
 
     // A message inside a collapsed empty row has no card until the row opens.
     const emptyGroup = displayItemsAsc.find(
@@ -1409,7 +1412,6 @@
     display: none;
   }
 
-  .layout-skim :global(.tool-group-header),
   .layout-skim :global(.pg-header) {
     display: none;
   }

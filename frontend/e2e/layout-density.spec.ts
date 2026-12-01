@@ -41,6 +41,10 @@ async function rowHeights(browser: Browser, layout: string) {
   }, layout);
   await serveTranscript(page, SESSION_ID, messages);
   await page.goto(`/sessions/${SESSION_ID}`);
+  await expect(page.locator(".tool-group .group-toggle")).toHaveCount(2);
+  for (const toggle of await page.locator(".tool-group .group-toggle").all()) {
+    await toggle.click();
+  }
   const grouped = page.locator(".tool-group-body .tool-header-row:not(.pg-members *)");
   const parallel = page.locator(".pg-members .tool-header-row");
   await expect(grouped).toHaveCount(3);
@@ -117,7 +121,16 @@ for (const layout of ["default", "compact", "stream", "skim"]) {
     await page.goto(`/sessions/${SESSION_ID}`);
     const group = page.locator(".tool-group").first();
     await expect(group).toBeVisible();
-    await group.hover();
+    await group.locator(".group-toggle").click();
+    await group.locator(".group-member").first().hover();
+    await expect(group.getByRole("button", { name: "Copy link to message" }).first()).toHaveCSS(
+      "opacity",
+      "1",
+    );
+    await expect(group.getByRole("button", { name: "Copy link to message" }).nth(1)).toHaveCSS(
+      "opacity",
+      "0",
+    );
     const link = group.getByRole("button", { name: "Copy link to message" }).first();
     await expect(link).toBeVisible();
     const bounds = await link.evaluate((el) => {

@@ -72,14 +72,15 @@ async function mountGroup(structured: boolean, newestFirst: boolean) {
 }
 async function render(structured: boolean, newestFirst: boolean) {
   await mountGroup(structured, newestFirst);
-  // Thinking stays rendered by its filter; the search only expands the hit.
-  expect(document.querySelectorAll(".thinking-header")).toHaveLength(2);
+  expect(document.querySelector(".group-toggle")?.getAttribute("aria-expanded")).toBe("false");
+  expect(document.querySelectorAll(".thinking-header")).toHaveLength(0);
   expect(document.querySelectorAll(".thinking-content")).toHaveLength(0);
   inSessionSearch.open();
   inSessionSearch.query = "needle";
   await tick();
   await vi.advanceTimersByTimeAsync(150);
   await tick();
+  expect(document.querySelector(".group-toggle")?.getAttribute("aria-expanded")).toBe("true");
 }
 describe("thinking inside tool groups", () => {
   it.each([

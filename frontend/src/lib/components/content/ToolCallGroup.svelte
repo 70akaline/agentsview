@@ -12,11 +12,12 @@
   import MessageLinkButton from "./MessageLinkButton.svelte";
   import ThinkingBlock from "./ThinkingBlock.svelte";
   import { collectSearchBlocks } from "../../search/block-text.js";
+  import { inSessionSearch } from "../../stores/inSessionSearch.svelte.js";
   import { ui } from "../../stores/ui.svelte.js";
   import ParallelGroup from "./ParallelGroup.svelte";
   import { CopyButton } from "@kenn-io/kit-ui";
   import { displayToolName } from "../../utils/toolDisplay.js";
-  import { WrenchIcon } from "../../icons.js";
+  import { ChevronRightIcon, WrenchIcon } from "../../icons.js";
   import { m } from "../../i18n/index.js";
 
   interface Props {
@@ -29,6 +30,17 @@
 
   let { messages, timestamp, searchable = false, sortNewestFirst = false, divider }: Props = $props();
   let copied = $state(false);
+  let userCollapsed = $state(true);
+  let overrideKey = $state("");
+  let revealOrdinal = $derived(searchable ? (inSessionSearch.currentOrdinal ?? ui.selectedOrdinal) : null);
+  let revealKey = $derived(`${inSessionSearch.navigationRevision}:${revealOrdinal}`);
+  let collapsed = $derived(
+    overrideKey === revealKey
+      ? userCollapsed
+      : revealOrdinal !== null && messages.some((message) => message.ordinal === revealOrdinal)
+        ? false
+        : userCollapsed,
+  );
 
   function messageToolCount(message: Message): number {
     const structured = message.tool_calls?.length ?? 0;
@@ -76,10 +88,17 @@
 </script>
 
 <div class="tool-group">
-  <div class="tool-group-header">
-    <span class="tool-icon"><WrenchIcon size="12" strokeWidth="2" aria-hidden="true" /></span>
-    <span class="group-label">{label}</span>
+  <div class="tool-group-header" class:expanded={!collapsed}>
+    <button type="button" class="group-toggle" aria-expanded={!collapsed} onclick={() => {
+      userCollapsed = !collapsed;
+      overrideKey = revealKey;
+    }}>
+      <span class="group-chevron" class:open={!collapsed}><ChevronRightIcon size="12" aria-hidden="true" /></span>
+      <span class="tool-icon"><WrenchIcon size="12" strokeWidth="2" aria-hidden="true" /></span>
+      <span class="group-label">{label}</span>
+    </button>
     <CopyButton
+      class="group-copy"
       revealOnHover
       {copied}
       ariaLabel={m.tool_call_group_copy_tool_calls()}
@@ -90,6 +109,7 @@
     />
     <span class="group-timestamp">{formatTimestamp(timestamp, ui.alwaysShowYear)}</span>
   </div>
+  {#if !collapsed}
   <div class="tool-group-body">
     {#each displayMessages as message (message.ordinal)}
       {#if divider?.ordinal === message.ordinal}
@@ -138,6 +158,7 @@
       </div>
     {/each}
   </div>
+  {/if}
 </div>
 
 <style>
@@ -151,11 +172,17 @@
     padding: 6px 16px;
   }
   :global(:root:not(.dark)) .tool-icon { color: color-mix(in srgb, var(--role-tool-accent) 65%, var(--text-primary)); }
-  .tool-group-header { display: flex; align-items: center; gap: 8px; margin-bottom: 2px; }
+  .tool-group-header { display: flex; align-items: center; gap: 8px; }
+  .tool-group-header.expanded { margin-bottom: 2px; }
+  .group-toggle { display: flex; align-items: center; gap: 8px; padding: 0; text-align: left; color: inherit; }
+  .group-toggle:hover .group-label { color: var(--text-primary); }
+  .group-chevron { display: flex; align-items: center; color: var(--text-muted); transition: transform 0.15s; }
+  .group-chevron.open { transform: rotate(90deg); }
   .tool-icon { display: flex; align-items: center; flex-shrink: 0; color: var(--role-tool-ink); }
   .group-label { font-size: 12px; font-weight: 600; color: var(--text-secondary); }
   .group-timestamp { font-size: 12px; color: var(--text-muted); margin-left: auto; font-variant-numeric: tabular-nums; }
-  .tool-group:hover :global(.kit-copy-btn) { opacity: 1; }
+  .tool-group-header:hover :global(.group-copy.kit-copy-btn),
+  .tool-group-header:focus-within :global(.group-copy.kit-copy-btn) { opacity: 1; }
   /* Consecutive tool rows touch and use the tighter row padding from
      ToolBlock, so a run of calls reads as one unit beside the prose. */
   .tool-group-body {
@@ -165,6 +192,8 @@
   }
   .group-member { position: relative; }
   .member-link { position: absolute; right: 100%; top: 0; }
+  .group-member:hover > .member-link :global(.message-link-btn.kit-copy-btn),
+  .group-member:focus-within > .member-link :global(.message-link-btn.kit-copy-btn) { opacity: 1; }
   /* Leave room for the tool input copy button and its margin. */
   :global(.layout-skim) .member-link { right: 34px; }
   .read-progress-divider {

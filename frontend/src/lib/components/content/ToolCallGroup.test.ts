@@ -47,6 +47,17 @@ describe("ToolCallGroup", () => {
       props: { messages, timestamp: messages[0]!.timestamp },
     });
     await tick();
+    const toggle = document.querySelector<HTMLButtonElement>(".group-toggle")!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(document.querySelector(".tool-group-body")).toBeNull();
+    document.querySelector<HTMLButtonElement>('[aria-label="Copy tool calls"]')!.click();
+    await tick();
+    expect(copyMock).toHaveBeenCalledTimes(1);
+    expect(copyMock.mock.calls[0]![0]).not.toContain("?msg=");
+
+    toggle.click();
+    await tick();
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
     for (const ordinal of [7, 9]) {
       document
         .querySelector<HTMLButtonElement>(
@@ -58,10 +69,11 @@ describe("ToolCallGroup", () => {
         `${window.location.origin}/sessions/s1?msg=${ordinal}`,
       );
     }
-    document.querySelector<HTMLButtonElement>('[aria-label="Copy tool calls"]')!.click();
-    await tick();
     expect(copyMock).toHaveBeenCalledTimes(3);
-    expect(copyMock.mock.calls[2]![0]).not.toContain("?msg=");
+    toggle.click();
+    await tick();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(document.querySelector(".tool-group-body")).toBeNull();
     unmount(component);
   });
 
@@ -74,6 +86,8 @@ describe("ToolCallGroup", () => {
       target: document.body,
       props: { messages: [message], timestamp: message.timestamp },
     });
+    await tick();
+    document.querySelector<HTMLButtonElement>(".group-toggle")!.click();
     await tick();
     expect(document.querySelector(".tool-duration")).toBeNull();
     unmount(component);
@@ -137,6 +151,8 @@ describe("ToolCallGroup", () => {
         props: { messages: [message], timestamp: message.timestamp },
       });
       await tick();
+      document.querySelector<HTMLButtonElement>(".group-toggle")!.click();
+      await tick();
 
       const actual = document.querySelector(".tool-duration")?.textContent?.trim();
       if (label === "running") expect(actual).toMatch(/^running /);
@@ -160,6 +176,9 @@ describe("ToolCallGroup", () => {
       },
     });
 
+    await tick();
+    expect(document.querySelector(".read-progress-divider")).toBeNull();
+    document.querySelector<HTMLButtonElement>(".group-toggle")!.click();
     await tick();
 
     const divider = document.querySelector(".read-progress-divider");

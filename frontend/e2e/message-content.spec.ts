@@ -64,13 +64,23 @@ test.describe("Mixed content rendering", () => {
     await expect(toolGroup).toBeVisible();
     await expect(toolGroup).toContainText(/tool calls?/i);
 
+    const toggle = toolGroup.locator(".group-toggle");
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
     const toolGroupBody = page.locator(".tool-group-body");
+    await expect(toolGroupBody).toHaveCount(0);
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
     await expect(toolGroupBody).toBeVisible();
 
     // Should contain exactly 2 tool blocks inside the group
     // (Indices 3 and 4 in the fixture are tool calls)
     const toolBlocks = toolGroupBody.locator(".tool-block");
     await expect(toolBlocks).toHaveCount(2);
+
+    await toggle.focus();
+    await page.keyboard.press("Space");
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect(toolGroupBody).toHaveCount(0);
   });
 
   test("tool block expands on click and text is selectable", async ({ page }) => {
